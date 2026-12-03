@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { HexString } from '@gear-js/api'
-import { EXPLORER, LAUNCHPAD } from '@/lib/consts'
+import { CURVE_ENABLED, EXPLORER } from '@/lib/consts'
 
 const endpoint = EXPLORER.BACK
 
@@ -24,7 +24,7 @@ export interface Token {
 export type CoinFilter = 'all' | 'curve' | 'graduated' | 'classic'
 
 /** Curve fields exist only on indexers that run the launchpad migration. */
-const curveFieldsEnabled = () => LAUNCHPAD.ADDRESS.length === 66
+const curveFieldsEnabled = () => CURVE_ENABLED
 
 const FILTER_WHERE: Record<CoinFilter, string> = {
 	all: '',

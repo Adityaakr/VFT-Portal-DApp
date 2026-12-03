@@ -1,4 +1,4 @@
-import { EXPLORER } from '@/lib/consts'
+import { CURVE_ENABLED, EXPLORER } from '@/lib/consts'
 import { HexString } from '@gear-js/api'
 import { useEffect, useState } from 'react'
 import { useAuth } from './use-auth'
@@ -22,150 +22,119 @@ export type Token = {
 	balance: string
 	address: string
 	isAdmin: boolean
+	/** A curve token that has not graduated: it cannot be sent between wallets yet. */
+	transferLocked: boolean
 }
 
 export type Balance = {
 	balance: string
 	address: string
 	id: string
-	coin: Omit<Token, 'balance' | 'address' | 'isAdmin'> & { createdBy: string }
-}
-
-export type CoinResponse = {
-	balances: Balance[]
+	coin: Omit<Token, 'balance' | 'address' | 'isAdmin' | 'transferLocked'> & {
+		createdBy: string
+		kind?: 'CLASSIC' | 'CURVE'
+		curveLaunch?: { status: string } | null
+	}
 }
 
 export type FetchCoinsResponse = {
 	data: {
-		coins: CoinResponse[]
-		coinsConnection: {
+		accountBalances: Balance[]
+		accountBalancesConnection: {
 			totalCount: number
 		}
 	}
 }
 
+// Curve fields exist only on indexers that run the launchpad migration.
+const curveFields = CURVE_ENABLED ? 'kind\n        curveLaunch { status }' : ''
+
+// The wallet's own rows only: tokens it holds, plus tokens it created (even at a zero balance).
+// The indexer filters, searches and paginates; the page never sees other wallets' balances.
+const QUERY = `query FetchMyCoins($where: AccountBalanceWhereInput!, $limit: Int!, $offset: Int!) {
+    accountBalances(where: $where, orderBy: [coin_timestamp_DESC, id_ASC], limit: $limit, offset: $offset) {
+      balance
+      address
+      id
+      coin {
+        description
+        decimals
+        distributed
+        image
+        id
+        name
+        symbol
+        initialSupply
+        maxSupply
+        admins
+        createdBy
+        holders
+        circulatingSupply
+        ${curveFields}
+      }
+    }
+    accountBalancesConnection(orderBy: id_ASC, where: $where) {
+      totalCount
+    }
+  }`
+
+const MAX_PAGE_SIZE = 100
+
 export const useFetchMyCoins = (limit = 20, offset = 0, searchQuery = '') => {
 	const [totalCoins, setTotalCoins] = useState(0)
 	const [tokenData, setTokenData] = useState<Token[]>([])
 	const { walletAccount } = useAuth()
-
-	const normalizedSearchQuery = searchQuery.trim()
-	const hasSearchQuery = normalizedSearchQuery.length > 0
-	const searchDefinition = hasSearchQuery ? ', $search: String!' : ''
-	const whereClause = hasSearchQuery
-		? ', where: { name_containsInsensitive: $search }'
-		: ''
-
-	const query = `query FetchMyCoins($limit: Int!, $offset: Int!${searchDefinition}) {
-    coins(limit: $limit, offset: $offset, orderBy: id_ASC${whereClause}) {
-      balances {
-        balance
-        address
-        id
-        coin {
-          description
-          decimals
-          distributed
-          image
-          id
-          name
-          symbol
-          initialSupply
-          maxSupply
-          admins
-          createdBy
-          holders
-          circulatingSupply
-        }
-      }
-    }
-    coinsConnection(orderBy: id_ASC${whereClause}) {
-      totalCount
-    }
-  }`
-	const variables = hasSearchQuery
-		? { limit, offset, search: normalizedSearchQuery }
-		: { limit, offset }
-
-	const options = {
-		method: 'POST',
-		headers: {
-			'Content-Type': 'application/json',
-		},
-		body: JSON.stringify({
-			query,
-			variables,
-		}),
-	}
-
-	const fetchCoins = async (): Promise<CoinResponse[]> => {
-		try {
-			const response = await fetch(endpoint, options)
-			const { data }: FetchCoinsResponse = await response.json()
-
-			setTotalCoins(data.coinsConnection.totalCount)
-			return data.coins
-		} catch (error) {
-			console.error(error)
-			return []
-		}
-	}
+	const walletAddress = walletAccount?.decodedAddress
+	const search = searchQuery.trim()
 
 	useEffect(() => {
+		let cancelled = false
+
 		const getTokenData = async () => {
-			const coins = await fetchCoins()
-			const walletAddress = walletAccount?.decodedAddress
+			if (!walletAddress) {
+				setTokenData([])
+				setTotalCoins(0)
+				return
+			}
+			const byName = search ? { name_containsInsensitive: search } : {}
+			const where = {
+				address_eq: walletAddress,
+				balance_gt: '0',
+				...(search ? { coin: byName } : {}),
+				OR: [{ address_eq: walletAddress, coin: { createdBy_eq: walletAddress, ...byName } }],
+			}
+			try {
+				const response = await fetch(endpoint, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({
+						query: QUERY,
+						variables: { where, limit: Math.min(Math.max(limit, 1), MAX_PAGE_SIZE), offset: Math.max(offset, 0) },
+					}),
+				})
+				const { data }: FetchCoinsResponse = await response.json()
+				if (cancelled) return
 
-			if (!walletAddress) return
-
-			const filteredData = coins.flatMap((coinResponse) =>
-				coinResponse.balances.filter(
-					(balance) => balance.address === walletAddress
+				setTotalCoins(data.accountBalancesConnection.totalCount)
+				setTokenData(
+					data.accountBalances.map(({ coin: { kind, curveLaunch, ...coin }, balance, address }) => ({
+						...coin,
+						balance,
+						address,
+						isAdmin: coin.admins.includes(walletAddress),
+						transferLocked: kind === 'CURVE' && curveLaunch?.status !== 'GRADUATED',
+					}))
 				)
-			)
-
-			const tokenMap: Record<string, Token> = {}
-
-			filteredData.forEach((current) => {
-				const tokenId = current.coin.id
-				if (!tokenMap[tokenId]) {
-					tokenMap[tokenId] = {
-						...current.coin,
-						balance: current.balance,
-						address: current.address,
-						isAdmin: current.coin.admins.includes(walletAddress),
-					}
-				}
-			})
-
-			const tokenList = Object.values(tokenMap)
-
-			const myTokens: Token[] = []
-			const otherTokens: Token[] = []
-
-			tokenList.forEach((token) => {
-				// if (BigInt(token.balance) > 0) {
-				// 	if (token.createdBy === walletAddress) {
-				// 		myTokens.push(token)
-				// 	} else {
-				// 		otherTokens.push(token)
-				// 	}
-				// }
-
-				if (token.createdBy === walletAddress) {
-					myTokens.push(token)
-				} else if (BigInt(token.balance) > 0) {
-					otherTokens.push(token)
-				}
-			})
-
-			setTokenData([...myTokens, ...otherTokens])
+			} catch (error) {
+				console.error(error)
+			}
 		}
 
 		getTokenData()
-
-		// eslint-disable-next-line react-hooks/exhaustive-deps
-	}, [walletAccount, searchQuery, limit, offset])
+		return () => {
+			cancelled = true
+		}
+	}, [walletAddress, search, limit, offset])
 
 	return { tokenData, totalCoins }
 }

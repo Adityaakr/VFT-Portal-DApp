@@ -8,7 +8,7 @@ import {
 	formatUnits,
 	prettyWord,
 } from '@/lib/utils'
-import { getSafeImageSrc } from '@/lib/sanitize'
+import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeImageSrc } from '@/lib/sanitize'
 import { Sprite } from '@/components/ui/sprite'
 import {
 	DropdownMenu,
@@ -37,7 +37,7 @@ export const coinsTypesTableColumns: ColumnDef<Token>[] = [
 			<div className="relative flex flex-col items-center justify-center">
 				<Image
 					src={getSafeImageSrc(info?.row?.original?.image)}
-					alt={info?.row?.original?.name}
+					alt=""
 					width={60}
 					height={60}
 					unoptimized={true}
@@ -62,7 +62,9 @@ export const coinsTypesTableColumns: ColumnDef<Token>[] = [
 		accessorFn: (row) => row.name,
 		id: 'name',
 		cell: (info) => (
-			<div className="flex h-full flex-col">{info.row.original.name}</div>
+			<div className="flex h-full max-w-[220px] flex-col truncate" title={cleanText(info.row.original.name)}>
+				{cleanLabel(info.row.original.name, NAME_MAX)}
+			</div>
 		),
 		header: () => <div className="group flex items-center">Name</div>,
 		enableSorting: false,
@@ -71,7 +73,7 @@ export const coinsTypesTableColumns: ColumnDef<Token>[] = [
 		accessorFn: (row) => row.symbol,
 		id: 'symbol',
 		cell: (info) => (
-			<div className="text-center">{info.row.original.symbol}</div>
+			<div className="text-center">{cleanLabel(info.row.original.symbol, SYMBOL_MAX)}</div>
 		),
 		header: () => (
 			<div className="group flex items-center justify-center">Symbol</div>
@@ -189,7 +191,8 @@ export const coinsTypesTableColumns: ColumnDef<Token>[] = [
 				info.row.original.id,
 				BigInt(info.row.original.maxSupply) -
 					BigInt(info.row.original.circulatingSupply),
-				info.row.original.decimals
+				info.row.original.decimals,
+				info.row.original.transferLocked
 			),
 
 		enableSorting: false,
@@ -213,7 +216,8 @@ function Buttons(
 	isAdmin: boolean,
 	id: `0x${string}`,
 	availableMint: bigint,
-	decimals: number
+	decimals: number,
+	transferLocked: boolean
 ) {
 	const [isOpenMintModal, setIsOpenMintModal] = useState(false)
 	const [open, setOpen] = useState(false)
@@ -240,20 +244,36 @@ function Buttons(
 					side="bottom"
 					className="font-poppins min-w-35 rounded-lg border-2 border-[#2E3B55] bg-[#1D2C4B] text-[14px] leading-none tracking-[0.03em] md:mt-2"
 				>
-					<DropdownMenuItem
-						onClick={(e: { stopPropagation: () => void }) => {
-							e.stopPropagation()
-							router.push(`/tokens/${id}/send/`)
-						}}
-						className="flex gap-4"
-					>
-						<Sprite
-							name="arrow-right-up"
-							color="#FDFDFD/[30%]"
-							className="size-5"
-						/>
-						Send
-					</DropdownMenuItem>
+					{transferLocked ? (
+						// Curve tokens move only through the curve until they graduate.
+						<DropdownMenuItem
+							disabled
+							onClick={(e: { stopPropagation: () => void }) => e.stopPropagation()}
+							className="flex gap-4"
+						>
+							<Sprite
+								name="arrow-right-up"
+								color="#FDFDFD/[30%]"
+								className="size-5"
+							/>
+							Send opens at graduation
+						</DropdownMenuItem>
+					) : (
+						<DropdownMenuItem
+							onClick={(e: { stopPropagation: () => void }) => {
+								e.stopPropagation()
+								router.push(`/tokens/${id}/send/`)
+							}}
+							className="flex gap-4"
+						>
+							<Sprite
+								name="arrow-right-up"
+								color="#FDFDFD/[30%]"
+								className="size-5"
+							/>
+							Send
+						</DropdownMenuItem>
+					)}
 					{isAdmin && (
 						<>
 							<DropdownMenuSeparator />

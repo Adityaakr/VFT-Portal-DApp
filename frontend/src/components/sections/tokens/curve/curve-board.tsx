@@ -7,6 +7,7 @@ import Ticker from 'framer-motion-ticker'
 
 import { age, compact, formatPrice, planckToVara, useBoard, type BoardToken, type BoardTrade } from '@/lib/curve/market'
 import { cn, prettyWord } from '@/lib/utils'
+import { NAME_MAX, SYMBOL_MAX, cleanLabel, shortAddress } from '@/lib/sanitize'
 import { AddressAvatar, Delta, LiveDot, Panel, Sparkline, Tabs, TokenAvatar } from './ui'
 
 type Sort = 'trending' | 'top' | 'gainers' | 'new' | 'graduated'
@@ -15,6 +16,14 @@ const isLive = (t: BoardToken) => t.status === 'TRADING' || t.status === 'STUCK'
 const isGraduated = (t: BoardToken) => t.status === 'GRADUATED'
 const href = (id: string) => `/tokens/${id}`
 const price = (t: BoardToken) => t.mcap / 1e9
+// Names and tickers are written by token creators: cleaned and cut before they reach a feed.
+const sym = (symbol: string) => cleanLabel(symbol, SYMBOL_MAX)
+const nm = (name: string) => cleanLabel(name, NAME_MAX)
+
+/** Tickers are not unique, so every feed shows the token's short address beside the symbol. */
+function Addr({ id, className }: { id: string; className?: string }) {
+	return <span className={cn('shrink-0 text-[10px] font-normal tabular-nums opacity-60', className)}>{shortAddress(id)}</span>
+}
 
 /** Activity score for "trending": 24h trades and volume, decayed by idle time. */
 const trendScore = (t: BoardToken) => {
@@ -55,7 +64,7 @@ function LiveTicker({ trades }: { trades: BoardTrade[] }) {
 			>
 				<AddressAvatar address={newest.trader} size={16} />
 				{prettyWord(newest.trader, 3)} {newest.side === 'BUY' ? 'bought' : 'sold'} {compact(planckToVara(newest.vara))} VARA of{' '}
-				{newest.launch.coin.symbol}
+				{sym(newest.launch.coin.symbol)} <Addr id={newest.launch.id} />
 				<TokenAvatar src={newest.launch.coin.image} alt="" size={16} className="rounded" />
 			</Link>
 			<div className="min-w-0 flex-1 overflow-hidden">
@@ -66,7 +75,7 @@ function LiveTicker({ trades }: { trades: BoardTrade[] }) {
 							<span className={t.side === 'BUY' ? 'font-semibold text-[#1D6B00]' : 'font-semibold text-[#B3261E]'}>
 								{t.side === 'BUY' ? 'BUY' : 'SELL'}
 							</span>
-							{compact(planckToVara(t.vara))} VARA · {t.launch.coin.symbol}
+							{compact(planckToVara(t.vara))} VARA · {sym(t.launch.coin.symbol)} <Addr id={t.launch.id} />
 						</Link>
 					))}
 				</Ticker>
@@ -81,11 +90,12 @@ function KingBanner({ t }: { t: BoardToken }) {
 			href={href(t.id)}
 			className="font-poppins group relative flex items-center gap-4 overflow-hidden rounded-2xl border border-[#B4FF69]/60 bg-[linear-gradient(90deg,rgba(180,255,105,0.12),rgba(29,44,75,1)_45%)] px-5 py-4 transition hover:border-[#B4FF69] max-sm:flex-wrap"
 		>
-			<TokenAvatar src={t.coin.image} alt={t.coin.name} size={56} />
+			<TokenAvatar src={t.coin.image} alt="" size={56} />
 			<div className="flex min-w-0 flex-col gap-1">
 				<span className="font-ps2p bg-primary w-max rounded-sm px-1.5 py-1 text-[8px] uppercase text-black">👑 King of the hill</span>
 				<span className="truncate text-[18px] font-semibold">
-					{t.coin.name} <span className="font-silkscreen text-primary text-[14px]">{t.coin.symbol}</span>
+					{nm(t.coin.name)} <span className="font-silkscreen text-primary text-[14px]">{sym(t.coin.symbol)}</span>{' '}
+					<Addr id={t.id} className="text-[11px] text-[#FDFDFD]" />
 				</span>
 			</div>
 			<div className="ml-auto flex items-center gap-8 max-sm:ml-0 max-sm:w-full max-sm:justify-between max-sm:gap-3">
@@ -119,7 +129,10 @@ function MiniRow({ t, right }: { t: BoardToken; right: React.ReactNode }) {
 		<Link href={href(t.id)} className="grid grid-cols-[minmax(0,1fr)_auto_64px] items-center gap-3 px-4 py-2 text-[12px] transition hover:bg-[#FDFDFD]/[4%]">
 			<span className="flex min-w-0 items-center gap-2">
 				<TokenAvatar src={t.coin.image} alt="" size={22} className="rounded-md" />
-				<span className="truncate font-semibold">{t.coin.symbol}</span>
+				<span className="flex min-w-0 flex-col">
+					<span className="truncate font-semibold">{sym(t.coin.symbol)}</span>
+					<Addr id={t.id} className="text-[#FDFDFD]/55 opacity-100" />
+				</span>
 			</span>
 			<span className="tabular-nums text-right text-[#FDFDFD]/80">{compact(t.mcap)}</span>
 			<span className="text-right">{right}</span>
@@ -195,7 +208,8 @@ function SummaryPanels({ tokens, recent }: { tokens: BoardToken[]; recent: Board
 									{t.side === 'BUY' ? '+' : '−'}
 									{compact(planckToVara(t.vara))}
 								</span>
-								<span className="text-[#FDFDFD]/60">{t.launch.coin.symbol}</span>
+								<span className="text-[#FDFDFD]/60">{sym(t.launch.coin.symbol)}</span>
+								<Addr id={t.launch.id} className="text-[#FDFDFD]/45 opacity-100" />
 							</span>
 						</Link>
 					))
@@ -262,11 +276,14 @@ function TokenTable({ tokens }: { tokens: BoardToken[] }) {
 						)}
 					>
 						<span className="flex min-w-0 items-center gap-3">
-							<TokenAvatar src={t.coin.image} alt={t.coin.name} size={40} />
+							<TokenAvatar src={t.coin.image} alt="" size={40} />
 							<span className="flex min-w-0 flex-col">
-								<span className="truncate font-semibold">{t.coin.name}</span>
+								<span className="truncate font-semibold" title={nm(t.coin.name)}>
+									{nm(t.coin.name)}
+								</span>
 								<span className="flex items-center gap-2 text-[11px] text-[#FDFDFD]/55">
-									<span className="font-silkscreen text-primary">{t.coin.symbol}</span>
+									<span className="font-silkscreen text-primary">{sym(t.coin.symbol)}</span>
+									<Addr id={t.id} className="opacity-100" />
 									<span className="flex items-center gap-1">
 										by <AddressAvatar address={t.creator} size={11} /> {prettyWord(t.creator, 3)}
 									</span>
@@ -290,7 +307,7 @@ function TokenTable({ tokens }: { tokens: BoardToken[] }) {
 							<Link
 								href={href(t.id)}
 								onClick={(e) => e.stopPropagation()}
-								aria-label={`Trade ${t.coin.symbol}`}
+								aria-label={`Trade ${sym(t.coin.symbol)}`}
 								className="flex size-8 items-center justify-center rounded-full border border-[#2E3B55] text-primary transition hover:border-[#B4FF69] hover:bg-[#B4FF69]/10"
 							>
 								<svg viewBox="0 0 24 24" className="size-4" fill="currentColor" aria-hidden>

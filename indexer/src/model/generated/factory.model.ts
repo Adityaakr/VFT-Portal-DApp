@@ -19,6 +19,12 @@ export class Factory {
     @StringColumn_({nullable: false})
     coinMeta!: string
 
+    /**
+     * Curve Launch program this database was first indexed with; the indexer refuses to start with another one
+     */
+    @StringColumn_({nullable: true})
+    launchpadProgram!: string | undefined | null
+
     @OneToMany_(() => Coin, e => e.factory)
     coins!: Coin[]
 }

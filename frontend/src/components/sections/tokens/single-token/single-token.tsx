@@ -11,14 +11,21 @@ import {
 	formatUnits,
 	prettyWord,
 } from '@/lib/utils'
-import { getSafeHttpsUrl, getSafeImageSrc } from '@/lib/sanitize'
+import {
+	cleanText,
+	getSafeHttpsUrl,
+	getSafeImageSrc,
+	getSafeSocialUrl,
+	linkHostname,
+} from '@/lib/sanitize'
 import { useAlert } from '@gear-js/react-hooks'
 import { HexString } from '@gear-js/api'
 import { useFetchBalances } from '@/lib/hooks/use-fetch-balances'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Mint } from '@/components/common/token-mint'
 import { CurveTokenSkeleton, CurveTokenView } from '@/components/sections/tokens/curve/curve-token-view'
-import { launchpadEnabled, useLaunchInfo } from '@/lib/sails/use-launchpad'
+import { useLaunchInfo } from '@/lib/sails/use-launchpad'
+import { CURVE_ENABLED } from '@/lib/consts'
 
 export interface IToken {
 	description: string
@@ -46,22 +53,32 @@ type Props = {
 	token: IToken
 }
 
-function SocialLink({ platform, href }: { platform: string; href: string }) {
+/** `showHost` spells out where the link goes; used for websites, which may be any https host. */
+function SocialLink({ platform, href, showHost }: { platform: string; href: string; showHost?: boolean }) {
 	return (
-		<Link href={href} target="_blank" rel="noreferrer">
-			<Sprite name={platform} color="#B4FF69" className="size-5" />
+		<Link href={href} target="_blank" rel="noreferrer" title={showHost ? href : platform} className="flex min-w-0 items-center gap-1.5">
+			<Sprite name={platform} color="#B4FF69" className="size-5 shrink-0" />
+			{showHost && <span className="max-w-[180px] truncate text-[#FDFDFD]/80">{linkHostname(href)}</span>}
 		</Link>
 	)
 }
 
-export function Token({ token: { id, ...token } }: Props) {
+export function Token({ token: { id, ...rawToken } }: Props) {
+	// Name, symbol and description are written by the token's creator: strip control and
+	// bidi-override characters before anything below renders them.
+	const token = {
+		...rawToken,
+		name: cleanText(rawToken.name),
+		symbol: cleanText(rawToken.symbol),
+		description: cleanText(rawToken.description),
+	}
 	const [isOpenMintModal, setIsOpenMintModal] = useState(false)
 	const { walletAccount } = useAuth()
-	const { balances } = useFetchBalances(isOpenMintModal)
+	const { balances } = useFetchBalances(isOpenMintModal, id)
 
 	const alert = useAlert()
 	// Curve tokens have a fixed supply and no roles to mint or burn; their stats live in the curve block.
-	const { data: launch, isLoading: launchLoading } = useLaunchInfo(id, launchpadEnabled())
+	const { data: launch, isLoading: launchLoading } = useLaunchInfo(id, CURVE_ENABLED)
 	const isCurve = !!launch
 
 	const onCopyLink = async () => {
@@ -76,7 +93,7 @@ export function Token({ token: { id, ...token } }: Props) {
 	const isAdmin = walletAccount?.decodedAddress === token.createdBy
 
 	// Curve tokens get the trading terminal; wait for the chain before choosing a layout so it does not flash.
-	if (launchpadEnabled() && launchLoading) return <CurveTokenSkeleton />
+	if (CURVE_ENABLED && launchLoading) return <CurveTokenSkeleton />
 	if (isCurve) return <CurveTokenView token={id} meta={token} />
 
 	const tokenBalance = balances?.find(
@@ -90,10 +107,11 @@ export function Token({ token: { id, ...token } }: Props) {
 
 	const availableMint =
 		BigInt(token.maxSupply) - BigInt(token.circulatingSupply)
-	const websiteHref = getSafeHttpsUrl(token.website)
-	const twitterHref = getSafeHttpsUrl(token.twitter)
-	const discordHref = getSafeHttpsUrl(token.discord)
-	const telegramHref = getSafeHttpsUrl(token.telegram)
+	// Links come from token metadata: https only, and socials only on the platform's own hosts.
+	const websiteHref = getSafeSocialUrl('website', token.website)
+	const twitterHref = getSafeSocialUrl('twitter', token.twitter)
+	const discordHref = getSafeSocialUrl('discord', token.discord)
+	const telegramHref = getSafeSocialUrl('telegram', token.telegram)
 	const tokenomicsHref = getSafeHttpsUrl(token.tokenomics)
 	const imageSrc = getSafeImageSrc(token.image)
 
@@ -173,7 +191,7 @@ export function Token({ token: { id, ...token } }: Props) {
 									<Sprite name="tokenomics" color="#B4FF69" className="size-3" /> Tokenomics
 								</Link>
 							)}
-							{websiteHref && <SocialLink platform="web" href={websiteHref} />}
+							{websiteHref && <SocialLink platform="web" href={websiteHref} showHost />}
 							{twitterHref && <SocialLink platform="twitter" href={twitterHref} />}
 							{discordHref && <SocialLink platform="discord" href={discordHref} />}
 							{telegramHref && <SocialLink platform="telegram" href={telegramHref} />}

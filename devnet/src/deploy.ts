@@ -62,7 +62,8 @@ async function main() {
 		vft_code_id: vftCode,
 		addrs: { rivr_factory: rivrFactory, wvara, lp_dead: LP_DEAD, treasury },
 		raise_target_vara: 600n * UNITS,
-		graduation_fee_vara: 3n * UNITS,
+		// About a sixth of the raise stays out of the pool: pair fee, then creator and treasury halves.
+		graduation_fee_vara: 100n * UNITS,
 		pair_creation_fee_vara: 1n * UNITS,
 		total_supply: 1_000_000_000n * TOKEN,
 		curve_supply: 800_000_000n * TOKEN,
@@ -73,6 +74,8 @@ async function main() {
 		min_free_balance: 5n * UNITS,
 		graduation_timeout_blocks: 1_000,
 		launch_cooldown_blocks: 20,
+		graduation_creator_share_bps: 5_000,
+		max_launches_per_day: 500,
 		gas: GAS,
 	}
 	const launchpad = await deploy(lpSails.ctors.New.fromCode(wasm('launchpad.opt.wasm'), config), admin, DEPLOY_GAS)

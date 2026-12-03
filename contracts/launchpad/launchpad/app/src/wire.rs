@@ -21,6 +21,9 @@ pub enum CallError {
     /// A computation on values read back from another program overflowed; returned instead of
     /// trapping, because a trap after an await would leave the launch locked.
     Arithmetic,
+    /// The pair already holds reserves. Curve tokens cannot reach a pair before graduation, so
+    /// this is never expected; the launchpad refuses to deposit at someone else's price.
+    PoolNotEmpty,
 }
 
 impl CallError {
@@ -31,6 +34,7 @@ impl CallError {
             CallError::Reply => "callee replied with an error",
             CallError::Decode => "could not decode reply",
             CallError::Arithmetic => "arithmetic overflow on callee values",
+            CallError::PoolNotEmpty => "the pair already holds liquidity",
         }
     }
 
@@ -189,8 +193,11 @@ pub struct VftInit {
     pub admin_id: ActorId,
 }
 
+/// Curve tokens are created locked: until graduation they only move to or from the launchpad.
+pub const VFT_CONSTRUCTOR: &str = "NewLocked";
+
 pub fn vft_init_payload(init: &VftInit) -> Vec<u8> {
-    let mut payload = String::from("New").encode();
+    let mut payload = String::from(VFT_CONSTRUCTOR).encode();
     payload.extend(init.encode());
     payload
 }
@@ -222,6 +229,14 @@ pub async fn vft_revoke_role(token: ActorId, method: &str, from: ActorId, g: &Ga
     call_null(token, "Vft", method, (from,), g.gas_for_token_ops, 0, g).await
 }
 
+pub async fn vft_transfers_locked(token: ActorId, g: &GasConfig) -> Result<bool, CallError> {
+    call_typed(token, "Vft", "TransfersLocked", (), g.gas_for_token_ops, 0, g).await
+}
+
+pub async fn vft_unlock_transfers(token: ActorId, g: &GasConfig) -> Result<(), CallError> {
+    call_null(token, "Vft", "UnlockTransfers", (), g.gas_for_token_ops, 0, g).await
+}
+
 /// `method` is one of `Admins`, `Minters`, `Burners`.
 pub async fn vft_role_holders(token: ActorId, method: &str, g: &GasConfig) -> Result<Vec<ActorId>, CallError> {
     call_typed(token, "Vft", method, (), g.gas_for_token_ops, 0, g).await
@@ -251,35 +266,6 @@ pub async fn pair_get_tokens(pair: ActorId, g: &GasConfig) -> Result<(ActorId, A
 
 pub async fn pair_get_reserves(pair: ActorId, g: &GasConfig) -> Result<(U256, U256), CallError> {
     call_typed(pair, "Pair", "GetReserves", (), g.gas_for_token_ops, 0, g).await
-}
-
-pub async fn pair_get_amount_out(
-    pair: ActorId,
-    amount_in: U256,
-    is_token0_to_token1: bool,
-    g: &GasConfig,
-) -> Result<U256, CallError> {
-    call_typed(pair, "Pair", "GetAmountOut", (amount_in, is_token0_to_token1), g.gas_for_token_ops, 0, g).await
-}
-
-pub async fn pair_swap_exact_in(
-    pair: ActorId,
-    amount_in: U256,
-    amount_out_min: U256,
-    is_token0_to_token1: bool,
-    deadline_ms: u64,
-    g: &GasConfig,
-) -> Result<(), CallError> {
-    call_null(
-        pair,
-        "Pair",
-        "SwapExactTokensForTokens",
-        (amount_in, amount_out_min, is_token0_to_token1, deadline_ms),
-        g.gas_for_add_liquidity,
-        0,
-        g,
-    )
-    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,6 +397,6 @@ mod tests {
             admin_id: ActorId::zero(),
         };
         let payload = vft_init_payload(&init);
-        assert!(payload.starts_with(&String::from("New").encode()));
+        assert!(payload.starts_with(&String::from("NewLocked").encode()));
     }
 }

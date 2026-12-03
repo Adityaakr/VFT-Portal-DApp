@@ -1,6 +1,7 @@
 'use client'
 
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
+import dynamic from 'next/dynamic'
 import Image from 'next/image'
 import { useAtom } from 'jotai'
 
@@ -12,10 +13,16 @@ import { cn, getGatewayUrl, parseUnits, uploadToIpfs } from '@/lib/utils'
 import { useMessages } from '@/lib/sails/use-send-message-factory'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Input } from '@/components/ui/input'
-import { describeError, launchpadEnabled, useLaunchpad, useRaiseTarget, vouchersEnabled } from '@/lib/sails/use-launchpad'
-import { formatVara, parseVara } from '@/lib/curve'
-import { CURVE } from '@/lib/consts'
+import { describeError, useLaunchpad, vouchersEnabled } from '@/lib/sails/use-launchpad'
+import { formatTokens, formatVara, parseVara } from '@/lib/curve'
+import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
 import Link from 'next/link'
+
+// The literal env check lets the bundler drop the widget (and Cloudflare's script) from builds
+// that have no site key.
+const Turnstile = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY
+	? dynamic(() => import('@/components/common/turnstile/turnstile'), { ssr: false })
+	: null
 
 interface Props {
 	data: ICreateTokenForm | undefined
@@ -41,10 +48,14 @@ export const ConfirmCreate = ({ data }: Props) => {
 	const [acceptTerms, setAcceptTerms] = useState(false)
 	const { walletAccount } = useAuth()
 	const sendMessage = useMessages()
-	const { launch } = useLaunchpad()
-	const { data: curveConfig } = useRaiseTarget()
+	const { launch, canWrite, config: curveConfig } = useLaunchpad()
 	const alert = useAlert()
-	const curve = mode === 'curve' && launchpadEnabled()
+	const curve = mode === 'curve' && CURVE_ENABLED
+	// Human check for the image upload; a token works once, so a new one is asked for after each try.
+	const [turnstileToken, setTurnstileToken] = useState('')
+	const [turnstileRound, setTurnstileRound] = useState(0)
+	// The image already pinned in this session, so a retried signature does not upload it again.
+	const uploaded = useRef<{ file: File; url: string } | undefined>(undefined)
 
 	const onCreate = async () => {
 		if (!data) return
@@ -55,7 +66,13 @@ export const ConfirmCreate = ({ data }: Props) => {
 		setIsPending(true)
 
 		try {
-			const [ipfsUrl] = await uploadToIpfs([data.image])
+			let ipfsUrl = uploaded.current && uploaded.current.file === data.image ? uploaded.current.url : undefined
+			if (!ipfsUrl) {
+				;[ipfsUrl] = await uploadToIpfs([data.image], turnstileToken || undefined).finally(() => {
+					if (Turnstile) setTurnstileRound((n) => n + 1)
+				})
+				uploaded.current = { file: data.image, url: ipfsUrl }
+			}
 			const linkIPFSImage = getGatewayUrl(ipfsUrl)
 			setImageLink(linkIPFSImage)
 			if (!walletAccount || !linkIPFSImage) return
@@ -79,7 +96,8 @@ export const ConfirmCreate = ({ data }: Props) => {
 						...external_links,
 					},
 					value,
-					BigInt(0)
+					BigInt(0),
+					(message) => alert.info(message)
 				)
 				setCreatedToken(result.token)
 				if (result.firstBuySkipped) {
@@ -131,7 +149,12 @@ export const ConfirmCreate = ({ data }: Props) => {
 			: firstBuyPlanck > BigInt(0) && curveConfig && firstBuyPlanck < curveConfig.minTradeVara
 				? `Minimum first buy is ${formatVara(curveConfig.minTradeVara, 0)} VARA`
 				: ''
-	const canConfirm = !isPending && (!curve || (acceptTerms && !firstBuyError))
+	// A curve launch waits for the launchpad's on-chain config: fees and supply shown here come from it.
+	const canConfirm =
+		!isPending &&
+		(!Turnstile || !!turnstileToken || uploaded.current?.file === data?.image) &&
+		(!curve || (acceptTerms && !firstBuyError && canWrite && !!curveConfig))
+	const pct = (bps: number) => (bps / 100).toFixed(1).replace(/\.0$/, '')
 
 	return (
 		<div className="flex flex-col items-center gap-3 overflow-hidden">
@@ -202,7 +225,9 @@ export const ConfirmCreate = ({ data }: Props) => {
 										<span className="text-sm text-[#A4AAB6]">{curve ? 'Supply / Curve target' : 'Decimals'}</span>
 										<p>
 											{curve
-												? `1,000,000,000 / ${curveConfig ? formatVara(curveConfig.raiseTargetVara, 0) : '…'} VARA`
+												? curveConfig
+													? `${formatTokens(curveConfig.totalSupply, 0, curveConfig.decimals)} / ${formatVara(curveConfig.raiseTargetVara, 0)} VARA`
+													: 'Loading…'
 												: data.decimals}
 										</p>
 									</div>
@@ -267,11 +292,18 @@ export const ConfirmCreate = ({ data }: Props) => {
 									<>
 										<div className="flex flex-col rounded-lg border-2 border-[#2E3B55]">
 											{vouchersEnabled() && (
-												<InfoRow label="Gas sponsored by Tokenator" value="one launch per wallet per day" />
+												<InfoRow
+													label="Gas sponsored by Tokenator"
+													value="one launch per wallet per day · your wallet asks for one extra signature to prove it is yours"
+												/>
 											)}
 											<InfoRow
-												label="Trade fee 1 %"
-												value={`${((curveConfig?.creatorFeeBps ?? 50) / 100).toFixed(1)} % you / ${(((curveConfig?.feeBps ?? 100) - (curveConfig?.creatorFeeBps ?? 50)) / 100).toFixed(1)} % protocol`}
+												label={curveConfig ? `Trade fee ${pct(curveConfig.feeBps)} %` : 'Trade fee'}
+												value={
+													curveConfig
+														? `${pct(curveConfig.creatorFeeBps)} % you / ${pct(curveConfig.feeBps - curveConfig.creatorFeeBps)} % protocol`
+														: 'Loading…'
+												}
 											/>
 											<InfoRow
 												label="Lists on RivrDEX"
@@ -315,6 +347,15 @@ export const ConfirmCreate = ({ data }: Props) => {
 										</label>
 									</>
 								)}
+							</div>
+						)}
+
+						{Turnstile && (
+							<div className="font-poppins flex flex-col gap-2">
+								<Turnstile siteKey={TURNSTILE_SITE_KEY} onToken={setTurnstileToken} resetKey={turnstileRound} />
+								<p className="text-center text-[12px] text-[#FDFDFD]/60">
+									A quick check that you are human, so the image upload stays free for everyone.
+								</p>
 							</div>
 						)}
 

@@ -82,7 +82,8 @@ const tokenFields = z
 		),
 		description: z
 			.string()
-			.regex(/^[\x00-\x7F]+$/, { message: 'Only Latin letters are allowed' })
+			// Printable ASCII on one line: the launchpad rejects control characters (line breaks included).
+			.regex(/^[\x20-\x7E]+$/, { message: 'Only Latin letters, digits and punctuation on one line are allowed' })
 			.min(2, { message: 'Description must be at least 2 characters long' })
 			.max(500, {
 				message: 'Description must be no more than 500 characters long',

@@ -29,10 +29,12 @@ type Bar = { time: UTCTimestamp; open: number; high: number; low: number; close:
 
 const CANDLES_QUERY = `query Candles($token: String!, $interval: Int!) {
   curveLaunchById(id: $token) { v0 t0 }
-  curveCandles(where: { launch: { id_eq: $token }, interval_eq: $interval }, orderBy: bucketStart_ASC, limit: 1000) {
+  curveCandles(where: { launch: { id_eq: $token }, interval_eq: $interval }, orderBy: bucketStart_DESC, limit: 1000) {
     bucketStart open high low close volumeVara
   }
 }`
+
+const CANDLE_LIMIT = 1000
 
 // Tokenator palette (globals.css): lime primary for up, form error red for down.
 const UP = '#B4FF69'
@@ -134,8 +136,13 @@ export function PriceChart({ token, className }: { token: HexString; className?:
 		// Indexer candles open at the price after their first trade. The first candle really opens
 		// at the launch price (v0 / t0); every later one opens at the previous close.
 		const l = data.curveLaunchById
-		let prevClose: number | undefined = l ? conv(initialPriceE18(l.v0, l.t0)) : undefined
-		return data.curveCandles.map((k) => {
+		// The query returns the newest 1000 candles, newest first; the chart wants them oldest first.
+		const ordered = [...data.curveCandles].reverse()
+		// Only a series that reaches back to the launch opens at the launch price; a full page was
+		// cut off, so its first candle keeps its own open.
+		const complete = ordered.length < CANDLE_LIMIT
+		let prevClose: number | undefined = l && complete ? conv(initialPriceE18(l.v0, l.t0)) : undefined
+		return ordered.map((k) => {
 			const time = Math.floor(Date.parse(k.bucketStart) / 1000) as UTCTimestamp
 			const close = conv(k.close)
 			const open = prevClose ?? conv(k.open)

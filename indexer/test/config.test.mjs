@@ -1,0 +1,46 @@
+// Environment validation (node --test, no DB needed).
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+process.env.RPC_ENDPOINT ??= 'ws://127.0.0.1:9944'
+process.env.FACTORY_PROGRAM ??= '0x' + '01'.repeat(32)
+const { ConfigError, describeConfig, loadConfig } = await import('../lib/config.js')
+
+const FACTORY = '0x' + 'f1'.repeat(32), LP = '0x' + 'ab'.repeat(32)
+const base = { RPC_ENDPOINT: 'ws://x', FACTORY_PROGRAM: FACTORY }
+
+test('program ids are lower-cased and validated', () => {
+  const c = loadConfig({ ...base, FACTORY_PROGRAM: FACTORY.toUpperCase().replace('0X', '0x'), LAUNCHPAD_PROGRAM: '0x' + 'AB'.repeat(32) })
+  assert.equal(c.factoryProgram, FACTORY)
+  assert.equal(c.launchpadProgram, LP)
+  for (const bad of ['0x01', 'ab'.repeat(32), '0x' + 'zz'.repeat(32), LP + '00', 'off']) {
+    assert.throws(() => loadConfig({ ...base, LAUNCHPAD_PROGRAM: bad }), (e) => e instanceof ConfigError && /LAUNCHPAD_PROGRAM/.test(e.message), bad)
+    assert.throws(() => loadConfig({ ...base, FACTORY_PROGRAM: bad }), (e) => e instanceof ConfigError && /FACTORY_PROGRAM/.test(e.message), bad)
+  }
+})
+
+test('launchpad is optional; DNS is off unless DNS_API_URL is set', () => {
+  const c = loadConfig(base)
+  assert.equal(c.launchpadProgram, undefined)
+  assert.equal(c.dnsApiUrl, undefined)
+  assert.equal(loadConfig({ ...base, LAUNCHPAD_PROGRAM: '' }).launchpadProgram, undefined)
+  assert.equal(loadConfig({ ...base, DNS_API_URL: 'off' }).dnsApiUrl, undefined)
+  assert.equal(loadConfig({ ...base, DNS_API_URL: 'https://dns.example/' }).dnsApiUrl, 'https://dns.example')
+  assert.throws(() => loadConfig({ ...base, DNS_API_URL: 'ftp://x' }), ConfigError)
+})
+
+test('a factory needs FACTORY_PROGRAM or an explicit DNS_API_URL', () => {
+  assert.throws(() => loadConfig({ RPC_ENDPOINT: 'ws://x' }), (e) => e instanceof ConfigError && /FACTORY_PROGRAM/.test(e.message))
+  const c = loadConfig({ RPC_ENDPOINT: 'ws://x', DNS_API_URL: 'https://dns.example' })
+  assert.equal(c.factoryProgram, undefined)
+  assert.match(describeConfig(c), /launchpad: disabled; factory: resolved by DNS name "tokenator.club" at https:\/\/dns.example/)
+})
+
+test('the startup line names the active programs', () => {
+  assert.equal(describeConfig(loadConfig({ ...base, LAUNCHPAD_PROGRAM: LP })), `[config] launchpad: ${LP}; factory: ${FACTORY} (FACTORY_PROGRAM, DNS not used)`)
+})
+
+test('MAX_TRANSFER_RECIPIENTS must be a positive integer', () => {
+  assert.equal(loadConfig(base).maxTransferRecipients, 500)
+  assert.equal(loadConfig({ ...base, MAX_TRANSFER_RECIPIENTS: '50' }).maxTransferRecipients, 50)
+  for (const bad of ['0', '-1', 'x', '1.5']) assert.throws(() => loadConfig({ ...base, MAX_TRANSFER_RECIPIENTS: bad }), ConfigError)
+})

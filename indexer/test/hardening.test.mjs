@@ -1,0 +1,302 @@
+// Hardening regressions against the compiled code with an in-memory Store (node --test, no DB).
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+process.env.RPC_ENDPOINT ??= 'ws://127.0.0.1:9944'
+process.env.FACTORY_PROGRAM ??= '0x' + '01'.repeat(32)
+const { config } = await import('../lib/config.js')
+const { LocalStorage } = await import('../lib/processing/storage/local.storage.js')
+const { EntitiesService } = await import('../lib/processing/entities.service.js')
+const { BatchService } = await import('../lib/processing/batch.service.js')
+const { LaunchpadHandler } = await import('../lib/processing/launchpad/launchpad.handler.js')
+const { TransferredToUsersHandler } = await import('../lib/processing/coin/transferred-to-users.handler.js')
+const { MintedHandler } = await import('../lib/processing/coin/minted.handler.js')
+const { BurnedHandler } = await import('../lib/processing/coin/burned.handler.js')
+const { MemeCreatedHandler } = await import('../lib/processing/factory/meme-created.handler.js')
+const { EventsProcessing, LaunchpadDecodeError } = await import('../lib/processing/events.processing.js')
+const { getLaunchpadEventsParser } = await import('../lib/types/launchpad.events.js')
+const { getCoinEventsParser } = await import('../lib/types/coin.events.js')
+const { DnsService } = await import('../lib/dns/dns.service.js')
+const { Coin, CurveLaunch, AccountBalance, Factory, Transfer, MemcoinFactoryEvent } = await import('../lib/model/index.js')
+
+const FACTORY = process.env.FACTORY_PROGRAM
+const LP = '0x' + 'aa'.repeat(32), TOKEN = '0x' + '11'.repeat(32), PAIR = '0x' + 'bb'.repeat(32)
+const A = '0x' + 'a1'.repeat(32), B = '0x' + 'b2'.repeat(32), CREATOR = '0x' + 'c3'.repeat(32)
+const NULL = '0x' + '00'.repeat(32)
+const addr = (i) => '0x' + i.toString(16).padStart(64, '0')
+const T0 = new Date('2026-10-19T12:00:00Z')
+const info = (n, source = TOKEN) => ({ blockNumber: n, source, destination: NULL, messageId: '0x' + n.toString(16), txHash: '0x' + n.toString(16), timestamp: new Date(T0.getTime() + n * 1000) })
+
+// Like Postgres: a NUL byte in a text value fails the whole save.
+const hasNul = (v) => (typeof v === 'string' ? v.includes('\u0000') : Array.isArray(v) ? v.some(hasNul) : false)
+
+class FakeStore {
+  tables = new Map()
+  queries = []
+  t(cls) { const k = cls.name; if (!this.tables.has(k)) this.tables.set(k, new Map()); return this.tables.get(k) }
+  async save(x) {
+    for (const e of Array.isArray(x) ? x : [x]) {
+      for (const [k, v] of Object.entries(e)) if (hasNul(v)) throw new Error(`invalid byte sequence for encoding "UTF8": 0x00 (${e.constructor.name}.${k})`)
+      this.t(e.constructor).set(e.id, Object.assign(Object.create(Object.getPrototypeOf(e)), e))
+    }
+  }
+  match(r, where) {
+    return Object.entries(where).every(([k, v]) => {
+      if (v && typeof v === 'object' && Array.isArray(v.value)) return v.value.includes(r[k]) // In([...])
+      if (v && typeof v === 'object') return r[k]?.id === v.id
+      return r[k] === v
+    })
+  }
+  copy(r) { return Object.assign(Object.create(Object.getPrototypeOf(r)), r) }
+  async findOne(cls, { where }) { this.queries.push(cls.name); const r = [...this.t(cls).values()].find((r) => this.match(r, where)); return r ? this.copy(r) : undefined }
+  async find(cls, { where = {} } = {}) { this.queries.push(cls.name); return [...this.t(cls).values()].filter((r) => this.match(r, where)).map((r) => this.copy(r)) }
+  async remove() {}
+}
+
+async function mk(store = new FakeStore()) {
+  const storage = new LocalStorage(store)
+  await storage.waitInit()
+  const state = { store, storage }
+  state.batch = async (fn) => {
+    storage.setStore(store)
+    const svc = new EntitiesService(storage, new BatchService(store), new DnsService(undefined))
+    await svc.init()
+    await fn(svc)
+    await svc.saveAll()
+  }
+  return state
+}
+const coinOf = (s) => s.store.findOne(Coin, { where: { id: TOKEN } })
+const balanceOf = async (s, a) => (await s.store.findOne(AccountBalance, { where: { address: a, coin: { id: TOKEN } } }))?.balance ?? 0n
+const launched = { type: 'Launched', token: TOKEN, creator: CREATOR, name: 'N', symbol: 'S', decimals: 18, description: '', image: '', v0: 10n ** 12n, t0: 10n ** 27n, curveSupply: 800n, poolTokens: 200n, raiseTargetVara: 1000n }
+const lp = new LaunchpadHandler(LP)
+const toUsers = (svc, n, from, to, amount) => new TransferredToUsersHandler().handle({ type: 'TransferredToUsers', from, to, amount }, info(n), svc)
+const silent = async (fn) => {
+  const saved = { log: console.log, warn: console.warn, error: console.error }
+  const lines = { warn: [], error: [] }
+  console.log = () => {}
+  console.warn = (...a) => lines.warn.push(a.join(' '))
+  console.error = (...a) => lines.error.push(a.join(' '))
+  try { await fn(lines) } finally { Object.assign(console, saved) }
+  return lines
+}
+
+// SCALE: compact-length-prefixed strings, Sails event = service name + event name + body
+const str = (v) => { const b = Buffer.from(v); assert.ok(b.length < 64); return Buffer.concat([Buffer.from([b.length << 2]), b]) }
+const bytes32 = (hex) => Buffer.from(hex.slice(2), 'hex')
+const u = (v, n) => { const b = Buffer.alloc(n); let x = BigInt(v); for (let i = 0; i < n; i++) { b[i] = Number(x & 0xffn); x >>= 8n } return b }
+const hex = (b) => '0x' + b.toString('hex')
+const launchedPayload = (name, description) => hex(Buffer.concat([
+  str('Launchpad'), str('Launched'), bytes32(TOKEN), bytes32(CREATOR), str(name), str('SYM'), Buffer.from([18]), str(description), str('ipfs://x'),
+  u(10n ** 12n, 32), u(10n ** 27n, 32), u(800, 32), u(200, 32), u(1000, 16), u(100, 2), u(50, 2), Buffer.alloc(32, 7),
+]))
+
+test('a NUL byte in launched token metadata is stripped before it reaches Postgres', async () => {
+  const s = await mk()
+  const parser = await getLaunchpadEventsParser()
+  await silent(async () => {
+    await s.batch(async (svc) => {
+      const p = new EventsProcessing(svc, undefined, undefined, parser, lp)
+      const event = await p.handleLaunchpadEvent(launchedPayload('Do\u0000ge‮', 'a\u0000b\nc'), info(1, LP))
+      assert.equal(event.name, 'Doge')
+      assert.equal(p.logSummary(1, 1), 0)
+    })
+  })
+  const c = await coinOf(s)
+  assert.equal(c.name, 'Doge')
+  assert.equal(c.description, 'ab c')
+  const [row] = [...s.store.t(MemcoinFactoryEvent).values()]
+  assert.equal(JSON.parse(row.raw).name, 'Doge')
+})
+
+test('handlers sanitize even an event that did not come through the parser', async () => {
+  const s = await mk()
+  await silent(() => s.batch(async (svc) => {
+    await lp.handle({ ...launched, name: 'x\u0000'.repeat(200), symbol: 'S\u0000YM', description: 'd'.repeat(9000), image: 'i'.repeat(9000) }, info(1, LP), svc)
+    await lp.handle({ type: 'GraduationFailed', token: TOKEN, step: 'AddLiquidity', reason: 'r\u0000'.repeat(5000), retryable: true }, info(2, LP), svc)
+    await new MemeCreatedHandler().handle({ type: 'MemeCreated', address: PAIR, memeId: '7', config: { name: 'M\u0000', symbol: 'M', decimals: 12, description: 'x\u0007', initialSupply: 5n, maxSupply: 5n, admin: A, initialCapacity: 5n, image: 'u\u0000', twitter: null, telegram: 't‮', discord: undefined, website: 'w'.repeat(999), tokenomics: null } }, info(3, FACTORY), svc)
+  }))
+  const c = await coinOf(s)
+  assert.equal(c.name.length, 64); assert.equal(c.symbol, 'SYM'); assert.equal(c.description.length, 500); assert.equal(c.image.length, 256)
+  const l = await s.store.findOne(CurveLaunch, { where: { id: TOKEN } })
+  assert.equal(l.failReason.length, 500); assert.equal(l.status, 'FAILED')
+  const m = await s.store.findOne(Coin, { where: { id: PAIR } })
+  assert.deepEqual([m.name, m.description, m.image, m.twitter, m.telegram, m.discord, m.website.length], ['M', 'x', 'u', null, 't', null, 256])
+})
+
+test('graduation: the new step names are stored as they come; removed and unknown events are ignored', async () => {
+  const s = await mk()
+  const parser = await getLaunchpadEventsParser()
+  const steps = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara', 'AddLiquidity', 'BurnLp', 'UnlockTransfers', 'RevokeMinter', 'RevokeBurner', 'RevokeAdmin', 'Settle', 'Done']
+  const lines = await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, undefined, undefined, parser, lp)
+    await lp.handle(launched, info(1, LP), svc)
+    for (const [i, step] of steps.entries()) {
+      // unit enum variant = its index in the IDL
+      const event = await p.handleLaunchpadEvent(hex(Buffer.concat([str('Launchpad'), str('GraduationStep'), bytes32(TOKEN), Buffer.from([i])])), info(2 + i, LP))
+      assert.equal(event?.step, step)
+      assert.equal((await svc.getCurveLaunch(TOKEN)).gradStep, step)
+    }
+    // an event the contract no longer has, one it does not have yet, another service, and bytes that are no Sails event
+    for (const payload of [
+      hex(Buffer.concat([str('Launchpad'), str('ImbalancedListing'), bytes32(TOKEN), bytes32(PAIR), u(1, 32), u(2, 32)])),
+      hex(Buffer.concat([str('Launchpad'), str('Mystery'), Buffer.alloc(8)])),
+      hex(Buffer.concat([str('Other'), str('Launched'), Buffer.alloc(8)])),
+      '0x01', '0x00', '0xff'.padEnd(20, 'f'),
+    ]) assert.equal(await p.handleLaunchpadEvent(payload, info(50, LP)), null)
+    assert.equal(p.logSummary(1, 50), 0)
+  }))
+  assert.equal(lines.error.length, 0)
+  assert.match(lines.warn.at(-1), /blocks 1-50: 6 unknown event\(s\) ignored \(launchpad 6\)/)
+})
+
+test('a launchpad event the IDL names but cannot decode is fatal', async () => {
+  const s = await mk()
+  const parser = await getLaunchpadEventsParser()
+  // GraduationStep with a step index the IDL does not have: IDL drift
+  const drifted = hex(Buffer.concat([str('Launchpad'), str('GraduationStep'), bytes32(TOKEN), Buffer.from([200])]))
+  await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, undefined, undefined, parser, lp)
+    await assert.rejects(p.handleLaunchpadEvent(drifted, info(9, LP)), (e) => e instanceof LaunchpadDecodeError && /9-0x9: cannot decode a launchpad event/.test(e.message))
+  }))
+})
+
+test('handler errors stay isolated, are counted, and the batch says so at error level', async () => {
+  const s = await mk()
+  const parser = await getLaunchpadEventsParser()
+  const coinParser = await getCoinEventsParser()
+  const boom = { handle: async () => { throw new Error('boom') } }
+  const lines = await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, undefined, coinParser, parser, boom)
+    assert.equal(await p.handleLaunchpadEvent(launchedPayload('N', ''), info(1, LP)), null)
+    assert.equal(await p.handleLaunchpadEvent(launchedPayload('N', ''), info(2, LP)), null)
+    // a curve token event coin.idl does not know (TransfersUnlocked) is ignored, not an error
+    assert.equal(await p.handleCoinEvent(hex(Buffer.concat([str('Vft'), str('TransfersUnlocked')])), info(3)), null)
+    assert.equal(await p.handleCoinEvent(hex(Buffer.concat([str('Nope'), str('Transfer')])), info(3)), null)
+    assert.equal(p.logSummary(1, 3), 2)
+    assert.equal(p.logSummary(4, 4), 0) // counters are per batch
+  }))
+  assert.equal(lines.error.filter((l) => /DROPPED/.test(l)).length, 1)
+  assert.match(lines.error.at(-1), /blocks 1-3: 2 event\(s\) DROPPED after a handler error \(launchpad 2\)/)
+  assert.match(lines.warn.at(-1), /2 unknown event\(s\) ignored \(coin 2\)/)
+})
+
+test('TransferredToUsers: duplicates folded, zero address and self skipped, one balance query', async () => {
+  const s = await mk()
+  await silent(async () => {
+    await s.batch(async (svc) => { await lp.handle(launched, info(1, LP), svc) })
+    await s.batch(async (svc) => { await toUsers(svc, 2, LP, [A], 10n) }) // A is stored
+    s.store.queries.length = 0
+    await s.batch(async (svc) => { await toUsers(svc, 3, LP, [A, B, A, NULL, LP, A, PAIR], 5n) })
+  })
+  assert.equal(s.store.queries.filter((q) => q === 'AccountBalance').length, 2) // the sender + one batched read
+  assert.equal(await balanceOf(s, A), 25n)
+  assert.equal(await balanceOf(s, B), 5n)
+  assert.equal(await balanceOf(s, PAIR), 5n)
+  assert.equal(await balanceOf(s, NULL), 0n)
+  assert.equal(await balanceOf(s, LP), 1000n - 10n - 7n * 5n) // the sender pays for every entry
+  const rows = [...s.store.t(Transfer).values()].filter((t) => t.blockNumber === 3)
+  assert.deepEqual(rows.map((t) => [t.to, t.amount]).sort(), [[A, 15n], [B, 5n], [PAIR, 5n]].sort())
+  assert.equal((await coinOf(s)).holders, 3) // A, B, PAIR; the launchpad is excluded
+})
+
+test('TransferredToUsers: recipients are capped and the truncation is logged', async () => {
+  const s = await mk()
+  const many = Array.from({ length: 2000 }, (_, i) => addr(0x1000 + i))
+  const lines = await silent(async () => {
+    await s.batch(async (svc) => { await lp.handle(launched, info(1, LP), svc) })
+    s.store.queries.length = 0
+    await s.batch(async (svc) => { await toUsers(svc, 2, LP, many, 0n) })
+  })
+  assert.equal([...s.store.t(Transfer).values()].length, config.maxTransferRecipients)
+  assert.equal(s.store.t(AccountBalance).size, config.maxTransferRecipients + 1)
+  assert.equal(s.store.queries.filter((q) => q === 'AccountBalance').length, 2)
+  assert.match(lines.error.join('\n'), /sent to 2000 addresses, only the first 500 are indexed.*1500 balances are skipped/)
+})
+
+test('holders: excluded addresses never count in Minted, Burned and TransferredToUsers', async () => {
+  const s = await mk()
+  await silent(() => s.batch(async (svc) => {
+    await lp.handle(launched, info(1, LP), svc)
+    await lp.handle({ type: 'Graduated', token: TOKEN, pair: PAIR, wvaraInPool: 1n, tokensInPool: 1n, lpBurned: 1n, rolesRenounced: false }, info(2, LP), svc)
+    await new MintedHandler().handle({ type: 'Minted', to: PAIR, amount: 10n }, info(3), svc)
+    await new MintedHandler().handle({ type: 'Minted', to: A, amount: 10n }, info(3), svc)
+    await toUsers(svc, 4, A, [PAIR, B], 5n) // A is emptied, B is new, PAIR is excluded
+    await new BurnedHandler().handle({ type: 'Burned', from: PAIR, amount: 15n }, info(5), svc) // PAIR to zero: not a holder leaving
+    await toUsers(svc, 6, LP, [PAIR], 1000n) // the excluded launchpad is emptied
+  }))
+  assert.equal((await coinOf(s)).holders, 1) // only B
+  assert.equal(await balanceOf(s, A), 0n)
+  assert.equal(await balanceOf(s, B), 5n)
+})
+
+test('launchpad id: recorded on first run, kept, and a change refuses to start', async () => {
+  const saved = config.launchpadProgram
+  const start = async (store, launchpad) => { config.launchpadProgram = launchpad; const st = new LocalStorage(store); await st.waitInit(); return st }
+  try {
+    await silent(async (lines) => {
+      const store = new FakeStore()
+      // a database that never had a launchpad records nothing
+      assert.equal((await start(store, undefined)).getFactory().launchpadProgram, undefined)
+      // the first id is recorded (with a warning, the database already has blocks)
+      assert.equal((await start(store, LP)).getFactory().launchpadProgram, LP)
+      assert.match(lines.warn.join('\n'), /launchpad events before the current block are not indexed/)
+      assert.equal((await store.findOne(Factory, { where: {} })).launchpadProgram, LP)
+      assert.equal((await store.findOne(Factory, { where: {} })).id, FACTORY)
+      // the same id starts
+      await start(store, LP)
+      // another id, or none, does not
+      await assert.rejects(start(store, PAIR), /LAUNCHPAD_PROGRAM changed: this database was indexed with 0xaa.*now it is 0xbb/)
+      await assert.rejects(start(store, undefined), /LAUNCHPAD_PROGRAM changed.*now it is not set/)
+      assert.equal((await store.findOne(Factory, { where: {} })).launchpadProgram, LP)
+      // a fresh database records without the warning
+      lines.warn.length = 0
+      assert.equal((await start(new FakeStore(), LP)).getFactory().launchpadProgram, LP)
+      assert.equal(lines.warn.length, 0)
+    })
+  } finally { config.launchpadProgram = saved }
+})
+
+test('FACTORY_PROGRAM is authoritative: DNS is never asked and a DNS-written address is put back', async () => {
+  const store = new FakeStore()
+  const STAGING = '0x' + 'ee'.repeat(32)
+  await store.save(new Factory({ id: FACTORY, address: STAGING, meta: '', coinMeta: '' }))
+  const dns = { enabled: true, getAddressByName: async () => { throw new Error('DNS must not be asked') } }
+  const storage = new LocalStorage(store)
+  await storage.waitInit()
+  const svc = new EntitiesService(storage, new BatchService(store), dns)
+  await silent(async () => { await svc.init(); await svc.saveAll() })
+  assert.equal((await store.findOne(Factory, { where: {} })).address, FACTORY)
+  assert.equal(svc.isFactory(FACTORY), true)
+  assert.equal(svc.isFactory(STAGING), false)
+})
+
+test('DNS: disabled without a URL; an outage neither throws out of the refresh nor is retried per batch', async () => {
+  const realFetch = globalThis.fetch
+  let calls = 0
+  try {
+    globalThis.fetch = async () => { calls += 1; throw new Error('network down') }
+    const off = new DnsService(undefined)
+    assert.equal(off.enabled, false)
+    assert.equal(await off.getAddressByName('tokenator.club'), undefined)
+    assert.equal(calls, 0)
+
+    const dns = new DnsService('https://dns.example')
+    await silent(async () => {
+      await dns.fetchContractAddress() // what the interval calls: must not reject
+      assert.equal(calls, 1)
+      await assert.rejects(dns.getAddressByName('tokenator.club'), /network down/)
+      assert.equal(await dns.getAddressByName('tokenator.club'), undefined) // cooling down
+      assert.equal(calls, 2)
+    })
+
+    // every fetch carries a timeout signal; a bad address is rejected, a good one lower-cased
+    let signal
+    globalThis.fetch = async (_url, init) => { signal = init?.signal; return { ok: true, status: 200, json: async () => ({ address: 'javascript:alert(1)' }) } }
+    await assert.rejects(new DnsService('https://dns.example').getAddressByName('x'), /Address not found/)
+    assert.ok(signal instanceof AbortSignal)
+    globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ address: '0x' + 'AB'.repeat(32) }) })
+    assert.equal(await new DnsService('https://dns.example').getAddressByName('x'), '0x' + 'ab'.repeat(32))
+    globalThis.fetch = async () => ({ ok: false, status: 502, json: async () => ({}) })
+    await assert.rejects(new DnsService('https://dns.example').getAddressByName('x'), /HTTP 502/)
+  } finally { globalThis.fetch = realFetch }
+})

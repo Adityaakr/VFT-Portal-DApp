@@ -3,6 +3,8 @@ type Factory @entity {
   address: String!
   meta: String!
   coinMeta: String!
+  "Curve Launch program this database was first indexed with; the indexer refuses to start with another one"
+  launchpadProgram: String
   coins: [Coin!]! @derivedFrom(field: "factory")
 }
 
@@ -32,7 +34,8 @@ type Coin @entity {
   factory: Factory!
   createdBy: String!
   timestamp: DateTime! @index
-  balances: [AccountBalance!]! @derivedFrom(field: "coin")
+  "The size estimate lets the API cost a query that nests balances without a limit (see --max-response-size)"
+  balances: [AccountBalance!]! @derivedFrom(field: "coin") @cardinality(value: 100)
   transfers: [Transfer!]! @derivedFrom(field: "coin")
   "CLASSIC for factory VFTs, CURVE for launchpad tokens"
   kind: CoinKind! @index

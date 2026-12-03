@@ -3,6 +3,12 @@ import { EventInfo } from "../event-info.type";
 import { MemeCreatedEvent } from "../../types/factory.events";
 import { IFactoryEventHandler } from "./factory.handler";
 import { Coin, CoinKind } from "../../model";
+import {
+  sanitizeDescription,
+  sanitizeName,
+  sanitizeOptionalUrl,
+  sanitizeSymbol,
+} from "../../sanitize";
 
 export class MemeCreatedHandler implements IFactoryEventHandler {
   async handle(
@@ -38,17 +44,17 @@ export class MemeCreatedHandler implements IFactoryEventHandler {
     const coin = new Coin({
       id: address,
       memeId,
-      name,
-      symbol,
+      name: sanitizeName(name),
+      symbol: sanitizeSymbol(symbol),
       decimals,
-      description,
+      description: sanitizeDescription(description),
       initialSupply,
-      image,
-      twitter,
-      telegram,
-      discord,
-      website,
-      tokenomics,
+      image: sanitizeOptionalUrl(image),
+      twitter: sanitizeOptionalUrl(twitter),
+      telegram: sanitizeOptionalUrl(telegram),
+      discord: sanitizeOptionalUrl(discord),
+      website: sanitizeOptionalUrl(website),
+      tokenomics: sanitizeOptionalUrl(tokenomics),
       circulatingSupply: initialSupply,
       burned: 0n,
       holders: 1,

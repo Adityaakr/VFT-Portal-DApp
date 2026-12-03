@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 process.env.RPC_ENDPOINT ??= 'ws://127.0.0.1:9944'
-process.env.FACTORY_PROGRAM ??= '0x01'
+process.env.FACTORY_PROGRAM ??= '0x' + '01'.repeat(32)
 const { LocalStorage } = await import('../lib/processing/storage/local.storage.js')
 const { EntitiesService } = await import('../lib/processing/entities.service.js')
 const { BatchService } = await import('../lib/processing/batch.service.js')
@@ -159,16 +159,26 @@ test('unknown token: trade / graduated / ready / transfer are ignored without th
   assert.equal(s.store.t(CurveLaunch).size, 0)
 })
 
-test('undecodable launchpad payloads never throw out of handleLaunchpadEvent', async () => {
+// Was "undecodable launchpad payloads never throw": since the hardening, only payloads the IDL
+// does not name are skipped; a Launched event whose body does not decode is IDL drift and fatal.
+test('launchpad payloads: unknown ones are skipped, a known event that does not decode throws', async () => {
   const s = await mk()
   const parser = await getLaunchpadEventsParser()
+  const { LaunchpadDecodeError } = await import('../lib/processing/events.processing.js')
   const hex = (b) => '0x' + Buffer.from(b).toString('hex')
   const prefix = Buffer.concat([Buffer.from([9 << 2]), Buffer.from('Launchpad'), Buffer.from([8 << 2]), Buffer.from('Launched')])
-  const cases = ['0x01', '0x00', '0xff'.padEnd(20, 'f'), hex(prefix), hex(Buffer.concat([prefix, Buffer.alloc(40, 1)])),
+  // An empty body decodes to zeros, i.e. the zero token, which is "not one of ours" and skipped.
+  const unknown = ['0x01', '0x00', '0xff'.padEnd(20, 'f'), hex(prefix),
     hex(Buffer.concat([Buffer.from([9 << 2]), Buffer.from('Launchpad'), Buffer.from([7 << 2]), Buffer.from('Mystery'), Buffer.alloc(8)]))]
-  await s.batch(async (svc) => {
-    const p = new EventsProcessing(svc, undefined, undefined, parser, lp)
-    for (const c of cases) await p.handleLaunchpadEvent(c, info(1, LP))
-  })
+  const drifted = [hex(Buffer.concat([prefix, Buffer.alloc(40, 1)]))]
+  const quiet = { warn: console.warn, error: console.error }
+  console.warn = console.error = () => {}
+  try {
+    await s.batch(async (svc) => {
+      const p = new EventsProcessing(svc, undefined, undefined, parser, lp)
+      for (const c of unknown) assert.equal(await p.handleLaunchpadEvent(c, info(1, LP)), null)
+      for (const c of drifted) await assert.rejects(p.handleLaunchpadEvent(c, info(1, LP)), LaunchpadDecodeError)
+    })
+  } finally { Object.assign(console, quiet) }
   assert.equal(s.store.t(CurveLaunch).size, 0)
 })

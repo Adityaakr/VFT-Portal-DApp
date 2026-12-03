@@ -156,6 +156,8 @@ pub fn config(vft_code: CodeId, factory: ActorId, wvara: ActorId) -> Config {
         min_free_balance: vara(5),
         graduation_timeout_blocks: 1_000,
         launch_cooldown_blocks: 0,
+        graduation_creator_share_bps: 5_000,
+        max_launches_per_day: 1_000,
         gas: gas_config(),
     }
 }

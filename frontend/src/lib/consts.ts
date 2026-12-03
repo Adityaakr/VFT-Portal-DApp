@@ -32,9 +32,15 @@ export const EXPLORER = {
 	),
 }
 
+/** The launchpad address, normalised. Anything that is not 0x + 64 hex digits counts as unset. */
+const launchpadAddress = (process.env.NEXT_PUBLIC_LAUNCHPAD_ADDRESS ?? '').trim().toLowerCase()
+
+/** True when this build points at a launchpad; every Curve Launch surface is gated on it. */
+export const CURVE_ENABLED = /^0x[0-9a-f]{64}$/.test(launchpadAddress)
+
 export const LAUNCHPAD = {
-	ADDRESS: publicEnv(process.env.NEXT_PUBLIC_LAUNCHPAD_ADDRESS, '') as HexString,
-	VOUCHER_API: publicEnv(process.env.NEXT_PUBLIC_VOUCHER_API, ''),
+	ADDRESS: (CURVE_ENABLED ? launchpadAddress : '') as HexString,
+	VOUCHER_API: publicEnv(process.env.NEXT_PUBLIC_VOUCHER_API, '').trim().replace(/\/+$/, ''),
 	RIVRDEX_APP: publicEnv(
 		process.env.NEXT_PUBLIC_RIVRDEX_APP,
 		'https://app.rivrdex.io',
@@ -43,15 +49,18 @@ export const LAUNCHPAD = {
 	TERMS_VERSION: 'tokenator-curve-terms-v1',
 }
 
-/** True when this build points at a launchpad; every Curve Launch surface is gated on it. */
-export const CURVE_ENABLED = (process.env.NEXT_PUBLIC_LAUNCHPAD_ADDRESS ?? '').trim().length === 66
+/** Cloudflare Turnstile site key for image uploads. Empty means the widget is never loaded. */
+export const TURNSTILE_SITE_KEY = (process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY ?? '').trim()
 
 export const CURVE = {
 	VARA_DECIMALS: 12,
+	/** Display fallback only; trades use `token_decimals` from the launchpad's on-chain config. */
 	TOKEN_DECIMALS: 18,
 	/** Blocks a trade stays valid after signing (~3 s blocks). */
 	DEADLINE_BLOCKS: 60,
 	QUOTE_POLL_MS: 3000,
 	/** Keep this much VARA aside for the existential deposit and gas. */
 	KEEP_VARA: BigInt(2) * BigInt(10) ** BigInt(12),
+	/** Price impact above which a trade needs an explicit confirmation tick. */
+	IMPACT_CONFIRM_BPS: 1500,
 }

@@ -10,11 +10,13 @@ import { useAuth } from '@/lib/hooks/use-auth'
 import { CURVE } from '@/lib/consts'
 import {
 	big,
+	canGraduateNow,
 	canSell,
 	formatTokens,
 	formatVara,
 	GRAD_STEP_INDEX,
 	GRAD_STEPS_TOTAL,
+	isReconcilable,
 	isTradable,
 	isUnwindableNow,
 	minOutWithSlippage,
@@ -28,7 +30,6 @@ import {
 	describeError,
 	useLaunchpad,
 	useQuote,
-	useRaiseTarget,
 	useVaraBalance,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
@@ -58,12 +59,14 @@ function Row({ label, value, highlight }: { label: string; value: string; highli
 }
 
 /** Parses user input; returns undefined for anything that is not a plain positive decimal. */
-function parseAmount(side: Side, raw: string): bigint | undefined {
+function parseAmount(side: Side, raw: string, decimals: number | undefined): bigint | undefined {
 	const value = raw.trim()
 	if (!value) return ZERO
 	if (!/^\d*\.?\d*$/.test(value) || value === '.') return undefined
 	try {
-		return side === 'buy' ? parseVara(value) : parseTokens(value)
+		if (side === 'buy') return parseVara(value)
+		// Token amounts are only parsed with the decimals the launchpad reports.
+		return decimals === undefined ? undefined : parseTokens(value, decimals)
 	} catch {
 		return undefined
 	}
@@ -80,8 +83,11 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const [walletOpen, setWalletOpen] = useState(false)
 	const alert = useAlert()
 	const { walletAccount } = useAuth()
-	const { buy, sell, graduate, unwind, isReady } = useLaunchpad()
-	const { data: config } = useRaiseTarget()
+	// The trade (side and amount) whose high price impact the user ticked; any other trade needs a new tick.
+	const [impactAcceptedFor, setImpactAcceptedFor] = useState('')
+	const { buy, sell, graduate, unwind, reconcile, isReady, canWrite, config } = useLaunchpad()
+	const decimals = config?.decimals
+	const fmtTokens = (units: bigint, digits = 2) => formatTokens(units, digits, decimals)
 	const { data: varaBalance } = useVaraBalance(walletAccount?.address)
 	const { data: tokenBalance } = useVftBalance(token, walletAccount?.decodedAddress)
 
@@ -89,7 +95,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 		if (aborted) setSide('sell')
 	}, [aborted])
 
-	const parsed = useMemo(() => exactAmount ?? parseAmount(side, amount), [amount, side, exactAmount])
+	const parsed = useMemo(() => exactAmount ?? parseAmount(side, amount, decimals), [amount, side, exactAmount, decimals])
 	const amountUnits = parsed ?? ZERO
 
 	const { data: quote, isError: quoteError } = useQuote(token, side, amountUnits)
@@ -99,6 +105,9 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const priceAfter = quote ? big(quote.price_after_e18) : price
 	const impactBps = price > ZERO ? Math.abs(Number(((priceAfter - price) * BigInt(10000)) / price)) : 0
 	const feePct = (Number(launch.fee_bps) / 100).toString()
+	const highImpact = !!quote && impactBps > CURVE.IMPACT_CONFIRM_BPS
+	const tradeKey = `${side}:${amountUnits}`
+	const impactAccepted = impactAcceptedFor === tradeKey
 
 	const tradable = side === 'buy' ? isTradable(launch, config?.headBlock) : canSell(launch, config?.headBlock)
 	const minTrade = config?.minTradeVara ?? ZERO
@@ -106,6 +115,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 
 	let blocker: string | undefined
 	if (!isReady) blocker = 'Connecting…'
+	else if (!canWrite) blocker = 'Loading the launchpad settings…'
 	else if (launch.state === 'Graduating' || launch.state === 'Ready')
 		blocker = `Graduating · step ${GRAD_STEP_INDEX[launch.step] ?? 1}/${GRAD_STEPS_TOTAL}`
 	else if (launch.busy) blocker = 'A trade is settling, try again in a moment'
@@ -117,10 +127,11 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	else if (side === 'buy' && walletAccount && balancesLoaded && amountUnits > (varaBalance ?? ZERO) - CURVE.KEEP_VARA)
 		blocker = `Insufficient VARA (keep ≥ ${formatVara(CURVE.KEEP_VARA, 0)} VARA for ED and gas)`
 	else if (side === 'sell' && walletAccount && tokenBalance !== undefined && amountUnits > tokenBalance)
-		blocker = `You hold ${formatTokens(tokenBalance)} ${symbol}`
+		blocker = `You hold ${fmtTokens(tokenBalance)} ${symbol}`
 	else if (quoteError) blocker = 'Quote unavailable'
 
-	const canSubmit = !!walletAccount && !blocker && amountUnits > ZERO && out > ZERO && !pending
+	const canSubmit =
+		!!walletAccount && !blocker && amountUnits > ZERO && out > ZERO && !pending && (!highImpact || impactAccepted)
 
 	const run = async (label: string, action: () => Promise<void>) => {
 		setPending(label)
@@ -141,7 +152,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				alert.success(
 					receipt.completed_curve
 						? 'You completed the curve. Graduation starts now.'
-						: `Bought ${formatTokens(big(receipt.tokens))} ${symbol}`
+						: `Bought ${fmtTokens(big(receipt.tokens))} ${symbol}`
 				)
 			} else {
 				const { receipt, deferred } = await sell(token, amountUnits, minOut)
@@ -162,6 +173,12 @@ export function TradePanel({ token, launch, symbol }: Props) {
 			alert.success(`Graduation step done: ${String(step)}`)
 		})
 
+	const onReconcile = () =>
+		run('Resolving', async () => {
+			await reconcile(token)
+			alert.success('The stuck trade is resolved. Trading is open again.')
+		})
+
 	const onUnwind = () =>
 		run('Unwinding', async () => {
 			await unwind(token)
@@ -180,7 +197,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 		<button
 			type="button"
 			onClick={onClick}
-			disabled={!enabled || !!pending || !walletAccount}
+			disabled={!enabled || !!pending || !walletAccount || !canWrite}
 			className="btn btn--primary font-ps2p w-full py-3 disabled:bg-[#D0D3D9]"
 		>
 			{label}
@@ -242,7 +259,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 								onClick={() => {
 									const units = ((tokenBalance ?? ZERO) * BigInt(pct)) / BigInt(100)
 									setExactAmount(units)
-									setAmount(formatTokens(units, 6).replace(/,/g, ''))
+									setAmount(fmtTokens(units, 6).replace(/,/g, ''))
 								}}
 								className="rounded-sm border-2 border-[#2E3B55] px-2 py-1 text-[12px] transition disabled:opacity-40 hocus:border-primary"
 							>
@@ -256,7 +273,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 					<span className="text-primary">
 						{side === 'buy'
 							? `${formatVara(varaBalance ?? ZERO)} VARA`
-							: `${formatTokens(tokenBalance ?? ZERO)} ${symbol}`}
+							: `${fmtTokens(tokenBalance ?? ZERO)} ${symbol}`}
 					</span>
 				</p>
 			)}
@@ -265,7 +282,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				<Row
 					label="You receive ≈"
 					value={
-						out > ZERO ? (side === 'buy' ? `${formatTokens(out)} ${symbol}` : `${formatVara(out)} VARA`) : '—'
+						out > ZERO ? (side === 'buy' ? `${fmtTokens(out)} ${symbol}` : `${formatVara(out)} VARA`) : '—'
 					}
 				/>
 				<Row label="Price impact" value={quote ? `${(impactBps / 100).toFixed(2)} %` : '—'} />
@@ -275,7 +292,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 					value={
 						out > ZERO
 							? side === 'buy'
-								? `${formatTokens(minOut)} ${symbol}`
+								? `${fmtTokens(minOut)} ${symbol}`
 								: `${formatVara(minOut)} VARA`
 							: '—'
 					}
@@ -304,10 +321,38 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				</div>
 			</div>
 
+			{highImpact && !blocker && (
+				<label className="flex cursor-pointer items-start gap-3 text-[12px]">
+					<input
+						type="checkbox"
+						checked={impactAccepted}
+						onChange={(e) => setImpactAcceptedFor(e.target.checked ? tradeKey : '')}
+						className="mt-0.5 size-4 accent-primary"
+					/>
+					<span className="text-[#FF4F4F]">
+						This trade moves the price by {(impactBps / 100).toFixed(1)} %. Tick to confirm you accept that.
+					</span>
+				</label>
+			)}
+
 			{blocker && <p className="text-[12px] text-[#FF4F4F]">{blocker}</p>}
 
-			{launch.state === 'Ready' && actionButton('Start graduation', onGraduate, true)}
-			{launch.state === 'Failed' && launch.fail_retryable && actionButton('Retry graduation', onGraduate, true)}
+			{isReconcilable(launch, config?.headBlock) && (
+				<>
+					{actionButton('Resolve stuck trade', onReconcile, true)}
+					<p className="text-center text-[11px] text-[#FDFDFD]/60">
+						A trade did not settle and is holding the curve. Anyone can clear it; it costs only gas.
+					</p>
+				</>
+			)}
+			{canGraduateNow(launch, config?.headBlock) && (
+				<>
+					{actionButton('Complete graduation', onGraduate, true)}
+					<p className="text-center text-[11px] text-[#FDFDFD]/60">
+						Anyone can trigger the next graduation step; it costs only gas.
+					</p>
+				</>
+			)}
 			{isUnwindableNow(launch, config?.headBlock) &&
 				actionButton('Unwind and reopen sells', onUnwind, true)}
 			{!['Ready', 'Failed', 'Graduating'].includes(launch.state) && (

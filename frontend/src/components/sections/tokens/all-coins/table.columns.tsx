@@ -8,7 +8,7 @@ import {
 	formatUnits,
 	prettyWord,
 } from '@/lib/utils'
-import { getSafeImageSrc } from '@/lib/sanitize'
+import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeImageSrc } from '@/lib/sanitize'
 import { Sprite } from '@/components/ui/sprite'
 import { Token } from '@/lib/hooks/use-fetch-coins'
 
@@ -48,7 +48,9 @@ export const coinsTypesTableColumns: ColumnDef<Token>[] = [
 		accessorFn: (row) => row.name,
 		id: 'name',
 		cell: (info) => (
-			<div className="flex h-full flex-col">{info.row.original.name}</div>
+			<div className="flex h-full max-w-[220px] flex-col truncate" title={cleanText(info.row.original.name)}>
+				{cleanLabel(info.row.original.name, NAME_MAX)}
+			</div>
 		),
 		header: () => <div className="group flex items-center">Name</div>,
 		enableSorting: false,
@@ -57,7 +59,7 @@ export const coinsTypesTableColumns: ColumnDef<Token>[] = [
 		accessorFn: (row) => row.symbol,
 		id: 'symbol',
 		cell: (info) => (
-			<div className="text-center">{info.row.original.symbol}</div>
+			<div className="text-center">{cleanLabel(info.row.original.symbol, SYMBOL_MAX)}</div>
 		),
 		header: () => (
 			<div className="group flex items-center justify-center">Symbol</div>

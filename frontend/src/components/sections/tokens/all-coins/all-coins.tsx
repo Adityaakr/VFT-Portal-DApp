@@ -16,7 +16,7 @@ import { BackButton } from '@/components/common/back-button'
 import { coinsTypesTableColumns } from './table.columns'
 import { useFetchCoins, type CoinFilter } from '@/lib/hooks/use-fetch-coins'
 import { SegmentedControl } from '@/components/sections/tokens/curve/segmented-control'
-import { launchpadEnabled } from '@/lib/sails/use-launchpad'
+import { CURVE_ENABLED } from '@/lib/consts'
 import { CurveBoard } from '@/components/sections/tokens/curve/curve-board'
 import { fuzzyFilter } from '@/components/common/data-table/fuzzy-filter'
 
@@ -63,7 +63,7 @@ export const AllCoins = () => {
 
 	const table = useReactTable({
 		data: tokenData,
-		columns: launchpadEnabled() ? coinsTypesTableColumns : coinsTypesTableColumns.filter((c) => c.id !== 'status'),
+		columns: CURVE_ENABLED ? coinsTypesTableColumns : coinsTypesTableColumns.filter((c) => c.id !== 'status'),
 		getCoreRowModel: getCoreRowModel(),
 		filterFns: {
 			fuzzy: fuzzyFilter,
@@ -89,8 +89,8 @@ export const AllCoins = () => {
 	return (
 		<div className="ju my-10 flex flex-col gap-8">
 			<BackButton />
-			{launchpadEnabled() && <CurveBoard />}
-			{launchpadEnabled() && (
+			{CURVE_ENABLED && <CurveBoard />}
+			{CURVE_ENABLED && (
 				<SegmentedControl<CoinFilter>
 					value={filter}
 					onChange={setFilter}

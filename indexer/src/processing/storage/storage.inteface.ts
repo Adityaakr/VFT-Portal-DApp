@@ -13,6 +13,11 @@ export interface IStorage {
     address: string,
     contract: string
   ): Promise<AccountBalance | undefined>;
+  /** The stored balances of `addresses`, by address; an address without a row is absent. */
+  getAccountBalances(
+    addresses: string[],
+    contract: string
+  ): Promise<Map<string, AccountBalance>>;
   updateAccountBalance(balance: AccountBalance): Promise<void>;
 
   getCurveLaunch(token: string): Promise<CurveLaunch | undefined>;

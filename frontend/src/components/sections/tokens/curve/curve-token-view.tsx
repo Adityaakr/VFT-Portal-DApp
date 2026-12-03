@@ -7,8 +7,8 @@ import { useAlert } from '@gear-js/react-hooks'
 
 import { Sprite } from '@/components/ui/sprite'
 import { useAuth } from '@/lib/hooks/use-auth'
-import { LAUNCHPAD } from '@/lib/consts'
-import { big, formatTokens, formatVara, progressBps } from '@/lib/curve'
+import { CURVE, LAUNCHPAD } from '@/lib/consts'
+import { big, formatTokens, formatVara, isTransferLocked, progressBps, rivrdexPoolUrl } from '@/lib/curve'
 import {
 	age,
 	compact,
@@ -27,7 +27,7 @@ import {
 	useRaiseTarget,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
-import { getSafeHttpsUrl } from '@/lib/sanitize'
+import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeSocialUrl, linkHostname, type SocialPlatform } from '@/lib/sanitize'
 import { cn, copyToClipboard, prettyWord } from '@/lib/utils'
 import { StatusBadge } from './curve-progress'
 import { PriceChart } from './price-chart'
@@ -97,12 +97,10 @@ function HeaderBar({
 	const alert = useAlert()
 	const mcap = mcapFromE18(market?.curveLaunchById?.priceE18 ?? '0') || 0
 	const stats24 = market?.stats['24h']
-	const socials = [
-		['web', getSafeHttpsUrl(meta.website ?? undefined)],
-		['twitter', getSafeHttpsUrl(meta.twitter ?? undefined)],
-		['telegram', getSafeHttpsUrl(meta.telegram ?? undefined)],
-		['discord', getSafeHttpsUrl(meta.discord ?? undefined)],
-	].filter(([, h]) => !!h) as [string, string][]
+	// Links come from token metadata: each must be https and, for socials, on that platform's own host.
+	const socials = (['website', 'twitter', 'telegram', 'discord'] as SocialPlatform[])
+		.map((platform) => [platform, getSafeSocialUrl(platform, meta[platform])] as const)
+		.filter((entry): entry is readonly [SocialPlatform, string] => !!entry[1])
 
 	return (
 		<div className="font-poppins flex flex-wrap items-center gap-x-8 gap-y-4 rounded-2xl border border-[#2E3B55] bg-[#1D2C4B] px-5 py-4 max-sm:px-4">
@@ -140,8 +138,10 @@ function HeaderBar({
 							</span>
 						)}
 						{socials.map(([name, h]) => (
-							<Chip key={name} href={h} title={name}>
-								<Sprite name={name} color="#B4FF69" className="size-3.5" />
+							<Chip key={name} href={h} title={name === 'website' ? h : name}>
+								<Sprite name={name === 'website' ? 'web' : name} color="#B4FF69" className="size-3.5" />
+								{/* A website can be any host, so the host is spelled out. */}
+								{name === 'website' && <span className="max-w-[180px] truncate">{linkHostname(h)}</span>}
 							</Chip>
 						))}
 					</div>
@@ -160,7 +160,7 @@ function HeaderBar({
 
 // ---------------------------------------------------------------- trades
 
-function TradeRow({ t, symbol }: { t: TokenTrade; symbol: string }) {
+function TradeRow({ t, symbol, unit }: { t: TokenTrade; symbol: string; unit: bigint }) {
 	const buy = t.side === 'BUY'
 	return (
 		<div className="grid grid-cols-[22px_minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-0.5 px-4 py-2 text-[12px] transition hover:bg-[#FDFDFD]/[3%]">
@@ -170,7 +170,7 @@ function TradeRow({ t, symbol }: { t: TokenTrade; symbol: string }) {
 			<span className="truncate tabular-nums text-[#FDFDFD]/85">{prettyWord(t.trader, 4)}</span>
 			<span className={cn('text-right font-semibold tabular-nums', buy ? 'text-primary' : 'text-[#FF4F4F]')}>
 				{buy ? '+' : '−'}
-				{compact(Number(BigInt(t.tokens) / BigInt(10) ** BigInt(18)))} {symbol}
+				{compact(Number(BigInt(t.tokens) / unit))} {symbol}
 			</span>
 			<span className="text-[11px] text-[#FDFDFD]/45">{timeAgo(t.timestamp)}</span>
 			<span className="text-right text-[11px] tabular-nums text-[#FDFDFD]/55">
@@ -180,7 +180,7 @@ function TradeRow({ t, symbol }: { t: TokenTrade; symbol: string }) {
 	)
 }
 
-function TradesFeed({ market, symbol, me }: { market?: Market; symbol: string; me?: string }) {
+function TradesFeed({ market, symbol, me, unit }: { market?: Market; symbol: string; me?: string; unit: bigint }) {
 	const [tab, setTab] = useState<'recent' | 'yours'>('recent')
 	const trades = market?.curveTrades ?? []
 	const list = tab === 'yours' ? trades.filter((t) => t.trader === me) : trades
@@ -202,7 +202,7 @@ function TradesFeed({ market, symbol, me }: { market?: Market; symbol: string; m
 					{tab === 'yours' ? (me ? 'You have not traded this token yet.' : 'Connect a wallet to see your trades.') : 'No trades yet'}
 				</p>
 			) : (
-				list.slice(0, 200).map((t) => <TradeRow key={t.seq} t={t} symbol={symbol} />)
+				list.slice(0, 200).map((t) => <TradeRow key={t.seq} t={t} symbol={symbol} unit={unit} />)
 			)}
 		</Panel>
 	)
@@ -211,7 +211,7 @@ function TradesFeed({ market, symbol, me }: { market?: Market; symbol: string; m
 const th = 'pb-2 text-left text-[10px] font-medium uppercase tracking-wider text-[#FDFDFD]/45'
 const td = 'py-2.5 text-[13px] tabular-nums'
 
-function TradesTab({ market, symbol }: { market: Market; symbol: string }) {
+function TradesTab({ market, symbol, decimals }: { market: Market; symbol: string; decimals?: number }) {
 	if (!market.curveTrades.length) return <p className="py-8 text-center text-[13px] text-[#FDFDFD]/50">No trades yet</p>
 	return (
 		<div className="overflow-x-auto">
@@ -246,7 +246,7 @@ function TradesTab({ market, symbol }: { market: Market; symbol: string }) {
 								</span>
 							</td>
 							<td className={cn(td, 'text-right')}>{formatVara(BigInt(t.vara), 2)}</td>
-							<td className={cn(td, 'text-right')}>{formatTokens(BigInt(t.tokens), 0)}</td>
+							<td className={cn(td, 'text-right')}>{formatTokens(BigInt(t.tokens), 0, decimals)}</td>
 							<td className={cn(td, 'text-right text-[#FDFDFD]/70')}>{compact(mcapFromE18(t.priceAfterE18))}</td>
 							<td className={cn(td, 'text-right text-[#FDFDFD]/60')}>{timeAgo(t.timestamp)}</td>
 						</tr>
@@ -270,7 +270,7 @@ function holderTags(h: HolderView, launch: Launch, me?: string): Tag[] {
 	return tags
 }
 
-function HoldersTab({ market, launch, supply, me }: { market: Market; launch: Launch; supply: bigint; me?: string }) {
+function HoldersTab({ market, launch, supply, me, unit }: { market: Market; launch: Launch; supply: bigint; me?: string; unit: bigint }) {
 	if (!market.holders.length) return <p className="py-8 text-center text-[13px] text-[#FDFDFD]/50">No holders yet</p>
 	const pct = (b: string) => (supply > ZERO ? Number((BigInt(b) * BigInt(1_000_000)) / supply) / 10_000 : 0)
 	return (
@@ -307,7 +307,7 @@ function HoldersTab({ market, launch, supply, me }: { market: Market; launch: La
 									))}
 								</span>
 							</td>
-							<td className={cn(td, 'text-right')}>{compact(Number(BigInt(h.balance) / BigInt(10) ** BigInt(18)))}</td>
+							<td className={cn(td, 'text-right')}>{compact(Number(BigInt(h.balance) / unit))}</td>
 							<td className={cn(td, 'text-right')}>{pct(h.balance).toFixed(2)}%</td>
 							<td className={cn(td, 'text-right', h.bought ? 'text-primary' : 'text-[#FDFDFD]/40')}>
 								{h.bought ? `${compact(h.bought)} VARA` : '—'}
@@ -367,6 +367,7 @@ function Legend({ color, label, value }: { color: string; label: string; value: 
 function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenMeta; launch: Launch }) {
 	const { data: cfg } = useRaiseTarget()
 	const alert = useAlert()
+	const tokens = (units: bigint) => formatTokens(units, 0, cfg?.decimals)
 	const rows: [string, React.ReactNode][] = [
 		[
 			'Token address',
@@ -380,20 +381,34 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 				<AddressAvatar address={launch.creator as string} size={16} /> {prettyWord(launch.creator as string, 6)}
 			</span>,
 		],
-		['Total supply', `${formatTokens(big(launch.curve_supply) + big(launch.pool_tokens), 0)} ${meta.symbol}`],
-		['Sold on the curve', `${formatTokens(big(launch.curve_supply), 0)} ${meta.symbol}`],
-		['Reserved for the RivrDEX pool', `${formatTokens(big(launch.pool_tokens), 0)} ${meta.symbol}`],
+		['Total supply', `${tokens(big(launch.curve_supply) + big(launch.pool_tokens))} ${meta.symbol}`],
+		['Sold on the curve', `${tokens(big(launch.curve_supply))} ${meta.symbol}`],
+		['Reserved for the RivrDEX pool', `${tokens(big(launch.pool_tokens))} ${meta.symbol}`],
 		[
 			'Trade fee',
 			cfg
 				? `${cfg.feeBps / 100}% (${cfg.creatorFeeBps / 100}% to the creator, ${(cfg.feeBps - cfg.creatorFeeBps) / 100}% to the platform)`
 				: '—',
 		],
+		...(Number(launch.graduation_creator_share_bps) > 0
+			? ([
+					[
+						'Graduation fee',
+						`${formatVara(big(launch.graduation_fee), 2)} VARA, ${Number(launch.graduation_creator_share_bps) / 100}% of it claimable by the creator`,
+					],
+				] as [string, React.ReactNode][])
+			: []),
 		['Minting', 'Fixed supply. Mint, burn and admin roles are renounced at graduation.'],
+		[
+			'Transfers',
+			isTransferLocked(launch)
+				? 'Locked until graduation. Until then tokens move only through buys and sells on the curve.'
+				: 'Open. The token graduated and moves freely between wallets.',
+		],
 	]
 	return (
 		<div className="flex flex-col gap-5">
-			{meta.description && <p className="text-[14px] leading-relaxed text-[#FDFDFD]/85">{meta.description}</p>}
+			{meta.description && <p className="break-words text-[14px] leading-relaxed text-[#FDFDFD]/85">{meta.description}</p>}
 			<div className="overflow-hidden rounded-xl border border-[#2E3B55]">
 				{rows.map(([k, v]) => (
 					<div key={k} className="flex items-center justify-between gap-4 px-4 py-2.5 text-[13px] odd:bg-[#FDFDFD]/[2%]">
@@ -464,7 +479,7 @@ function Split({ l, r, a, b }: { l: string; r: string; a: number; b: number }) {
 	)
 }
 
-function CurveCard({ launch, market, symbol }: { launch: Launch; market?: Market; symbol: string }) {
+function CurveCard({ launch, market, symbol, decimals }: { launch: Launch; market?: Market; symbol: string; decimals?: number }) {
 	const graduated = launch.state === 'Graduated'
 	const done = graduated || launch.state === 'Ready' || launch.state === 'Graduating'
 	const bps = done ? 10_000 : progressBps(launch)
@@ -475,8 +490,8 @@ function CurveCard({ launch, market, symbol }: { launch: Launch; market?: Market
 		graduated
 			? ['Sent to pool', `${formatVara(big(launch.pool_vara), 2)} VARA`]
 			: ['Raised on curve', `${formatVara(big(launch.escrow), 2)} VARA`],
-		['Left on curve', `${formatTokens(big(launch.real_remaining), 0)} ${symbol}`],
-		['Reserved for pool', `${formatTokens(big(launch.pool_tokens), 0)} ${symbol}`],
+		['Left on curve', `${formatTokens(big(launch.real_remaining), 0, decimals)} ${symbol}`],
+		['Reserved for pool', `${formatTokens(big(launch.pool_tokens), 0, decimals)} ${symbol}`],
 	]
 	return (
 		<Panel
@@ -497,7 +512,7 @@ function CurveCard({ launch, market, symbol }: { launch: Launch; market?: Market
 			)}
 			{graduated && (
 				<a
-					href={`${LAUNCHPAD.RIVRDEX_APP}/pool/${launch.pair as string}`}
+					href={rivrdexPoolUrl(launch.pair as string)}
 					target="_blank"
 					rel="noreferrer"
 					className="text-primary flex items-center justify-between rounded-lg border border-[#B4FF69]/40 bg-[#B4FF69]/[6%] px-3 py-2 font-semibold transition hover:bg-[#B4FF69]/12"
@@ -589,7 +604,21 @@ export function CurveTokenSkeleton() {
 type CenterTab = 'holders' | 'trades' | 'about'
 
 /** pump.fun-style terminal for a curve token: trades feed, chart and tabs, and the trading rail. */
-export function CurveTokenView({ token, meta }: { token: HexString; meta: CurveTokenMeta }) {
+export function CurveTokenView({ token, meta: rawMeta }: { token: HexString; meta: CurveTokenMeta }) {
+	// Name, symbol and description are written by the token's creator: strip control and
+	// bidi-override characters once, here, before anything below renders them.
+	const meta = useMemo<CurveTokenMeta>(
+		() => ({
+			...rawMeta,
+			name: cleanLabel(rawMeta.name, NAME_MAX * 2),
+			symbol: cleanLabel(rawMeta.symbol, SYMBOL_MAX),
+			description: cleanText(rawMeta.description),
+		}),
+		[rawMeta]
+	)
+	const { data: cfg } = useRaiseTarget()
+	// Token base units per whole token, from the on-chain config once it has loaded.
+	const unit = BigInt(10) ** BigInt(cfg?.decimals ?? CURVE.TOKEN_DECIMALS)
 	const { walletAccount } = useAuth()
 	const me = walletAccount?.decodedAddress as string | undefined
 	const { data: launch, isLoading } = useLaunchInfo(token)
@@ -614,7 +643,7 @@ export function CurveTokenView({ token, meta }: { token: HexString; meta: CurveT
 				{/* The feed matches the centre column's height and scrolls inside itself; it never drives row height. */}
 				<div className="relative hidden min-w-0 xl:col-start-1 xl:row-span-2 xl:row-start-1 xl:block xl:self-stretch">
 					<div className="absolute inset-0">
-						<TradesFeed market={market} symbol={meta.symbol} me={me} />
+						<TradesFeed market={market} symbol={meta.symbol} me={me} unit={unit} />
 					</div>
 				</div>
 				<div className="min-w-0 lg:col-start-1 lg:row-start-1 xl:col-start-2">
@@ -623,7 +652,7 @@ export function CurveTokenView({ token, meta }: { token: HexString; meta: CurveT
 				<div className="flex min-w-0 flex-col gap-4 lg:col-start-2 lg:row-span-2 lg:row-start-1 xl:col-start-3">
 					<TradePanel token={token} launch={launch} symbol={meta.symbol} />
 					<ClaimsCard token={token} launch={launch} />
-					<CurveCard launch={launch} market={market} symbol={meta.symbol} />
+					<CurveCard launch={launch} market={market} symbol={meta.symbol} decimals={cfg?.decimals} />
 					<StatsCard market={market} />
 					{market && <HolderDistribution market={market} launch={launch} supply={supply} />}
 				</div>
@@ -648,9 +677,9 @@ export function CurveTokenView({ token, meta }: { token: HexString; meta: CurveT
 						) : !market ? (
 							<div className="h-40 animate-pulse rounded-md bg-[#FDFDFD]/[4%]" />
 						) : tab === 'holders' ? (
-							<HoldersTab market={market} launch={launch} supply={supply} me={me} />
+							<HoldersTab market={market} launch={launch} supply={supply} me={me} unit={unit} />
 						) : (
-							<TradesTab market={market} symbol={meta.symbol} />
+							<TradesTab market={market} symbol={meta.symbol} decimals={cfg?.decimals} />
 						)}
 					</Panel>
 				</div>

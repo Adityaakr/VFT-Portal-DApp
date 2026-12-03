@@ -1,11 +1,13 @@
 FROM node:20-alpine AS node
 RUN apk add g++ make python3
-RUN npm i -g @subsquid/cli@latest
-RUN npm i -g typescript@5.2.2
+# Pinned: an unpinned CLI changes the image on every build.
+RUN npm i -g @subsquid/cli@3.3.5
 WORKDIR /squid
 ADD package.json .
 ADD package-lock.json .
-RUN npm i @types/node
+ADD .npmrc .
+# Exactly the versions of package-lock.json (typescript included, as a dev dependency).
+RUN npm ci
 # remove if needed
 ADD assets assets
 # remove if needed
@@ -18,4 +20,6 @@ RUN npm run build
 
 ADD commands.json .
 ENV PROCESSOR_PROMETHEUS_PORT 3000
-CMD ["sqd", "process"]
+# The image is already built: apply the migrations and start. Nothing is fetched or compiled
+# when the container starts.
+CMD ["sqd", "process:prod"]

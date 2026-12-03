@@ -80,12 +80,6 @@ pub enum Event {
         reason: String,
         retryable: bool,
     },
-    ImbalancedListing {
-        token: ActorId,
-        pair: ActorId,
-        reserve0: U256,
-        reserve1: U256,
-    },
     Graduated {
         token: ActorId,
         pair: ActorId,
@@ -268,9 +262,12 @@ fn step_calls(step: GradStep, g: &GasConfig) -> Vec<u64> {
         GradStep::WrapVara => vec![t],
         GradStep::FindOrCreatePair => vec![t, g.gas_for_create_pair, t, t],
         GradStep::ApproveToken | GradStep::ApproveWvara => vec![t],
-        GradStep::AlignPrice => vec![t, t, t, g.gas_for_add_liquidity],
-        GradStep::AddLiquidity => vec![t, t, t, t, t, g.gas_for_add_liquidity],
-        GradStep::BurnLp | GradStep::RevokeMinter | GradStep::RevokeBurner | GradStep::RevokeAdmin => vec![t, t],
+        GradStep::AddLiquidity => vec![t, t, t, t, t, t, t, t, g.gas_for_add_liquidity],
+        GradStep::BurnLp
+        | GradStep::UnlockTransfers
+        | GradStep::RevokeMinter
+        | GradStep::RevokeBurner
+        | GradStep::RevokeAdmin => vec![t, t],
         GradStep::Settle => vec![t; 7],
         GradStep::Done => vec![],
     }
@@ -295,10 +292,8 @@ fn gas_needed(g: &GasConfig, calls: &[u64]) -> u64 {
 /// launches go to a successor launchpad.
 pub const MAX_LAUNCHES: usize = 10_000;
 pub const MAX_PAGE: u32 = 100;
-/// Alignment actions a launch takes before it lists at the pool's own price instead. A pool
-/// seeded deep and far off the curve price cannot be moved with our budget, and AlignPrice is
-/// past the unwindable steps, so without a bound such a seed would freeze the escrow for good.
-pub const MAX_ALIGN_ROUNDS: u8 = 8;
+/// Blocks in a day at 3 s blocks; the window of `Config::max_launches_per_day`.
+pub const DAY_BLOCKS: u32 = 28_800;
 
 /// Most gas one message may carry on Vara (the per-block limit).
 pub const MAX_MESSAGE_GAS: u64 = 750_000_000_000;
@@ -314,9 +309,9 @@ const ALL_STEPS: [GradStep; 12] = [
     GradStep::FindOrCreatePair,
     GradStep::ApproveToken,
     GradStep::ApproveWvara,
-    GradStep::AlignPrice,
     GradStep::AddLiquidity,
     GradStep::BurnLp,
+    GradStep::UnlockTransfers,
     GradStep::RevokeMinter,
     GradStep::RevokeBurner,
     GradStep::RevokeAdmin,
@@ -339,6 +334,8 @@ pub fn validate_config(c: &Config) {
     check(c.graduation_fee_vara >= c.pair_creation_fee_vara, "graduation fee below pair fee");
     check(!c.curve_supply.is_zero() && c.curve_supply < c.total_supply, "supplies");
     check(c.min_trade_vara > 0, "min trade");
+    check(c.graduation_creator_share_bps as u128 <= curve::BPS, "creator share");
+    check(c.max_launches_per_day > 0, "launches per day");
     check(GRADUATION_TIMEOUT_BLOCKS.contains(&c.graduation_timeout_blocks), "graduation timeout");
     let a = &c.addrs;
     check(
@@ -482,8 +479,11 @@ impl<'a> LaunchpadService<'a> {
             if meta.symbol.trim().is_empty() || meta.symbol.len() > 16 || meta.symbol.contains(' ') {
                 panic!("BadSymbol")
             }
-            let link_ok = |l: &Option<String>| l.as_ref().is_none_or(|s| s.len() <= 256);
-            if meta.image.len() > 256
+            // Links are printable ASCII without spaces; optional ones must be https, so a token
+            // page never carries a javascript:, data: or plain-http link.
+            let url_ok = |s: &str| s.len() <= 256 && s.chars().all(|c| c.is_ascii_graphic());
+            let link_ok = |l: &Option<String>| l.as_ref().is_none_or(|s| url_ok(s) && s.starts_with("https://"));
+            if !url_ok(&meta.image)
                 || !link_ok(&meta.website)
                 || !link_ok(&meta.telegram)
                 || !link_ok(&meta.twitter)
@@ -492,7 +492,9 @@ impl<'a> LaunchpadService<'a> {
             {
                 panic!("LinkTooLong")
             }
-            if meta.description.chars().count() > 500 {
+            // No control characters (a NUL breaks the indexer's database) and no bidi overrides.
+            let bad_char = |c: char| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if meta.description.chars().count() > 500 || meta.description.chars().any(bad_char) {
                 panic!("BadDescription")
             }
             if st.names.contains(&name_key) {
@@ -507,6 +509,12 @@ impl<'a> LaunchpadService<'a> {
                     panic!("LaunchCooldown")
                 }
             }
+            let day = now / DAY_BLOCKS;
+            let used = if st.launches_today.0 == day { st.launches_today.1 } else { 0 };
+            if used >= st.config.max_launches_per_day {
+                panic!("DailyLaunchLimit")
+            }
+            st.launches_today = (day, used + 1);
             st.last_launch_by_creator.insert(creator, now);
             if value != 0 {
                 if st.paused_buys {
@@ -576,7 +584,16 @@ impl<'a> LaunchpadService<'a> {
             0,
             0,
         ) {
-            Err(e) => Err(format!("{e:?}")),
+            Err(e) => {
+                // Nothing was sent (typically too little gas), so the day's slot is given back:
+                // otherwise cheap failing calls could use up the daily limit.
+                self.with_state_mut(|st| {
+                    if st.launches_today.0 == exec::block_height() / DAY_BLOCKS {
+                        st.launches_today.1 = st.launches_today.1.saturating_sub(1);
+                    }
+                });
+                Err(format!("{e:?}"))
+            }
             Ok(future) => {
                 if gas.gas_for_reply_deposit != 0 {
                     exec::reply_deposit(future.waiting_reply_to, gas.gas_for_reply_deposit)
@@ -634,8 +651,6 @@ impl<'a> LaunchpadService<'a> {
                 wrapped: false,
                 liquidity_added: false,
                 pre_add_balances: None,
-                wvara_budget: U256::from(pool_vara_target),
-                token_budget: pool_tokens,
                 lp_burned: U256::zero(),
                 roles_renounced: false,
                 created_at: exec::block_height(),
@@ -648,6 +663,7 @@ impl<'a> LaunchpadService<'a> {
                 terms_hash,
                 fee_bps: config.fee_bps,
                 creator_fee_bps: config.creator_fee_bps,
+                graduation_creator_share_bps: config.graduation_creator_share_bps,
             };
             st.launches.insert(token, launch);
             st.launch_order.push(token);
@@ -775,7 +791,11 @@ impl<'a> LaunchpadService<'a> {
         let me = exec::program_id();
         match wire::vft_transfer_from(token, seller, me, amount, &gas).await {
             Ok(true) => Ok(self.commit_trade(token, &pending)),
-            Ok(false) | Err(CallError::Send) | Err(CallError::Reply) | Err(CallError::Arithmetic) => {
+            Ok(false)
+            | Err(CallError::Send)
+            | Err(CallError::Reply)
+            | Err(CallError::Arithmetic)
+            | Err(CallError::PoolNotEmpty) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 Err(LaunchpadError::TransferFailed)
             }
@@ -852,6 +872,10 @@ impl<'a> LaunchpadService<'a> {
         }
         let (step, launch) = self.with_state_mut(|st| {
             let now = exec::block_height();
+            // A wrap or unwrap whose reply is still due would be booked after this step ran.
+            if st.wvara_op_pending(&token) {
+                panic!("GraduationInProgress")
+            }
             let launch = st.launch_mut(&token);
             if launch.busy.is_some() {
                 panic!("TradeInProgress")
@@ -866,20 +890,13 @@ impl<'a> LaunchpadService<'a> {
                     if !launch.fail_retryable {
                         panic!("NotRetryable")
                     }
-                    // The price may have moved since; re-align before depositing. Not while a
-                    // deposit is unresolved: its wVARA may be gone already, and an AlignPrice
-                    // swap would then spend other launches' wVARA.
-                    if launch.step == GradStep::AddLiquidity
-                        && !launch.liquidity_added
-                        && launch.pre_add_balances.is_none()
-                    {
-                        GradStep::AlignPrice
-                    } else {
-                        launch.step
-                    }
+                    launch.step
                 }
                 _ => panic!("NotGraduating"),
             };
+            // An unwind whose continuation was starved has already unwrapped the pool VARA;
+            // going on without it would spend other launches' wVARA, so wrap again first.
+            let step = if !launch.wrapped && !launch.liquidity_added { GradStep::WrapVara } else { step };
             let calls = step_calls(step, &gas);
             launch.state = LaunchState::Graduating;
             launch.step = step;
@@ -889,7 +906,6 @@ impl<'a> LaunchpadService<'a> {
         });
         self.on_trap(move |st| st.launch_mut(&token).lock = false);
         let me = exec::program_id();
-        let mut repeat = false;
         let outcome: Result<(), CallError> = match step {
             GradStep::WrapVara => self.step_wrap(&launch, &gas).await,
             GradStep::FindOrCreatePair => self.step_find_or_create_pair(&launch, &gas).await,
@@ -901,12 +917,9 @@ impl<'a> LaunchpadService<'a> {
                     .await
                     .map(|_| ())
             }
-            GradStep::AlignPrice => self
-                .step_align_price(&launch, &gas)
-                .await
-                .map(|finished| repeat = !finished),
             GradStep::AddLiquidity => self.step_add_liquidity(&launch, me, &gas).await,
             GradStep::BurnLp => self.step_burn_lp(&launch, me, &gas).await,
+            GradStep::UnlockTransfers => self.step_unlock(&launch, &gas).await,
             GradStep::RevokeMinter => self.step_revoke(&launch, me, "Minters", "RevokeMinterRole", &gas).await,
             GradStep::RevokeBurner => self.step_revoke(&launch, me, "Burners", "RevokeBurnerRole", &gas).await,
             GradStep::RevokeAdmin => self.step_revoke(&launch, me, "Admins", "RevokeAdminRole", &gas).await,
@@ -919,7 +932,7 @@ impl<'a> LaunchpadService<'a> {
         }
         match outcome {
             Ok(()) => {
-                let next = if repeat { step } else { step.next() };
+                let next = step.next();
                 self.with_state_mut(|st| {
                     let launch = st.launch_mut(&token);
                     launch.step = next;
@@ -966,24 +979,25 @@ impl<'a> LaunchpadService<'a> {
         }
     }
 
-    /// Pulls the pool VARA back out of wVARA after a failed or stale graduation and reopens
+    /// Pulls the pool VARA back out of wVARA after a failed graduation and reopens
     /// sells at the frozen curve. Buys stay closed for good.
     #[export]
     pub async fn unwind(&mut self, token: ActorId) -> Result<(), LaunchpadError> {
         ensure_no_value();
         let gas = self.gas();
-        let calls = [gas.gas_for_token_ops];
+        let calls = [gas.gas_for_token_ops; 2];
         let launch = self.with_state_mut(|st| {
             let launch = st.launch_mut(&token);
             let timeout = launch.graduation_timeout_blocks;
             let now = exec::block_height();
-            let stale_ready = launch.state == LaunchState::Ready && now >= launch.ready_at.saturating_add(timeout);
-            // A failure anyone can force (e.g. by starving a step of gas) must not abort the
-            // listing on the spot: the keeper gets the whole timeout to retry first.
+            // Only a failed graduation can be unwound, and only after the whole timeout: a
+            // failure anyone can force (by starving a step of gas) must not abort the listing
+            // while retries are possible. A launch that is merely waiting in `Ready` is never
+            // unwound: anyone may call `graduate`.
             let failed_early = launch.state == LaunchState::Failed
-                && launch.step.is_unwindable()
+                && launch.is_unwindable()
                 && launch.failed_since.is_some_and(|at| now >= at.saturating_add(timeout));
-            if !(stale_ready || failed_early) {
+            if !failed_early {
                 panic!("NotUnwindable")
             }
             if launch.lock_held(now) || launch.busy.is_some() {
@@ -1180,6 +1194,11 @@ impl<'a> LaunchpadService<'a> {
     }
 
     #[export]
+    pub fn pending_admin(&self) -> Option<ActorId> {
+        self.with_state(|st| st.pending_admin)
+    }
+
+    #[export]
     pub fn admin(&self) -> ActorId {
         self.with_state(|st| st.admin)
     }
@@ -1259,10 +1278,34 @@ impl<'a> LaunchpadService<'a> {
     }
 
     #[export]
+    pub fn set_launch_policy(&mut self, graduation_creator_share_bps: u16, max_launches_per_day: u32) {
+        ensure_no_value();
+        self.ensure_admin();
+        self.update_config(|c| {
+            c.graduation_creator_share_bps = graduation_creator_share_bps;
+            c.max_launches_per_day = max_launches_per_day;
+        });
+    }
+
+    /// Names the next admin. Nothing changes until that account calls `accept_admin`, so a
+    /// mistyped address cannot lock the admin out.
+    #[export]
     pub fn set_admin(&mut self, admin: ActorId) {
         ensure_no_value();
         self.ensure_admin();
-        self.with_state_mut(|st| st.admin = admin);
+        self.with_state_mut(|st| st.pending_admin = Some(admin));
+    }
+
+    #[export]
+    pub fn accept_admin(&mut self) {
+        ensure_no_value();
+        self.with_state_mut(|st| {
+            if st.pending_admin != Some(msg::source()) {
+                panic!("NotPendingAdmin")
+            }
+            st.admin = msg::source();
+            st.pending_admin = None;
+        });
     }
 
     #[export]
@@ -1296,7 +1339,11 @@ impl<'a> LaunchpadService<'a> {
         }
         match wire::vft_transfer(token, buyer, pending.tokens, &gas).await {
             Ok(true) => Ok(self.commit_trade(token, &pending)),
-            Ok(false) | Err(CallError::Send) | Err(CallError::Reply) | Err(CallError::Arithmetic) => {
+            Ok(false)
+            | Err(CallError::Send)
+            | Err(CallError::Reply)
+            | Err(CallError::Arithmetic)
+            | Err(CallError::PoolNotEmpty) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 self.pay(token, buyer, pending.vara_gross);
                 Err(LaunchpadError::TransferFailed)
@@ -1324,9 +1371,6 @@ impl<'a> LaunchpadService<'a> {
                 launch.state = LaunchState::Ready;
                 launch.ready_at = exec::block_height();
                 launch.pool_vara = launch.escrow.saturating_sub(launch.graduation_fee);
-                // Deposit budgets start from what will actually be wrapped and pooled.
-                launch.wvara_budget = U256::from(launch.pool_vara);
-                launch.token_budget = launch.pool_tokens;
                 ready_event = Some(Event::Ready {
                     token,
                     escrow: launch.escrow,
@@ -1439,84 +1483,6 @@ impl<'a> LaunchpadService<'a> {
         Ok(())
     }
 
-    /// Moves the pair's price to the curve's final price (pool_vara / pool_tokens) when someone
-    /// seeded it first, one action per message (see `curve::plan_alignment`). Returns whether the
-    /// step is finished: after deepening a dust pool it must run again to swap. Correcting a dust
-    /// seed costs almost nothing; correcting an over-priced seed pulls the seeder's wVARA to us.
-    async fn step_align_price(&mut self, launch: &Launch, gas: &GasConfig) -> Result<bool, CallError> {
-        if launch.liquidity_added || self.align_given_up(&launch.token) {
-            return Ok(true);
-        }
-        let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
-        let (rw, rt) = if launch.wvara_is_token0 { (r0, r1) } else { (r1, r0) };
-        let action = curve::plan_alignment(
-            rw,
-            rt,
-            U256::from(launch.pool_vara),
-            launch.pool_tokens,
-            launch.wvara_budget,
-            launch.token_budget,
-        )
-        .ok_or(CallError::Arithmetic)?;
-        let deadline_ms = exec::block_timestamp().saturating_add(10 * 60 * 1000);
-        let wvara_in_dir = launch.wvara_is_token0; // token0 -> token1 when wVARA is token0
-        // Every action approves exactly what it spends: an earlier AddLiquidity attempt may have
-        // replaced the step 3-4 allowances.
-        let (wvara_budget, token_budget, finished) = match action {
-            curve::Align::Aligned => return Ok(true),
-            curve::Align::Deepen { wvara, tokens } => {
-                wire::vft_approve(launch.addrs.wvara, launch.pair, wvara, gas).await?;
-                wire::vft_approve(launch.token, launch.pair, tokens, gas).await?;
-                let (amount0, amount1) = if wvara_in_dir { (wvara, tokens) } else { (tokens, wvara) };
-                // Exactly the pool's ratio and worth dust, so no minimums are needed.
-                wire::pair_add_liquidity(launch.pair, amount0, amount1, U256::zero(), U256::zero(), deadline_ms, gas)
-                    .await?;
-                (
-                    launch.wvara_budget.saturating_sub(wvara),
-                    launch.token_budget.saturating_sub(tokens),
-                    false,
-                )
-            }
-            curve::Align::SwapWvaraIn(amount_in) | curve::Align::SwapTokensIn(amount_in) => {
-                let wvara_in = matches!(action, curve::Align::SwapWvaraIn(_));
-                let dir = if wvara_in { wvara_in_dir } else { !wvara_in_dir };
-                let out = wire::pair_get_amount_out(launch.pair, amount_in, dir, gas).await?;
-                if amount_in.is_zero() || out.is_zero() {
-                    // Budget spent: list at the pool's price.
-                    self.with_state_mut(|st| st.align_rounds.insert(launch.token, MAX_ALIGN_ROUNDS));
-                    return Ok(true);
-                }
-                let min_out = out.saturating_mul(U256::from(98u32)) / U256::from(100u32);
-                let spent_token = if wvara_in { launch.addrs.wvara } else { launch.token };
-                wire::vft_approve(spent_token, launch.pair, amount_in, gas).await?;
-                wire::pair_swap_exact_in(launch.pair, amount_in, min_out, dir, deadline_ms, gas).await?;
-                if wvara_in {
-                    (launch.wvara_budget.saturating_sub(amount_in), launch.token_budget.saturating_add(min_out), true)
-                } else {
-                    (launch.wvara_budget.saturating_add(min_out), launch.token_budget.saturating_sub(amount_in), true)
-                }
-            }
-        };
-        self.emit_event(Event::ImbalancedListing {
-            token: launch.token,
-            pair: launch.pair,
-            reserve0: r0,
-            reserve1: r1,
-        })
-        .expect("event");
-        self.with_state_mut(|st| {
-            *st.align_rounds.entry(launch.token).or_default() += 1;
-            let l = st.launch_mut(&launch.token);
-            l.wvara_budget = wvara_budget;
-            l.token_budget = token_budget;
-        });
-        Ok(finished)
-    }
-
-    fn align_given_up(&self, token: &ActorId) -> bool {
-        self.with_state(|st| st.align_rounds.get(token).is_some_and(|r| *r >= MAX_ALIGN_ROUNDS))
-    }
-
     async fn step_add_liquidity(&mut self, launch: &Launch, me: ActorId, gas: &GasConfig) -> Result<(), CallError> {
         if launch.liquidity_added {
             return Ok(());
@@ -1524,46 +1490,46 @@ impl<'a> LaunchpadService<'a> {
         if let Some(before) = launch.pre_add_balances {
             return self.resolve_add_liquidity(launch, me, before, gas).await;
         }
+        // Curve tokens are locked until this deposit, so the pair must be empty. If it is not,
+        // nothing is deposited at someone else's price: the step fails and the launch can be
+        // unwound, which gives every holder the sell-back.
+        // The factory can replace its pair while two `CreatePair` calls race, so the pair is
+        // read again here, after any such race has settled. A changed pair is stored and the
+        // step retried, so the liquidity never goes to a pair the factory has forgotten.
+        let registered =
+            wire::factory_get_pair(launch.addrs.rivr_factory, launch.addrs.wvara, launch.token, gas).await?;
+        if registered.is_zero() {
+            return Err(CallError::Reply);
+        }
+        if registered != launch.pair {
+            let (token0, _) = wire::pair_get_tokens(registered, gas).await?;
+            self.with_state_mut(|st| {
+                let l = st.launch_mut(&launch.token);
+                l.pair = registered;
+                l.wvara_is_token0 = token0 == launch.addrs.wvara;
+            });
+            return Err(CallError::Reply);
+        }
         let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
-        let (rw, rt) = if launch.wvara_is_token0 { (r0, r1) } else { (r1, r0) };
-        let pv = U256::from(launch.pool_vara);
-        let pt = launch.pool_tokens;
-        if pv.is_zero() || pt.is_zero() {
-            return Err(CallError::Arithmetic);
-        }
-        // Deposit at the curve's final price, or at the pool's own once alignment gave up,
-        // limited by what this launch still holds.
-        let (price_w, price_t) = if rw.is_zero() || rt.is_zero() {
-            (pv, pt)
-        } else {
-            // The pool must still be at the target price (AlignPrice ran just before).
-            let lhs = rw.checked_mul(pt).ok_or(CallError::Arithmetic)?;
-            let rhs = rt.checked_mul(pv).ok_or(CallError::Arithmetic)?;
-            let diff = if lhs > rhs { lhs - rhs } else { rhs - lhs };
-            if diff.saturating_mul(U256::from(50u32)) <= rhs {
-                (pv, pt)
-            } else if self.align_given_up(&launch.token) {
-                (rw, rt)
-            } else {
-                return Err(CallError::Reply); // >2 % off: retry re-aligns first
+        if !r0.is_zero() || !r1.is_zero() {
+            // While the token is locked only our own deposit can have minted LP to us.
+            if !wire::vft_balance_of(launch.pair, me, gas).await?.is_zero() {
+                self.mark_liquidity_added(launch);
+                return Ok(());
             }
-        };
-        let pct = |x: U256, p: u32| x.checked_mul(U256::from(p)).map(|v| v / U256::from(100u32));
-        let mut amount_w = launch.wvara_budget.min(pv);
-        let mut amount_t = amount_w.checked_mul(price_t).ok_or(CallError::Arithmetic)? / price_w;
-        if amount_t > launch.token_budget {
-            amount_t = launch.token_budget;
-            amount_w = amount_t.checked_mul(price_w).ok_or(CallError::Arithmetic)? / price_t;
+            return Err(CallError::PoolNotEmpty);
         }
-        // AlignPrice's swap spends part of the step 3-4 approvals; approve the exact deposit.
+        let amount_w = U256::from(launch.pool_vara);
+        let amount_t = launch.pool_tokens;
+        // A resolved earlier attempt withdrew the allowances; approve the exact deposit.
         wire::vft_approve(launch.token, launch.pair, amount_t, gas).await?;
         wire::vft_approve(launch.addrs.wvara, launch.pair, amount_w, gas).await?;
         let held = wire::vft_balance_of(launch.token, me, gas).await?;
         let lp = wire::vft_balance_of(launch.pair, me, gas).await?;
         self.set_pre_add_balances(launch, Some((held, lp)));
         let (amount0, amount1) = if launch.wvara_is_token0 { (amount_w, amount_t) } else { (amount_t, amount_w) };
-        let min0 = pct(amount0, 97).ok_or(CallError::Arithmetic)?;
-        let min1 = pct(amount1, 97).ok_or(CallError::Arithmetic)?;
+        // An empty pool takes exactly what is offered, so the minimums are the amounts.
+        let (min0, min1) = (amount0, amount1);
         let deadline_ms = exec::block_timestamp().saturating_add(10 * 60 * 1000);
         match wire::pair_add_liquidity(launch.pair, amount0, amount1, min0, min1, deadline_ms, gas).await {
             Ok(()) => {
@@ -1581,9 +1547,9 @@ impl<'a> LaunchpadService<'a> {
     }
 
     /// Settles a deposit whose reply was lost. First withdraws the pair's allowances, so a
-    /// deposit still queued can no longer land; then a lower token balance together with a
-    /// higher LP balance than before the send means it did land. Otherwise the snapshot is
-    /// dropped and the step fails retryably, so the retry re-aligns before depositing again.
+    /// deposit still queued can no longer land; then a higher LP balance than before the send
+    /// means it did land. Otherwise the snapshot is
+    /// dropped and the step fails retryably.
     async fn resolve_add_liquidity(
         &mut self,
         launch: &Launch,
@@ -1593,9 +1559,11 @@ impl<'a> LaunchpadService<'a> {
     ) -> Result<(), CallError> {
         wire::vft_approve(launch.token, launch.pair, U256::zero(), gas).await?;
         wire::vft_approve(launch.addrs.wvara, launch.pair, U256::zero(), gas).await?;
-        let held = wire::vft_balance_of(launch.token, me, gas).await?;
         let lp = wire::vft_balance_of(launch.pair, me, gas).await?;
-        if held < held_before && lp > lp_before {
+        // LP alone decides: while the token is locked only our deposit can mint LP to us,
+        // whereas the token balance can be raised by anyone donating to the launchpad.
+        let _ = held_before;
+        if lp > lp_before {
             self.mark_liquidity_added(launch);
             return Ok(());
         }
@@ -1631,6 +1599,15 @@ impl<'a> LaunchpadService<'a> {
         Ok(())
     }
 
+    /// Opens transfers once the liquidity is in and its LP is burned. Skipped when already open,
+    /// so a resume never repeats it.
+    async fn step_unlock(&mut self, launch: &Launch, gas: &GasConfig) -> Result<(), CallError> {
+        if !wire::vft_transfers_locked(launch.token, gas).await? {
+            return Ok(());
+        }
+        wire::vft_unlock_transfers(launch.token, gas).await
+    }
+
     /// Revokes one of our own VFT roles, skipping the call when it is already gone (so a resume
     /// after RevokeAdmin never hits "Not admin").
     async fn step_revoke(
@@ -1653,7 +1630,7 @@ impl<'a> LaunchpadService<'a> {
         let minters = wire::vft_role_holders(launch.token, "Minters", gas).await?;
         let burners = wire::vft_role_holders(launch.token, "Burners", gas).await?;
         let renounced = admins.is_empty() && minters.is_empty() && burners.is_empty();
-        // wVARA not taken by the pool (imbalanced listing) comes back as protocol revenue. The
+        // wVARA above what the launches hold (a donation) comes back as protocol revenue. The
         // surplus is only measurable while no mint or burn is waiting to be booked.
         if self.with_state(|st| !st.wvara_in_flight.is_empty()) {
             return Err(CallError::Timeout);
@@ -1665,7 +1642,7 @@ impl<'a> LaunchpadService<'a> {
             let track = self.track_wvara(launch.token, WvaraOp::Recover, leftover);
             wire::wvara_burn(launch.addrs.wvara, U256::from(leftover), gas, track).await?;
         }
-        // Curve tokens that did not fit the pool (rounding, or a re-aligned seed) are burned to
+        // Curve tokens left in the launchpad (donations, an uncommitted trade) are burned to
         // RivrDEX's dead address so nothing is stranded in the launchpad.
         let tokens_left = wire::vft_balance_of(launch.token, me, gas).await?;
         if !tokens_left.is_zero() {
@@ -1680,8 +1657,10 @@ impl<'a> LaunchpadService<'a> {
             // The pair fee (paid from the reserve at step 2) is charged to the graduation fee here.
             let pair_fee = if l.pair_created_by_us { l.pair_creation_fee.min(l.escrow) } else { 0 };
             l.escrow -= pair_fee;
-            // What is left of the graduation fee becomes protocol revenue.
-            l.protocol_fees += l.escrow;
+            // What is left of the graduation fee is split between the creator and the treasury.
+            let to_creator = l.escrow * l.graduation_creator_share_bps as u128 / curve::BPS;
+            l.creator_fees += to_creator;
+            l.protocol_fees += l.escrow - to_creator;
             l.escrow = 0;
             st.settle(pair_fee);
         });
@@ -1695,6 +1674,13 @@ impl<'a> LaunchpadService<'a> {
         }
         if !self.with_state(|st| st.launch(&launch.token).wrapped) {
             return Ok(());
+        }
+        // The wVARA balance is shared by every wrapped launch. If it is below what the books
+        // expect, this launch's wVARA may be gone (a deposit that landed unnoticed), and
+        // burning would spend another launch's.
+        let held = wire::vft_balance_of(launch.addrs.wvara, exec::program_id(), gas).await?;
+        if held < U256::from(self.with_state(|st| st.wvara_expected)) {
+            return Err(CallError::Reply);
         }
         let track = self.track_wvara(launch.token, WvaraOp::Unwrap, launch.pool_vara);
         wire::wvara_burn(launch.addrs.wvara, U256::from(launch.pool_vara), gas, track).await

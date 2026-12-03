@@ -1,24 +1,107 @@
 import { strict as assert } from "assert";
 
-export const checkEnv = (envName: string, defaultValue?: string) => {
-  const env = process.env[envName] ?? defaultValue;
-  if (env) {
-    return env;
+export const checkEnv = (
+  envName: string,
+  defaultValue?: string,
+  env: NodeJS.ProcessEnv = process.env
+) => {
+  const value = env[envName] ?? defaultValue;
+  if (value) {
+    return value;
   }
-  assert.notStrictEqual(env, undefined, `${envName} is not specified`);
-  return env as string;
+  assert.notStrictEqual(value, undefined, `${envName} is not specified`);
+  return value as string;
 };
 
-export const config = {
-  rpcEndpoint: checkEnv("RPC_ENDPOINT"),
-  factoryProgram: checkEnv("FACTORY_PROGRAM"),
-  // Curve Launch program; empty disables launchpad indexing.
-  launchpadProgram: (process.env.LAUNCHPAD_PROGRAM ?? "").toLowerCase(),
-  rateLimit: Number.parseInt(checkEnv("RATE_LIMIT", "100")),
-  minBlockNum: Number.parseInt(checkEnv("MIN_BLOCK_NUMBER", "0")),
-  // Set DNS_API_URL=off to skip DNS resolution (local dev node).
-  dnsApiUrl:
-    process.env.DNS_API_URL || "https://stg-dns-explorer.gear.foundation",
-  dnsProgramName: process.env.DNS_PROGRAM_NAME || "tokenator.club",
-  gateway: process.env.SQUID_GATEWAY,
-};
+/** A bad environment: reported in one line at startup, without a stack trace. */
+export class ConfigError extends Error {}
+
+const PROGRAM_ID = /^0x[0-9a-f]{64}$/;
+
+export const isProgramId = (value: string) => PROGRAM_ID.test(value);
+
+/** Lower-cases a program id from the environment; undefined when unset or empty. */
+export function parseProgramId(
+  envName: string,
+  value: string | undefined
+): string | undefined {
+  const id = (value ?? "").trim().toLowerCase();
+  if (!id) return undefined;
+  if (!isProgramId(id)) {
+    throw new ConfigError(
+      `${envName} must be 0x followed by 64 hex characters, got "${value}"`
+    );
+  }
+  return id;
+}
+
+function parsePositiveInt(envName: string, value: string): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new ConfigError(`${envName} must be a positive integer, got "${value}"`);
+  }
+  return parsed;
+}
+
+/** DNS lookup is opt-in: unset, empty and the legacy value `off` all mean disabled. */
+function parseDnsApiUrl(value: string | undefined): string | undefined {
+  const url = (value ?? "").trim();
+  if (!url || url.toLowerCase() === "off") return undefined;
+  if (!/^https?:\/\//i.test(url)) {
+    throw new ConfigError(`DNS_API_URL must be an http(s) URL, got "${value}"`);
+  }
+  return url.replace(/\/+$/, "");
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
+  const factoryProgram = parseProgramId("FACTORY_PROGRAM", env.FACTORY_PROGRAM);
+  const dnsApiUrl = parseDnsApiUrl(env.DNS_API_URL);
+  if (!factoryProgram && !dnsApiUrl) {
+    throw new ConfigError(
+      "FACTORY_PROGRAM is not specified (set it, or set DNS_API_URL to resolve the factory by name)"
+    );
+  }
+  return {
+    rpcEndpoint: checkEnv("RPC_ENDPOINT", undefined, env),
+    // When set it is the only accepted factory and DNS is never consulted.
+    factoryProgram,
+    // Curve Launch program; undefined disables launchpad indexing.
+    launchpadProgram: parseProgramId("LAUNCHPAD_PROGRAM", env.LAUNCHPAD_PROGRAM),
+    rateLimit: Number.parseInt(checkEnv("RATE_LIMIT", "100", env)),
+    minBlockNum: Number.parseInt(checkEnv("MIN_BLOCK_NUMBER", "0", env)),
+    // No default: the factory is resolved by name only when DNS_API_URL is set explicitly,
+    // and only when FACTORY_PROGRAM is not.
+    dnsApiUrl,
+    dnsProgramName: env.DNS_PROGRAM_NAME || "tokenator.club",
+    // Recipients indexed per TransferredToUsers event; the rest are logged and skipped.
+    maxTransferRecipients: parsePositiveInt(
+      "MAX_TRANSFER_RECIPIENTS",
+      env.MAX_TRANSFER_RECIPIENTS || "500"
+    ),
+    gateway: env.SQUID_GATEWAY,
+  };
+}
+
+export type Config = ReturnType<typeof loadConfig>;
+
+/** One line for the startup log: which programs this indexer trusts. */
+export function describeConfig(c: Config): string {
+  const factory = c.factoryProgram
+    ? `${c.factoryProgram} (FACTORY_PROGRAM, DNS not used)`
+    : `resolved by DNS name "${c.dnsProgramName}" at ${c.dnsApiUrl}`;
+  return `[config] launchpad: ${c.launchpadProgram ?? "disabled"}; factory: ${factory}`;
+}
+
+function loadConfigOrExit(): Config {
+  try {
+    return loadConfig();
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      console.error(`[config] ${e.message}`);
+      process.exit(1);
+    }
+    throw e;
+  }
+}
+
+export const config = loadConfigOrExit();

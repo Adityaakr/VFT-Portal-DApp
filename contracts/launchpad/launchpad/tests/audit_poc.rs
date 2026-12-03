@@ -5,7 +5,7 @@ mod common;
 use common::*;
 use launchpad_app::wire::encode_call;
 use launchpad_client::{launchpad::Launchpad as _, GradStep, LaunchState};
-use sails_rs::{gtest::System, prelude::*};
+use sails_rs::prelude::*;
 
 async fn grad(h: &Harness, token: ActorId) -> Result<GradStep, String> {
     match h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await {
@@ -13,65 +13,6 @@ async fn grad(h: &Harness, token: ActorId) -> Result<GradStep, String> {
         Ok(Err(e)) => Err(format!("{e:?}")),
         Err(e) => Err(format!("trap: {e:?}")),
     }
-}
-
-fn raw_ok(system: &System, dest: ActorId, from: u64, payload: Vec<u8>, value: u128) {
-    call_raw(system, dest, from, payload, value);
-}
-
-/// Attacker creates the pair and seeds it with raw (base-unit) amounts.
-fn seed_pair_raw(h: &Harness, who: u64, token: ActorId, wvara_amt: U256, token_amt: U256) -> ActorId {
-    let system = h.system();
-    raw_ok(system, h.wvara, who, encode_call("VftNativeExchange", "Mint", ()), vara(1));
-    let mut pair = factory_get_pair(system, h.factory, h.wvara, token);
-    if pair.is_zero() {
-        raw_ok(system, h.factory, who, encode_call("Factory", "CreatePair", (h.wvara, token)), vara(1));
-        pair = factory_get_pair(system, h.factory, h.wvara, token);
-    }
-    assert!(vft_approve(system, h.wvara, who, pair, wvara_amt));
-    assert!(vft_approve(system, token, who, pair, token_amt));
-    let (t0, _) = pair_tokens(system, pair);
-    let (a0, a1) = if t0 == h.wvara { (wvara_amt, token_amt) } else { (token_amt, wvara_amt) };
-    let program = system.get_program(pair).unwrap();
-    let mid = program.send_bytes_with_gas(
-        who,
-        encode_call("Pair", "AddLiquidity", (a0, a1, U256::zero(), U256::zero(), u64::MAX)),
-        300_000_000_000,
-        0,
-    );
-    let res = system.run_next_block();
-    assert!(res.succeed.contains(&mid), "seed AddLiquidity");
-    system.run_to_block(system.block_height() + 3);
-    pair
-}
-
-/// ARITHOFL-001: a dust-seeded pair (sqrt(a*b) just above RivrDEX's 1000 minimum) makes
-/// `rw_target` round to 0 in AlignPrice; `k / rw_target` then panics after an await with the
-/// graduation lock held. Safe behaviour: graduation still reaches Done.
-#[tokio::test]
-async fn poc_arithofl_001_dust_seed_must_not_brick_graduation() {
-    let h = setup().await;
-    let token = h.launch("Dust Seed", "DUST").await;
-    h.buy(token, BUYER2, vara(300)).await;
-    let pair = seed_pair_raw(&h, BUYER2, token, U256::from(1_001u64), U256::from(1_001u64));
-    let (r0, r1) = pair_reserves(h.system(), pair);
-    println!("seeded reserves {r0} / {r1}");
-    h.buy(token, BUYER, vara(1_000)).await;
-    assert_eq!(h.info(token).await.state, LaunchState::Ready);
-
-    let mut log = Vec::new();
-    let mut done = false;
-    for _ in 0..25 {
-        let r = grad(&h, token).await;
-        log.push(format!("{r:?}"));
-        if r == Ok(GradStep::Done) {
-            done = true;
-            break;
-        }
-    }
-    let info = h.info(token).await;
-    println!("steps: {log:?}\nfinal state {:?} step {:?} lock {}", info.state, info.step, info.lock);
-    assert!(done && info.state == LaunchState::Graduated, "graduation bricked: {:?} at {:?}, lock={}", info.state, info.step, info.lock);
 }
 
 /// CANCELSAFETY-001: a permissionless `graduate` sent with just enough gas to set the lock and

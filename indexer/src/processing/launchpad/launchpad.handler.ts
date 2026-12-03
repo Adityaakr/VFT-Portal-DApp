@@ -18,6 +18,13 @@ import {
   ReadyEvent,
   TradeEvent,
 } from "../../types/launchpad.events";
+import {
+  sanitizeDescription,
+  sanitizeName,
+  sanitizeReason,
+  sanitizeSymbol,
+  sanitizeUrl,
+} from "../../sanitize";
 
 /** Candle bucket sizes in seconds. */
 export const CANDLE_INTERVALS = [60, 300, 3600, 86400];
@@ -80,7 +87,7 @@ export class LaunchpadHandler {
       case LaunchpadEventType.Unwound:
         return this.setStatus(event.token, CurveStatus.ABORTED, info, store);
       default:
-        // ImbalancedListing / FeesClaimed / PayoutClaimed are kept in the raw event log only.
+        // FeesClaimed / PayoutClaimed are kept in the raw event log only.
         return;
     }
   }
@@ -96,11 +103,11 @@ export class LaunchpadHandler {
     const coin = new Coin({
       id: event.token,
       memeId: `curve-${event.token}`,
-      name: event.name,
-      symbol: event.symbol,
+      name: sanitizeName(event.name),
+      symbol: sanitizeSymbol(event.symbol),
       decimals: event.decimals,
-      description: event.description,
-      image: event.image,
+      description: sanitizeDescription(event.description),
+      image: sanitizeUrl(event.image),
       initialSupply: totalSupply,
       maxSupply: totalSupply,
       circulatingSupply: totalSupply,
@@ -225,7 +232,7 @@ export class LaunchpadHandler {
     if (!launch) return;
     launch.status = CurveStatus.FAILED;
     launch.gradStep = event.step;
-    launch.failReason = event.reason;
+    launch.failReason = sanitizeReason(event.reason);
     launch.updatedAt = info.timestamp;
     store.setCurveLaunch(launch);
   }

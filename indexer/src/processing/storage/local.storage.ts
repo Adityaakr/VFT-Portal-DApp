@@ -1,18 +1,28 @@
 import { AccountBalance, Coin, CurveCandle, CurveLaunch, Factory } from "../../model";
 import { Store } from "@subsquid/typeorm-store";
+import { In } from "typeorm";
 import { IStorage } from "./storage.inteface";
 import { readFileSync } from "fs";
 import { config } from "../../config";
-import { add } from "lodash";
 
 let storage: LocalStorage | undefined;
 
-export async function getLocalStorage(store: Store): Promise<LocalStorage> {
+/** Resolves the factory address when FACTORY_PROGRAM is not set (opt-in DNS lookup). */
+export type FactoryResolver = () => Promise<string | undefined>;
+
+// Addresses per query, well under the Postgres limit of 65535 bind parameters.
+const BALANCES_CHUNK = 1000;
+
+export async function getLocalStorage(
+  store: Store,
+  resolveFactory?: FactoryResolver
+): Promise<LocalStorage> {
   if (storage === undefined) {
-    storage = new LocalStorage(store);
-    await storage.waitInit();
+    storage = new LocalStorage(store, resolveFactory);
   }
   storage.setStore(store);
+  // A failed init (no factory address yet, a changed launchpad id) is retried, never skipped.
+  await storage.waitInit();
   return storage;
 }
 
@@ -30,7 +40,10 @@ export class LocalStorage implements IStorage {
   private launches: Record<string, CurveLaunch> = {};
   private candles: Record<string, CurveCandle> = {};
 
-  constructor(private store: Store) {}
+  constructor(
+    private store: Store,
+    private readonly resolveFactory?: FactoryResolver
+  ) {}
 
   async waitInit() {
     if (this.initialized) {
@@ -88,6 +101,34 @@ export class LocalStorage implements IStorage {
     });
   }
 
+  async getAccountBalances(
+    addresses: string[],
+    contract: string
+  ): Promise<Map<string, AccountBalance>> {
+    const found = new Map<string, AccountBalance>();
+    const missing: string[] = [];
+    for (const address of new Set(addresses)) {
+      const cached = this.accounts[`${address}-${contract}`];
+      if (cached !== undefined) {
+        found.set(address, cached);
+      } else {
+        missing.push(address);
+      }
+    }
+    for (let i = 0; i < missing.length; i += BALANCES_CHUNK) {
+      const rows = await this.store.find(AccountBalance, {
+        where: {
+          address: In(missing.slice(i, i + BALANCES_CHUNK)),
+          coin: { id: contract },
+        },
+      });
+      for (const row of rows) {
+        found.set(row.address, row);
+      }
+    }
+    return found;
+  }
+
   async updateAccountBalance(balance: AccountBalance): Promise<void> {
     const key = `${balance.address}-${balance.coin.id}`;
     this.accounts[key] = balance;
@@ -120,17 +161,60 @@ export class LocalStorage implements IStorage {
   }
 
   private async loadFactory() {
-    this.factory = await this.store.findOne(Factory, { where: {} });
+    let factory = await this.store.findOne(Factory, { where: {} });
+    const existed = factory !== undefined;
 
-    if (!this.factory) {
-      this.factory = new Factory({
-        id: config.factoryProgram,
-        address: config.factoryProgram,
+    if (!factory) {
+      const address = config.factoryProgram ?? (await this.resolveFactory?.());
+      if (!address) {
+        throw new Error(
+          `[storage] no factory address: set FACTORY_PROGRAM (the DNS lookup of "${config.dnsProgramName}" returned nothing)`
+        );
+      }
+      factory = new Factory({
+        id: address,
+        address,
         meta: factoryMeta,
         coinMeta: coinMeta,
       });
-      await this.store.save(this.factory);
+      await this.store.save(factory);
     }
+
+    await this.checkLaunchpadProgram(factory, existed);
+    this.factory = factory;
+  }
+
+  /**
+   * The launchpad id this database was first indexed with is kept on the factory row. Blocks
+   * already processed are never read again, so with another id (or none) the launchpad events
+   * of those blocks would be missing for good: refuse to run instead.
+   */
+  private async checkLaunchpadProgram(factory: Factory, existed: boolean) {
+    const configured = config.launchpadProgram;
+    const recorded = factory.launchpadProgram;
+    if (recorded) {
+      if (recorded !== configured) {
+        const message =
+          `[storage] LAUNCHPAD_PROGRAM changed: this database was indexed with ${recorded}, ` +
+          `now it is ${configured ?? "not set"}. Events of the new program in blocks already ` +
+          `processed would be missing. Set LAUNCHPAD_PROGRAM=${recorded} again, or index the ` +
+          `new program into an empty database.`;
+        console.error(message);
+        throw new Error(message);
+      }
+      return;
+    }
+    if (!configured) {
+      return;
+    }
+    if (existed) {
+      console.warn(
+        `[storage] LAUNCHPAD_PROGRAM ${configured} is recorded on a database that already has ` +
+          `indexed blocks: launchpad events before the current block are not indexed.`
+      );
+    }
+    factory.launchpadProgram = configured;
+    await this.store.save(factory);
   }
 
   private async loadCoins() {

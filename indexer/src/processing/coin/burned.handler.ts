@@ -5,7 +5,7 @@ import { EventInfo } from "../event-info.type";
 import { Coin, Transfer } from "../../model";
 import { NullAddress } from "../../consts";
 import { BurnedEvent } from "../../types/coin.events";
-import { deductBalance } from "../../types/balance.utils";
+import { countsAsHolder, deductBalance } from "../../types/balance.utils";
 
 export class BurnedHandler implements ICoinEventHandler {
   async handle(
@@ -36,7 +36,7 @@ export class BurnedHandler implements ICoinEventHandler {
     coin.circulatingSupply = coin.circulatingSupply - amount;
     coin.burned = coin.burned + amount;
 
-    if (fromBalance.balance === BigInt(0)) {
+    if (fromBalance.balance === BigInt(0) && countsAsHolder(coin, from)) {
       coin.holders -= 1;
     }
     await storage.setAccountBalance(fromBalance);

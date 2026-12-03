@@ -8,6 +8,13 @@ import { readFileSync } from "fs";
 import { safeUnwrapToBigInt, safeUnwrapToNumber } from "./event.utils";
 import { HexString } from ".";
 import { SailsIdlParser } from "sails-js-parser";
+import {
+  sanitizeDescription,
+  sanitizeName,
+  sanitizeOptionalUrl,
+  sanitizeSymbol,
+  sanitizeUrl,
+} from "../sanitize";
 
 interface ExternalLinks {
   image: string;
@@ -93,7 +100,8 @@ export class MemeFactoryEventsParser {
     }
     const serviceName = getServiceNamePrefix(payload);
     const functionName = getFnNamePrefix(payload);
-    if (!this.sails.services[serviceName].events[functionName]) {
+    // A service or event the IDL does not name is not ours to decode.
+    if (!this.sails.services[serviceName]?.events?.[functionName]) {
       return undefined;
     }
     const ev =
@@ -110,20 +118,22 @@ export class MemeFactoryEventsParser {
           address: event.meme_address.toString(),
           memeId: event.meme_id.toString(),
           config: {
-            name: event.init.name,
-            symbol: event.init.symbol,
+            name: sanitizeName(event.init.name),
+            symbol: sanitizeSymbol(event.init.symbol),
             decimals: safeUnwrapToNumber(event.init.decimals)!,
-            description: event.init.description,
+            description: sanitizeDescription(event.init.description),
             initialSupply: safeUnwrapToBigInt(event.init.initial_supply)!,
             maxSupply: safeUnwrapToBigInt(event.init.max_supply)!,
             admin: event.init.admin_id.toString(),
             initialCapacity: safeUnwrapToBigInt(event.init.initial_supply)!,
-            image: event.init.external_links.image,
-            twitter: event.init.external_links.twitter,
-            telegram: event.init.external_links.telegram,
-            discord: event.init.external_links.discord,
-            website: event.init.external_links.website,
-            tokenomics: event.init.external_links.tokenomics,
+            image: sanitizeUrl(event.init.external_links.image),
+            twitter: sanitizeOptionalUrl(event.init.external_links.twitter),
+            telegram: sanitizeOptionalUrl(event.init.external_links.telegram),
+            discord: sanitizeOptionalUrl(event.init.external_links.discord),
+            website: sanitizeOptionalUrl(event.init.external_links.website),
+            tokenomics: sanitizeOptionalUrl(
+              event.init.external_links.tokenomics
+            ),
           },
         };
       }

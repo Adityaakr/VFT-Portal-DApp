@@ -3,6 +3,15 @@ import { SailsIdlParser } from "sails-js-parser";
 import { readFileSync } from "fs";
 import { HexString } from ".";
 import { safeUnwrapToBigInt } from "./event.utils";
+import {
+  MAX_NAME_LENGTH,
+  cleanText,
+  sanitizeDescription,
+  sanitizeName,
+  sanitizeReason,
+  sanitizeSymbol,
+  sanitizeUrl,
+} from "../sanitize";
 
 /**
  * Decodes events emitted by the Curve Launch program (service "Launchpad").
@@ -17,7 +26,6 @@ export enum LaunchpadEventType {
   Reconciled = "Reconciled",
   GraduationStep = "GraduationStep",
   GraduationFailed = "GraduationFailed",
-  ImbalancedListing = "ImbalancedListing",
   Graduated = "Graduated",
   Unwound = "Unwound",
   FeesClaimed = "FeesClaimed",
@@ -64,7 +72,6 @@ export type GraduationFailedEvent = {
   reason: string;
   retryable: boolean;
 };
-export type ImbalancedListingEvent = { type: LaunchpadEventType.ImbalancedListing; token: string; pair: string };
 export type GraduatedEvent = {
   type: LaunchpadEventType.Graduated;
   token: string;
@@ -90,7 +97,6 @@ export type LaunchpadEvent =
   | ReconciledEvent
   | GraduationStepEvent
   | GraduationFailedEvent
-  | ImbalancedListingEvent
   | GraduatedEvent
   | UnwoundEvent
   | ClaimEvent;
@@ -98,8 +104,12 @@ export type LaunchpadEvent =
 const b = (v: unknown) => safeUnwrapToBigInt(v as string | number | bigint | null) ?? 0n;
 const n = (v: unknown) => Number(v);
 const s = (v: unknown) => String(v);
-/** Unit enum variants decode as a bare string in sails-js; data variants as `{ Name: ... }`. */
-const variant = (v: unknown) => (typeof v === "string" ? v : Object.keys(v as object)[0]);
+/**
+ * Unit enum variants decode as a bare string in sails-js; data variants as `{ Name: ... }`.
+ * The name is stored as it is, so a step the contract adds or renames needs no change here.
+ */
+const variant = (v: unknown) =>
+  cleanText(typeof v === "string" ? v : Object.keys(v as object)[0], MAX_NAME_LENGTH);
 
 let instance: LaunchpadEventsParser | undefined;
 
@@ -121,12 +131,23 @@ export class LaunchpadEventsParser {
     this.sails.parseIdl(idl);
   }
 
+  /**
+   * Returns undefined for anything the IDL does not name (a payload that is not a Sails event,
+   * another service, an event the contract removed or added), so those are skipped. It throws
+   * when a known event does not decode: that is IDL drift and the caller must not skip it.
+   */
   getEvent(payload: HexString): LaunchpadEvent | undefined {
     if (!this.sails) throw new Error("sails is not initialized");
-    const serviceName = getServiceNamePrefix(payload);
-    const fnName = getFnNamePrefix(payload);
+    let serviceName: string;
+    let fnName: string;
+    try {
+      serviceName = getServiceNamePrefix(payload);
+      fnName = getFnNamePrefix(payload);
+    } catch {
+      return undefined;
+    }
     const service = this.sails.services[serviceName];
-    if (!service || !service.events[fnName]) return undefined;
+    if (!service || !service.events?.[fnName]) return undefined;
     const e = service.events[fnName].decode(payload) as Record<string, unknown>;
     const token = s(e.token);
     // Every launchpad event names a real token; an empty or zeroed body is not one of ours.
@@ -138,11 +159,11 @@ export class LaunchpadEventsParser {
           type: LaunchpadEventType.Launched,
           token,
           creator: s(e.creator),
-          name: s(e.name),
-          symbol: s(e.symbol),
+          name: sanitizeName(e.name),
+          symbol: sanitizeSymbol(e.symbol),
           decimals: n(e.decimals),
-          description: s(e.description),
-          image: s(e.image),
+          description: sanitizeDescription(e.description),
+          image: sanitizeUrl(e.image),
           v0: b(e.v0),
           t0: b(e.t0),
           curveSupply: b(e.curve_supply),
@@ -188,11 +209,9 @@ export class LaunchpadEventsParser {
           type: LaunchpadEventType.GraduationFailed,
           token,
           step: variant(e.step),
-          reason: s(e.reason),
+          reason: sanitizeReason(e.reason),
           retryable: Boolean(e.retryable),
         };
-      case LaunchpadEventType.ImbalancedListing:
-        return { type: LaunchpadEventType.ImbalancedListing, token, pair: s(e.pair) };
       case LaunchpadEventType.Graduated:
         return {
           type: LaunchpadEventType.Graduated,

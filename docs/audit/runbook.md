@@ -6,7 +6,7 @@
 2. VFT code: on mainnet, decide between the live Tokenator VFT code (read `MemeCodeId` from factory B, IDL-compatible) and the ported build (`tokenator_vft.opt.wasm`, audited with this package). Upload the chosen code; record the CodeId.
 3. Deploy the launchpad with `Config`: `vft_code_id`, `addrs` (RivrDEX factory, wVARA, `lp_dead = 0x0101…01`, treasury multisig), `raise_target_vara` from the USD target and the VARA price, `graduation_fee_vara = 3 VARA`, `pair_creation_fee_vara = 1 VARA`, supply 1e27 / curve 8e26, `fee_bps = 100`, `creator_fee_bps = 50`, `min_trade_vara = 1 VARA`, `min_free_balance`, `graduation_timeout_blocks`, `launch_cooldown_blocks`, `gas` (devnet values in `devnet/src/deploy.ts`).
 4. `TopUpReserve` with enough VARA for expected launches (≈ 1 VARA child ED each, plus pair fees).
-5. `SetAdmin` to the multisig.
+5. `SetAdmin` to the multisig, then have the multisig call `AcceptAdmin` (nothing changes until it does).
 6. Start `voucher-server` (issuer + keeper) with `LAUNCHPAD_ADDRESS`, funded issuer/keeper wallets, `ALLOWED_ORIGINS`.
 7. Indexer: apply migration `1792413001821`, set `LAUNCHPAD_PROGRAM`, restart the processor.
 8. Frontend: set `NEXT_PUBLIC_LAUNCHPAD_ADDRESS`, `NEXT_PUBLIC_VOUCHER_API`, `NEXT_PUBLIC_RIVRDEX_APP`. Without them the site behaves exactly as Tokenator 1.

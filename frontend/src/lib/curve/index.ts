@@ -1,4 +1,4 @@
-import { CURVE } from '@/lib/consts'
+import { CURVE, LAUNCHPAD } from '@/lib/consts'
 import { formatUnits, parseUnits } from '@/lib/utils'
 import type { Launch, LaunchState, Quote } from '@/lib/sails/launchpad'
 
@@ -15,8 +15,9 @@ export const formatVara = (planck: bigint, digits = 4) => {
 	return trimmed ? `${int}.${trimmed}` : int
 }
 
-export const formatTokens = (units: bigint, digits = 2) => {
-	const full = formatUnits(units, CURVE.TOKEN_DECIMALS)
+/** `decimals` comes from the launchpad's on-chain config; the constant is only a display fallback. */
+export const formatTokens = (units: bigint, digits = 2, decimals: number = CURVE.TOKEN_DECIMALS) => {
+	const full = formatUnits(units, decimals)
 	const [int, frac = ''] = full.split('.')
 	const withSep = int.replace(/\B(?=(\d{3})+(?!\d))/g, ',')
 	const trimmed = frac.slice(0, digits).replace(/0+$/, '')
@@ -24,13 +25,15 @@ export const formatTokens = (units: bigint, digits = 2) => {
 }
 
 export const parseVara = (value: string) => parseUnits(value || '0', CURVE.VARA_DECIMALS)
-export const parseTokens = (value: string) => parseUnits(value || '0', CURVE.TOKEN_DECIMALS)
+export const parseTokens = (value: string, decimals: number = CURVE.TOKEN_DECIMALS) =>
+	parseUnits(value || '0', decimals)
 
 /** Spot price in planck per whole token, from the launch's virtual reserves. */
 export const spotPricePlanck = (launch: Launch): bigint => {
 	const vt = big(launch.virtual_tokens)
 	if (vt === BigInt(0)) return BigInt(0)
-	return (big(launch.virtual_vara) * BigInt(10) ** BigInt(CURVE.TOKEN_DECIMALS)) / vt
+	// Always the 1e18 scale of `price_after_e18`, whatever the token's decimals, so the two compare.
+	return (big(launch.virtual_vara) * BigInt(10) ** BigInt(18)) / vt
 }
 
 /** `price_after_e18` is planck per token base unit times 1e18, i.e. planck per whole token. */
@@ -56,10 +59,36 @@ export const isTradable = (launch: Launch | null | undefined, headBlock?: number
 export const canSell = (launch: Launch | null | undefined, headBlock?: number) =>
 	!!launch && (launch.state === 'Trading' || launch.state === 'Aborted') && !launch.busy && !lockHeld(launch, headBlock)
 
+/** A trade whose token transfer never settled: flagged stuck, or past the block it could still
+ * be waiting on. Anyone may send `reconcile` for it (mirrors the keeper's rule). */
+export const isReconcilable = (launch: Launch, headBlock?: number) =>
+	!!launch.busy && (launch.busy.stuck || (headBlock !== undefined && headBlock >= Number(launch.busy.expires_at)))
+
+/** Graduation is permissionless: anyone may send `graduate` while a step is waiting to run. */
+export const canGraduateNow = (launch: Launch, headBlock?: number) =>
+	!launch.busy &&
+	!lockHeld(launch, headBlock) &&
+	(launch.state === 'Ready' || launch.state === 'Graduating' || (launch.state === 'Failed' && launch.fail_retryable))
+
+/** Curve tokens move only to and from the launchpad until they graduate. */
+export const isTransferLocked = (launch: Launch | null | undefined) => !!launch && launch.state !== 'Graduated'
+
 export const minOutWithSlippage = (amountOut: bigint, slippageBps: number) =>
 	amountOut - (amountOut * BigInt(slippageBps)) / BigInt(10000)
 
 export const quoteOut = (quote: Quote | undefined) => (quote ? big(quote.amount_out) : BigInt(0))
+
+const rivrdexBase = () => LAUNCHPAD.RIVRDEX_APP.replace(/\/+$/, '')
+
+/** RivrDEX pool page for a graduated token's pair. */
+export const rivrdexPoolUrl = (pair: string) => `${rivrdexBase()}/pool/${encodeURIComponent(pair)}`
+
+/**
+ * RivrDEX trade page for a graduated token. RivrDEX documents no deep-link scheme, so the token
+ * and its pair travel as query parameters; update this once RivrDEX confirms one.
+ */
+export const rivrdexTradeUrl = (token: string, pair: string) =>
+	`${rivrdexBase()}/trade?token=${encodeURIComponent(token)}&pair=${encodeURIComponent(pair)}`
 
 export const STATUS_LABEL: Record<CurveStatus, string> = {
 	Trading: 'On curve',
@@ -75,9 +104,9 @@ export const GRAD_STEP_INDEX: Record<string, number> = {
 	FindOrCreatePair: 2,
 	ApproveToken: 3,
 	ApproveWvara: 4,
-	AlignPrice: 5,
-	AddLiquidity: 6,
-	BurnLp: 7,
+	AddLiquidity: 5,
+	BurnLp: 6,
+	UnlockTransfers: 7,
 	RevokeMinter: 8,
 	RevokeBurner: 9,
 	RevokeAdmin: 10,

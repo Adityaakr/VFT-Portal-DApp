@@ -1,21 +1,21 @@
-FROM node:18.17.0-alpine
-
-ARG NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS
-ENV NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS=${NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS}
-
-ENV NODE_ENV=production
-RUN npm install -g @nestjs/cli
-RUN npm i -g typescript@4.3.5
-RUN npm i -g nest
-
+# Build stage: all dependencies, compile with the local Nest CLI (devDependency).
+FROM node:22-alpine AS build
 WORKDIR /app
-RUN npm i @types/node
-RUN npm i @types/multer
 COPY ["package.json", "package-lock.json", "./"]
-RUN npm install --include=dev
-
-COPY ["tsconfig.json",  "tsconfig.build.json", "./"]
+RUN npm ci
+COPY ["tsconfig.json", "tsconfig.build.json", "nest-cli.json", "./"]
 COPY ./src ./src/
 RUN npm run build
 
+# Runtime stage: production dependencies only, unprivileged user.
+FROM node:22-alpine
+ENV NODE_ENV=production
+WORKDIR /app
+COPY ["package.json", "package-lock.json", "./"]
+RUN npm ci --omit=dev && npm cache clean --force
+COPY --from=build /app/dist ./dist
+USER node
+
+# TRUST_PROXY_HOPS must be provided at run time (see .env.example); the service refuses to start
+# in production without it.
 CMD [ "node", "dist/main.js" ]

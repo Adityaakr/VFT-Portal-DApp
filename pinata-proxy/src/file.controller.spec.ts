@@ -1,0 +1,254 @@
+import { ExecutionContext, HttpException, Logger } from '@nestjs/common';
+import { lastValueFrom, of, throwError } from 'rxjs';
+import {
+  FileController,
+  multerToHttp,
+  UploadGateInterceptor,
+  UploadRateGuard,
+} from './file.controller';
+import { contentName } from './pinata.service';
+import {
+  ConcurrencyGate,
+  DailyCaps,
+  SlidingWindowLimiter,
+} from './upload-limits';
+
+const PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.alloc(92),
+]);
+const file = (buffer = PNG, originalname = 'evil\nname.png') =>
+  ({ buffer, size: buffer.length, originalname, mimetype: 'image/png' } as any);
+
+function setup(
+  opts: {
+    perIp?: number;
+    dayCount?: number;
+    dayBytes?: number;
+    turnstile?: string;
+  } = {},
+) {
+  const limits = {
+    accepted: new SlidingWindowLimiter(opts.perIp ?? 2),
+    attempts: new SlidingWindowLimiter(1000),
+    daily: new DailyCaps(opts.dayCount ?? 100, opts.dayBytes ?? 1_000_000),
+    gate: new ConcurrencyGate(1),
+  } as any;
+  const pinata = { uploadFile: jest.fn(async () => 'QmHash') };
+  const turnstile = {
+    enabled: opts.turnstile !== undefined,
+    verify: jest.fn(async () => opts.turnstile),
+  };
+  const controller = new FileController(
+    pinata as any,
+    limits,
+    turnstile as any,
+  );
+  const guard = new UploadRateGuard(limits);
+  const ctx = (ip: string) =>
+    ({
+      switchToHttp: () => ({
+        getRequest: () => ({ ip }),
+        getResponse: () => ({}),
+      }),
+    } as unknown as ExecutionContext);
+  return { limits, pinata, turnstile, controller, guard, ctx };
+}
+
+const rejection = async (p: Promise<unknown>) => {
+  const e = await p.then(
+    () => undefined,
+    (err) => err,
+  );
+  expect(e).toBeInstanceOf(HttpException);
+  return { status: e.getStatus(), body: e.getResponse() };
+};
+
+describe('upload limits in the controller', () => {
+  let logged: string[];
+  beforeEach(() => {
+    logged = [];
+    jest
+      .spyOn(Logger.prototype, 'log')
+      .mockImplementation((m) => void logged.push(String(m)));
+    jest
+      .spyOn(Logger.prototype, 'error')
+      .mockImplementation((m) => void logged.push(String(m)));
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  it('does not count rejected requests against the per-IP limit', async () => {
+    const { controller, guard, ctx, pinata } = setup({ perIp: 2 });
+    const req = { ip: '203.0.113.7' };
+    for (let i = 0; i < 20; i++) {
+      expect(guard.canActivate(ctx(req.ip))).toBe(true);
+      await rejection(controller.upload([], {}, req));
+      await rejection(
+        controller.upload([file(Buffer.from('<html>'))], {}, req),
+      );
+    }
+    expect(pinata.uploadFile).not.toHaveBeenCalled();
+    // Still two accepted uploads left, then the limit applies.
+    await controller.upload([file()], {}, req);
+    await controller.upload([file()], {}, req);
+    expect(await rejection(controller.upload([file()], {}, req))).toEqual({
+      status: 429,
+      body: {
+        statusCode: 429,
+        code: 'RATE_LIMITED',
+        message: 'too many uploads, try again later',
+      },
+    });
+    expect(() => guard.canActivate(ctx(req.ip))).toThrow(HttpException);
+    expect(pinata.uploadFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('shares one per-IP budget across an IPv6 /64', async () => {
+    const { controller, guard, ctx } = setup({ perIp: 1 });
+    await controller.upload([file()], {}, { ip: '2001:db8:1:2::aaaa' });
+    expect(
+      (
+        await rejection(
+          controller.upload([file()], {}, { ip: '2001:db8:1:2::bbbb' }),
+        )
+      ).status,
+    ).toBe(429);
+    expect(() => guard.canActivate(ctx('2001:db8:1:2:9::1'))).toThrow(
+      HttpException,
+    );
+    expect(guard.canActivate(ctx('2001:db8:1:3::1'))).toBe(true);
+  });
+
+  it('rejects beyond the daily caps before pinning', async () => {
+    const byCount = setup({ perIp: 100, dayCount: 1 });
+    await byCount.controller.upload([file()], {}, { ip: '203.0.113.1' });
+    const r = await rejection(
+      byCount.controller.upload([file()], {}, { ip: '203.0.113.2' }),
+    );
+    expect(r.status).toBe(503);
+    expect((r.body as any).code).toBe('DAILY_CAP_REACHED');
+    expect(byCount.pinata.uploadFile).toHaveBeenCalledTimes(1);
+    expect(() => byCount.guard.canActivate(byCount.ctx('203.0.113.3'))).toThrow(
+      HttpException,
+    );
+
+    const byBytes = setup({ perIp: 100, dayBytes: PNG.length + 10 });
+    await byBytes.controller.upload([file()], {}, { ip: '203.0.113.1' });
+    expect(
+      (
+        await rejection(
+          byBytes.controller.upload([file()], {}, { ip: '203.0.113.2' }),
+        )
+      ).status,
+    ).toBe(503);
+    expect(byBytes.pinata.uploadFile).toHaveBeenCalledTimes(1);
+    // The refused upload did not use up the other client's per-IP budget.
+    expect(byBytes.limits.accepted.hasRoom('203.0.113.2')).toBe(true);
+  });
+
+  it('refunds the daily budget when the pin fails and logs the message only', async () => {
+    const { controller, pinata, limits } = setup();
+    const leaky: any = new Error('pin failed');
+    leaky.config = { headers: { pinata_secret_api_key: 'SECRET-KEY' } };
+    pinata.uploadFile.mockRejectedValueOnce(leaky);
+    expect(
+      (await rejection(controller.upload([file()], {}, { ip: '203.0.113.7' })))
+        .status,
+    ).toBe(400);
+    expect(limits.daily.usage()).toEqual({ count: 0, bytes: 0 });
+    expect(logged.join('\n')).toContain('pin failed');
+    expect(logged.join('\n')).not.toContain('SECRET-KEY');
+  });
+
+  it('passes only the bytes to Pinata and never the client file name', async () => {
+    const { controller, pinata } = setup();
+    const out = await controller.upload([file()], {}, { ip: '203.0.113.7' });
+    expect(pinata.uploadFile).toHaveBeenCalledWith(PNG);
+    expect(out).toEqual([{ fileName: contentName(PNG), ipfsHash: 'QmHash' }]);
+    expect(logged.join('\n')).not.toContain('evil');
+  });
+
+  it('requires and checks the Turnstile token before pinning when enabled', async () => {
+    const bad = setup({ turnstile: 'invalid' });
+    const req = { ip: '203.0.113.7' };
+    const missing = await rejection(bad.controller.upload([file()], {}, req));
+    expect(missing.status).toBe(403);
+    expect((missing.body as any).code).toBe('TURNSTILE_REQUIRED');
+    expect(bad.turnstile.verify).not.toHaveBeenCalled();
+    const invalid = await rejection(
+      bad.controller.upload([file()], { turnstileToken: 'tok' }, req),
+    );
+    expect(invalid.status).toBe(403);
+    expect((invalid.body as any).code).toBe('TURNSTILE_INVALID');
+    expect(bad.turnstile.verify).toHaveBeenCalledWith('tok', req.ip);
+    expect(bad.pinata.uploadFile).not.toHaveBeenCalled();
+    expect(bad.limits.accepted.hasRoom('203.0.113.7')).toBe(true);
+    expect(bad.limits.daily.usage().count).toBe(0);
+
+    const down = setup({ turnstile: 'unavailable' });
+    expect(
+      (
+        await rejection(
+          down.controller.upload([file()], { turnstileToken: 'tok' }, req),
+        )
+      ).status,
+    ).toBe(503);
+
+    const ok = setup({ turnstile: 'ok' });
+    await ok.controller.upload([file()], { turnstileToken: 'tok' }, req);
+    expect(ok.pinata.uploadFile).toHaveBeenCalledTimes(1);
+
+    const off = setup();
+    await off.controller.upload([file()], {}, req);
+    expect(off.turnstile.verify).not.toHaveBeenCalled();
+  });
+});
+
+describe('UploadGateInterceptor', () => {
+  it('answers 503 when full and always releases the slot', async () => {
+    const { limits, ctx } = setup();
+    const gate = new UploadGateInterceptor(limits);
+    await lastValueFrom(
+      gate.intercept(ctx('1.1.1.1'), { handle: () => of('done') }),
+    );
+    expect(limits.gate.inFlight).toBe(0);
+    await expect(
+      lastValueFrom(
+        gate.intercept(ctx('1.1.1.1'), {
+          handle: () => throwError(() => new Error('boom')),
+        }),
+      ),
+    ).rejects.toThrow('boom');
+    expect(limits.gate.inFlight).toBe(0);
+
+    const hold = limits.gate.tryEnter();
+    let thrown: any;
+    try {
+      gate.intercept(ctx('1.1.1.1'), { handle: () => of('x') });
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown.getStatus()).toBe(503);
+    expect(thrown.getResponse().code).toBe('BUSY');
+    hold();
+  });
+
+  it('maps multer errors Nest does not know to 4xx', () => {
+    expect(
+      multerToHttp({
+        name: 'MulterError',
+        code: 'LIMIT_FILE_SIZE',
+        message: 'File too large',
+      }).getStatus(),
+    ).toBe(413);
+    expect(
+      multerToHttp({
+        name: 'MulterError',
+        code: 'LIMIT_FIELD_NESTING',
+        message: 'x',
+      }).getStatus(),
+    ).toBe(400);
+    const other = new Error('other');
+    expect(multerToHttp(other)).toBe(other);
+  });
+});

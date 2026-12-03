@@ -3,7 +3,7 @@
   "commands": {
     "clean": {
       "description": "delete all build artifacts",
-      "cmd": ["npx", "--yes", "rimraf", "lib"]
+      "cmd": ["rm", "-rf", "lib"]
     },
     "build": {
       "description": "Build the squid project",
@@ -29,7 +29,7 @@
     },
     "migration:clean": {
       "description": "Clean the migrations folder",
-      "cmd": ["npx", "--yes", "rimraf", "./db/migrations"]
+      "cmd": ["rm", "-rf", "./db/migrations"]
     },
     "migration": {
       "deps": ["build"],
@@ -61,7 +61,18 @@
     },
     "serve:prod": {
       "description": "Start the GraphQL API server with caching and limits",
-      "cmd": ["squid-graphql-server"]
+      "cmd": [
+        "squid-graphql-server",
+        "--max-root-fields", "10",
+        "--max-response-size", "100000",
+        "--sql-statement-timeout", "5000",
+        "--subscription-max-response-size", "10000",
+        "--validation-max-errors", "10",
+        "--dumb-cache", "in-memory",
+        "--dumb-cache-ttl", "1000",
+        "--dumb-cache-size", "100",
+        "--dumb-cache-max-age", "1000"
+      ]
     },
     "check-updates": {
       "cmd": [

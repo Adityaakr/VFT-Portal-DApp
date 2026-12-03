@@ -1,19 +1,92 @@
-import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { isIP } from 'node:net'
+
+/** One issued voucher, kept until it has been revoked so its unused balance comes back. */
+export type VoucherRecord = { id: string; spender: string; expiry: number }
+
+type State = {
+	issued: Record<string, { at: number; voucherId: string }>
+	vouchers: VoucherRecord[]
+	budget: BudgetSlot
+	keeperBudget: BudgetSlot
+}
+
+/** A running total for one UTC day, in planck. */
+export type BudgetSlot = { day: string; spent: string }
+
+const emptyState = (): State => ({
+	issued: {},
+	vouchers: [],
+	budget: { day: '', spent: '0' },
+	keeperBudget: { day: '', spent: '0' },
+})
+
+function parseState(text: string): State {
+	const raw = JSON.parse(text)
+	const isObject = (x: unknown) => !!x && typeof x === 'object' && !Array.isArray(x)
+	if (!isObject(raw)) throw new Error('not a JSON object')
+	// Files written before the budget and the voucher records existed are a bare address map.
+	const state: State = 'issued' in raw ? { ...emptyState(), ...raw } : { ...emptyState(), issued: raw }
+	const ok =
+		isObject(state.issued) &&
+		Object.values(state.issued).every((x) => isObject(x) && Number.isFinite(x.at) && typeof x.voucherId === 'string') &&
+		Array.isArray(state.vouchers) &&
+		state.vouchers.every((v) => isObject(v) && typeof v.id === 'string' && typeof v.spender === 'string' && Number.isFinite(v.expiry)) &&
+		[state.budget, state.keeperBudget].every((b) => isObject(b) && typeof b.day === 'string' && /^\d+$/.test(b.spent))
+	if (!ok) throw new Error('unexpected shape')
+	return state
+}
 
 /**
- * One voucher per address per window. Persisted to a JSON file so a restart does not reset
- * the limit (the spam this guards against is cheap to retry).
+ * The JSON file behind the limits, the budget and the voucher records. A restart must not reset
+ * them (the spam they guard against is cheap to retry), so a file that cannot be read or written
+ * leaves `ok` false and the caller stops issuing rather than starting from an empty state.
  */
-export class IssueLimiter {
-	private issued: Record<string, { at: number; voucherId: string }> = {}
+export class StateFile {
+	data = emptyState()
+	ok = true
 
 	constructor(
+		private readonly file?: string,
+		log: (msg: string) => void = console.error
+	) {
+		if (!file) return
+		try {
+			if (existsSync(file)) this.data = parseState(readFileSync(file, 'utf8'))
+			this.save()
+		} catch (e) {
+			this.ok = false
+			log(`[voucher] ALERT state file ${file} is unusable (${String(e)}); voucher issuing is disabled until it is repaired`)
+		}
+	}
+
+	/** Atomic: a crash mid-write leaves the previous file, never a truncated one. */
+	save() {
+		if (!this.file) return
+		if (!this.ok) throw new Error('state file is unusable')
+		const tmp = `${this.file}.tmp`
+		writeFileSync(tmp, JSON.stringify(this.data, null, 2))
+		renameSync(tmp, this.file)
+	}
+}
+
+/** One voucher per address per window. */
+export class IssueLimiter {
+	constructor(
 		private readonly windowMs: number,
-		private readonly stateFile?: string,
+		private readonly store: StateFile = new StateFile(),
 		private readonly now: () => number = Date.now
 	) {
-		if (stateFile && existsSync(stateFile)) {
-			this.issued = JSON.parse(readFileSync(stateFile, 'utf8'))
+		this.prune()
+	}
+
+	private get issued() {
+		return this.store.data.issued
+	}
+
+	private prune() {
+		for (const [address, { at }] of Object.entries(this.issued)) {
+			if (at + this.windowMs <= this.now()) delete this.issued[address]
 		}
 	}
 
@@ -25,17 +98,53 @@ export class IssueLimiter {
 	}
 
 	record(address: string, voucherId: string) {
+		this.prune()
 		this.issued[address.toLowerCase()] = { at: this.now(), voucherId }
-		if (this.stateFile) writeFileSync(this.stateFile, JSON.stringify(this.issued, null, 2))
+		this.store.save()
 	}
 
 	forget(address: string) {
 		delete this.issued[address.toLowerCase()]
-		if (this.stateFile) writeFileSync(this.stateFile, JSON.stringify(this.issued, null, 2))
+		this.store.save()
 	}
 
 	lastVoucher(address: string): string | undefined {
 		return this.issued[address.toLowerCase()]?.voucherId
+	}
+}
+
+/**
+ * A hard cap on what may be spent per UTC day, in planck. `slot` is where the running total
+ * lives (pass the state file's slot and its `save` to make it survive restarts).
+ */
+export class DailyBudget {
+	constructor(
+		private readonly limit: bigint,
+		private readonly slot: BudgetSlot = { day: '', spent: '0' },
+		private readonly save: () => void = () => {},
+		private readonly now: () => number = Date.now
+	) {}
+
+	private get spent(): bigint {
+		const day = new Date(this.now()).toISOString().slice(0, 10)
+		if (this.slot.day !== day) Object.assign(this.slot, { day, spent: '0' })
+		return BigInt(this.slot.spent)
+	}
+
+	covers(amount: bigint): boolean {
+		return this.spent + amount <= this.limit
+	}
+
+	spend(amount: bigint) {
+		this.slot.spent = (this.spent + amount).toString()
+		this.save()
+	}
+
+	/** Gives back a spend that did not happen (never below zero, e.g. across midnight). */
+	refund(amount: bigint) {
+		const spent = this.spent
+		this.slot.spent = (spent > amount ? spent - amount : 0n).toString()
+		this.save()
 	}
 }
 
@@ -51,28 +160,79 @@ export function normaliseAddress(input: unknown, decode: (a: string) => Uint8Arr
 	}
 }
 
-/** At most `max` events per key in a sliding window; old entries are pruned on every call. */
+/**
+ * The client's address as seen through `hops` trusted proxies. Each proxy appends the peer it
+ * saw to X-Forwarded-For, so the entry `hops` from the RIGHT is the one our own proxies vouch
+ * for; anything further left is whatever the client sent. With 0 hops, or a header shorter than
+ * the proxy chain, only the socket address is trusted. Undefined when the result is not an IP.
+ */
+export function clientIp(
+	forwardedFor: string | string[] | undefined,
+	socketAddress: string | undefined,
+	hops: number
+): string | undefined {
+	const chain = [forwardedFor ?? []]
+		.flat()
+		.join(',')
+		.split(',')
+		.map((x) => x.trim())
+		.filter(Boolean)
+	const ip = ((hops > 0 && chain.at(-hops)) || socketAddress)?.replace(/%.*$/, '')
+	return ip && isIP(ip) ? ip : undefined
+}
+
+/** Rate-limit key for an IP: the address itself for IPv4, the /64 for IPv6 (one subscriber). */
+export function ipBucket(ip: string): string {
+	const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)
+	if (mapped) return mapped[1]
+	if (isIP(ip) !== 6) return ip
+	const [head, tail] = ip.split('::').map((part) => (part ? part.split(':') : []))
+	const groups = tail ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail] : head
+	return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`
+}
+
+/**
+ * At most `max` events per key in a sliding window. The map holds at most `maxKeys` keys: expired
+ * ones go first, then the least recently used, so it cannot grow without bound.
+ */
 export class SlidingCap {
 	private events = new Map<string, number[]>()
 
 	constructor(
 		private readonly windowMs: number,
 		private readonly max: number,
-		private readonly now: () => number = Date.now
+		private readonly now: () => number = Date.now,
+		private readonly maxKeys = 10_000
 	) {}
 
-	allow(key: string): boolean {
+	private recent(key: string): number[] {
 		const t = this.now()
-		const recent = (this.events.get(key) ?? []).filter((x) => x > t - this.windowMs)
-		if (recent.length >= this.max) {
-			this.events.set(key, recent)
-			return false
-		}
-		recent.push(t)
+		return (this.events.get(key) ?? []).filter((x) => x > t - this.windowMs)
+	}
+
+	/** Whether `allow(key)` would pass, without recording anything. */
+	hasRoom(key: string): boolean {
+		return this.recent(key).length < this.max
+	}
+
+	allow(key: string): boolean {
+		const recent = this.recent(key)
+		if (recent.length >= this.max) return false
+		recent.push(this.now())
+		// Re-insert so the map's order is least recently used first.
+		this.events.delete(key)
 		this.events.set(key, recent)
-		if (this.events.size > 10_000) {
-			for (const [k, v] of this.events) if (!v.some((x) => x > t - this.windowMs)) this.events.delete(k)
+		if (this.events.size > this.maxKeys) {
+			for (const k of this.events.keys()) if (!this.recent(k).length) this.events.delete(k)
+			for (const k of this.events.keys()) {
+				if (this.events.size <= this.maxKeys) break
+				this.events.delete(k)
+			}
 		}
 		return true
+	}
+
+	get size() {
+		return this.events.size
 	}
 }

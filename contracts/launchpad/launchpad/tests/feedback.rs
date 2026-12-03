@@ -69,33 +69,6 @@ fn raw_ok(system: &System, dest: ActorId, from: u64, payload: Vec<u8>, value: u1
     call_raw(system, dest, from, payload, value);
 }
 
-/// Attacker wraps `wvara_amt`, creates the pair if needed and seeds it with the given amounts.
-fn seed_pair(h: &Harness, who: u64, token: ActorId, wvara_amt: U256, token_amt: U256) -> ActorId {
-    let system = h.system();
-    let mint = (wvara_amt.low_u128()).max(vara(1));
-    raw_ok(system, h.wvara, who, encode_call("VftNativeExchange", "Mint", ()), mint);
-    let mut pair = factory_get_pair(system, h.factory, h.wvara, token);
-    if pair.is_zero() {
-        raw_ok(system, h.factory, who, encode_call("Factory", "CreatePair", (h.wvara, token)), vara(1));
-        pair = factory_get_pair(system, h.factory, h.wvara, token);
-    }
-    assert!(vft_approve(system, h.wvara, who, pair, wvara_amt));
-    assert!(vft_approve(system, token, who, pair, token_amt));
-    let (t0, _) = pair_tokens(system, pair);
-    let (a0, a1) = if t0 == h.wvara { (wvara_amt, token_amt) } else { (token_amt, wvara_amt) };
-    let program = system.get_program(pair).unwrap();
-    let mid = program.send_bytes_with_gas(
-        who,
-        encode_call("Pair", "AddLiquidity", (a0, a1, U256::zero(), U256::zero(), u64::MAX)),
-        300_000_000_000,
-        0,
-    );
-    let res = system.run_next_block();
-    assert!(res.succeed.contains(&mid), "seed AddLiquidity");
-    system.run_to_block(system.block_height() + 3);
-    pair
-}
-
 fn wvara_side(h: &Harness, pair: ActorId) -> (U256, U256) {
     let (t0, _) = pair_tokens(h.system(), pair);
     let (r0, r1) = pair_reserves(h.system(), pair);
@@ -150,6 +123,8 @@ async fn fb_value_conservation_through_full_lifecycle() {
     }
     h.svc().claim_protocol_fees(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap().unwrap();
     inv(&h, &ls, &traders, "protocol claim").await;
+    // The creator's share of the graduation fee became claimable at Settle.
+    h.svc().claim_creator_fees(token).with_params(|p| p.with_actor_id(actor(CREATOR))).await.unwrap().unwrap();
     // After everything: the only liability left is the stranded dust payout.
     let leftover = h.liabilities().await;
     println!("final liabilities {leftover}, free {}", h.program_balance() - leftover);
@@ -371,57 +346,6 @@ async fn fb_authorization_and_value_rejection() {
 
 // --------------------------------------------------------------- 5. graduation attacks
 
-/// Griefer seeds the pair with dust wVARA and many tokens (token price ~0) before sell-out.
-#[tokio::test]
-async fn fb_preseed_cheap_ratio_hijacks_listing() {
-    let h = setup().await;
-    let token = h.launch("Seed Cheap", "SC").await;
-    h.buy(token, BUYER2, vara(300)).await;
-    let pair = seed_pair(&h, BUYER2, token, U256::from(1_000_000u64), tokens(1_000_000));
-    h.buy(token, BUYER, vara(1_000)).await;
-    let pool_vara = h.info(token).await.pool_vara;
-    grad_to_done(&h, token).await;
-    let info = h.info(token).await;
-    let (w, t) = wvara_side(&h, pair);
-    println!("pool_vara {pool_vara}; pair wvara {w} tokens {t}; protocol_fees {}", info.protocol_fees);
-    inv(&h, &[token], &[BUYER, BUYER2], "cheap seed").await;
-    assert!(w * U256::from(100u32) >= U256::from(pool_vara) * U256::from(99u32), "pool got {w} of {pool_vara} wVARA");
-}
-
-/// Griefer seeds at a very high token price: only a sliver of the 200M pool tokens goes in.
-#[tokio::test]
-async fn fb_preseed_expensive_ratio_strands_pool_tokens() {
-    let h = setup().await;
-    let token = h.launch("Seed Dear", "SD").await;
-    h.buy(token, BUYER2, vara(300)).await;
-    let _pair = seed_pair(&h, BUYER2, token, U256::from(vara(20)), tokens(1_000));
-    h.buy(token, BUYER, vara(1_000)).await;
-    grad_to_done(&h, token).await;
-    let stranded = vft_balance(h.system(), token, h.launchpad_id);
-    println!("curve tokens left in launchpad after Graduated: {stranded}");
-    assert!(vft_roles(h.system(), token, "Admins").is_empty());
-    assert_eq!(stranded, U256::zero(), "pool tokens stranded");
-}
-
-/// Griefer seeds reserves >= our amounts: AddLiquidity is skipped as "already added".
-#[tokio::test]
-async fn fb_preseed_large_reserves_skips_add_liquidity() {
-    let h = setup().await;
-    let token = h.launch("Seed Big", "SB").await;
-    h.buy(token, BUYER2, vara(300)).await;
-    let pair = seed_pair(&h, BUYER2, token, U256::from(vara(600)), tokens(210_000_000));
-    let (w0, _) = wvara_side(&h, pair);
-    h.buy(token, BUYER, vara(1_000)).await;
-    let pool_vara = h.info(token).await.pool_vara;
-    grad_to_done(&h, token).await;
-    let info = h.info(token).await;
-    let (w1, _) = wvara_side(&h, pair);
-    let stranded = vft_balance(h.system(), token, h.launchpad_id);
-    println!("pair wvara before {w0} after {w1}; pool_vara {pool_vara}; stranded tokens {stranded}; protocol_fees {} lp_burned {}", info.protocol_fees, info.lp_burned);
-    inv(&h, &[token], &[BUYER, BUYER2], "big seed").await;
-    assert!(w1 > w0, "our liquidity never went in");
-}
-
 /// Donations: wVARA to the launchpad before WrapVara, LP to the launchpad before BurnLp,
 /// curve tokens straight to the pair.
 #[tokio::test]
@@ -431,16 +355,15 @@ async fn fb_donations_do_not_strand_value() {
     h.buy(token, BUYER2, vara(300)).await;
     h.buy(token, BUYER, vara(1_000)).await;
     let info = h.info(token).await;
-    // Seed at exactly the pool's ratio (1/1000 scale) so no imbalance, then donate LP + wVARA + tokens.
-    let pair = seed_pair(&h, BUYER2, token, U256::from(info.pool_vara / 1000), info.pool_tokens / U256::from(1000u32));
-    let lp = vft_balance(h.system(), pair, actor(BUYER2));
-    raw_ok(h.system(), pair, BUYER2, encode_call("Vft", "Transfer", (h.launchpad_id, lp)), 0);
+    // Donate wVARA and curve tokens to the launchpad before it graduates.
     raw_ok(h.system(), h.wvara, BUYER2, encode_call("VftNativeExchange", "Mint", ()), info.pool_vara);
     raw_ok(h.system(), h.wvara, BUYER2, encode_call("Vft", "Transfer", (h.launchpad_id, U256::from(info.pool_vara))), 0);
-    raw_ok(h.system(), token, BUYER2, encode_call("Vft", "Transfer", (pair, tokens(1_000_000))), 0);
+    raw_ok(h.system(), token, BUYER2, encode_call("Vft", "Transfer", (h.launchpad_id, tokens(1_000_000))), 0);
     let bal_before = h.program_balance();
     grad_to_done(&h, token).await;
     let after = h.info(token).await;
+    let pair = after.pair;
+    let lp = U256::zero();
     let (w, t) = wvara_side(&h, pair);
     println!(
         "lp donated {lp} lp_burned {}; pair wvara {w} tokens {t}; program balance delta {}; free {}",

@@ -9,7 +9,7 @@ import Link from 'next/link'
 
 import { ChevronDown } from 'lucide-react'
 import { Sprite } from '@/components/ui/sprite'
-import { getSafeImageSrc } from '@/lib/sanitize'
+import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeImageSrc } from '@/lib/sanitize'
 
 import {
 	Accordion,
@@ -107,10 +107,10 @@ export function MobileList({ data }: ContentLayoutProps) {
 											)}
 										</div>
 										<div>
-											<span className="block text-sm">{i.name}</span>
+											<span className="block max-w-[180px] truncate text-sm">{cleanLabel(i.name, NAME_MAX)}</span>
 											<div className="flex gap-1 text-sm">
 												{balance && <span>{format(balance)}</span>}
-												<span>{i.symbol}</span>
+												<span>{cleanLabel(i.symbol, SYMBOL_MAX)}</span>
 											</div>
 										</div>
 									</div>

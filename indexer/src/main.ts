@@ -11,7 +11,8 @@ import { getMemeFactoryEventsParser } from "./types/factory.events";
 import { getCoinEventsParser } from "./types/coin.events";
 import { isSailsEvent, isUserMessageSentEvent } from "./utils";
 import { getDnsService } from "./dns/dns.service";
-import { config } from "./config";
+import { config, describeConfig } from "./config";
+import { NullAddress } from "./consts";
 import { getLaunchpadEventsParser } from "./types/launchpad.events";
 import { LaunchpadHandler } from "./processing/launchpad/launchpad.handler";
 
@@ -21,11 +22,24 @@ BigInt.prototype["toJSON"] = function () {
   return this.toString();
 };
 
+/**
+ * The block's own time, never the wall clock: a replay must store the same rows. Only called
+ * for a block that has an event to index, so a block without a timestamp (genesis) is fine
+ * as long as it is empty.
+ */
 function getBlockDate(
   block: Block<{ block: { timestamp: boolean }; event: { args: boolean } }>
 ) {
-  return new Date(block.header.timestamp ?? Date.now());
+  const { timestamp, height } = block.header;
+  if (timestamp === undefined || timestamp === null) {
+    throw new Error(
+      `[main] block ${height} has events to index but no timestamp; refusing to use the wall clock`
+    );
+  }
+  return new Date(timestamp);
 }
+
+console.log(describeConfig(config));
 
 processor.run(
   new TypeormDatabase({
@@ -34,8 +48,13 @@ processor.run(
     supportHotBlocks: true,
   }),
   async (ctx) => {
-  const localStorage = await getLocalStorage(ctx.store);
-  const dnsService = await getDnsService(config.dnsApiUrl);
+  // FACTORY_PROGRAM is authoritative: with it set, DNS is not even contacted.
+  const dnsService = await getDnsService(
+    config.factoryProgram ? undefined : config.dnsApiUrl
+  );
+  const localStorage = await getLocalStorage(ctx.store, () =>
+    dnsService.getAddressByName(config.dnsProgramName)
+  );
 
   const entitiesService = new EntitiesService(
     localStorage,
@@ -57,15 +76,16 @@ processor.run(
     launchpad ? new LaunchpadHandler(launchpad) : undefined
   );
 
-  const firstBlockDate = getBlockDate(ctx.blocks[0]);
+  const fromBlock = ctx.blocks[0].header.height;
+  const toBlock = ctx.blocks[ctx.blocks.length - 1].header.height;
 
   console.log(
-    `[main] start processing ${ctx.blocks.length} blocks at ${firstBlockDate}.`
+    `[main] start processing ${ctx.blocks.length} blocks from ${fromBlock}.`
   );
 
   for (const block of ctx.blocks) {
     const { events } = block;
-    const timestamp = getBlockDate(block);
+    let timestamp: Date | undefined;
 
     for (const event of events) {
       const {
@@ -75,6 +95,10 @@ processor.run(
       if (payload === "0x") continue;
       if (!isUserMessageSentEvent(event) || !isSailsEvent(event)) continue;
       if (details && details.code.__kind !== "Success") continue;
+      // Sails events are sent to the zero address; a message to anyone else is not an event.
+      if (destination !== NullAddress) continue;
+
+      timestamp ??= getBlockDate(block);
 
       const eventInfo: EventInfo = {
         blockNumber: block.header.height,
@@ -85,9 +109,7 @@ processor.run(
         txHash: id,
       };
 
-      const factory = localStorage.getFactory();
-
-      if (factory.address === source || factory.id === source) {
+      if (entitiesService.isFactory(source)) {
         await processing.handleFactoryEvent(payload, eventInfo);
       } else if (launchpad && source === launchpad) {
         await processing.handleLaunchpadEvent(payload, eventInfo);
@@ -98,6 +120,8 @@ processor.run(
       }
     }
   }
+
+  processing.logSummary(fromBlock, toBlock);
 
   await processing.saveAll();
 });

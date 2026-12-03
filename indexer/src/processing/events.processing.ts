@@ -23,6 +23,7 @@ import { MintedHandler } from "./coin/minted.handler";
 import { HexString } from "../types";
 import { LaunchpadEvent, LaunchpadEventsParser } from "../types/launchpad.events";
 import { LaunchpadHandler } from "./launchpad/launchpad.handler";
+import { toRawJson } from "../sanitize";
 
 const factoryEventsToHandler: Partial<
   Record<FactoryEventType, IFactoryEventHandler>
@@ -42,7 +43,28 @@ const coinEventsToHandler: Record<
   [CoinEventType.Minted]: new MintedHandler(),
 };
 
+type EventKind = "factory" | "coin" | "launchpad";
+
+const newCounts = (): Record<EventKind, number> => ({
+  factory: 0,
+  coin: 0,
+  launchpad: 0,
+});
+
+const formatCounts = (counts: Record<EventKind, number>) =>
+  (Object.keys(counts) as EventKind[])
+    .filter((kind) => counts[kind] > 0)
+    .map((kind) => `${kind} ${counts[kind]}`)
+    .join(", ");
+
+/** A launchpad event the IDL names did not decode: the IDL and the program have drifted. */
+export class LaunchpadDecodeError extends Error {}
+
 export class EventsProcessing {
+  // Per batch: events dropped because their handler threw, and events nothing here decodes.
+  private dropped = newCounts();
+  private unknown = newCounts();
+
   constructor(
     private readonly entitiesService: EntitiesService,
     private readonly memeFactoryParser: MemeFactoryEventsParser,
@@ -57,23 +79,41 @@ export class EventsProcessing {
   ): Promise<LaunchpadEvent | null> {
     const { blockNumber, messageId } = eventInfo;
     if (!this.launchpadParser || !this.launchpadHandler) return null;
+    let event: LaunchpadEvent | undefined;
     try {
-      const event = this.launchpadParser.getEvent(payload);
-      if (!event) {
-        console.warn(`${blockNumber}-${messageId}: unknown launchpad event`, payload);
-        return null;
-      }
+      event = this.launchpadParser.getEvent(payload);
+    } catch (e) {
+      // Not isolated on purpose: skipping an event of the configured launchpad that the IDL
+      // names but cannot decode would let the index diverge from the chain without a sign.
+      console.error(`${blockNumber}-${messageId}: launchpad event decode failed`, e);
+      throw new LaunchpadDecodeError(
+        `${blockNumber}-${messageId}: cannot decode a launchpad event ` +
+          `(is assets/launchpad.idl the IDL of the deployed program?): ` +
+          `${e instanceof Error ? e.message : String(e)}; payload ${payload.slice(0, 258)}`
+      );
+    }
+    if (!event) {
+      // An event name the IDL does not have (removed or not yet known) is skipped.
+      this.unknown.launchpad += 1;
+      console.warn(
+        `${blockNumber}-${messageId}: unknown launchpad event`,
+        payload.slice(0, 258)
+      );
+      return null;
+    }
+    try {
       await this.entitiesService.addEvent({
         blockNumber,
         timestamp: eventInfo.timestamp,
         type: event.type,
-        raw: JSON.stringify(event, (_k, v) => (typeof v === "bigint" ? v.toString() : v)),
+        raw: event,
         txHash: eventInfo.txHash,
       });
       console.log(`${blockNumber}-${messageId}: launchpad ${event.type} ${"token" in event ? event.token : ""}`);
       await this.launchpadHandler.handle(event, eventInfo, this.entitiesService);
       return event;
     } catch (e) {
+      this.dropped.launchpad += 1;
       console.error(`${blockNumber}-${messageId}: error handling launchpad event`, e);
       return null;
     }
@@ -81,6 +121,30 @@ export class EventsProcessing {
 
   saveAll() {
     return this.entitiesService.saveAll();
+  }
+
+  /**
+   * One line per batch for what was not indexed. Handler errors stay isolated per event, so
+   * this line (error level) is what makes them visible; returns the number of dropped events.
+   */
+  logSummary(fromBlock: number, toBlock: number): number {
+    const dropped = Object.values(this.dropped).reduce((a, b) => a + b, 0);
+    const unknown = Object.values(this.unknown).reduce((a, b) => a + b, 0);
+    if (dropped > 0) {
+      console.error(
+        `[events] blocks ${fromBlock}-${toBlock}: ${dropped} event(s) DROPPED after a handler error ` +
+          `(${formatCounts(this.dropped)}); the index is missing them`
+      );
+    }
+    if (unknown > 0) {
+      console.warn(
+        `[events] blocks ${fromBlock}-${toBlock}: ${unknown} unknown event(s) ignored ` +
+          `(${formatCounts(this.unknown)})`
+      );
+    }
+    this.dropped = newCounts();
+    this.unknown = newCounts();
+    return dropped;
   }
 
   async handleFactoryEvent(
@@ -92,6 +156,7 @@ export class EventsProcessing {
       console.log(`${blockNumber}-${messageId}: handling memecoin event`);
       const event = this.memeFactoryParser.getFactoryEvent(payload);
       if (!event) {
+        this.unknown.factory += 1;
         console.warn(
           `${blockNumber}-${messageId}: unknown event type`,
           payload
@@ -101,18 +166,14 @@ export class EventsProcessing {
       console.log(
         `${blockNumber}-${messageId}: detected event: ${
           event.type
-        }\n${JSON.stringify(event)}`
+        }\n${toRawJson(event)}`
       );
       await this.entitiesService
         .addEvent({
           blockNumber: eventInfo.blockNumber,
           timestamp: eventInfo.timestamp,
           type: event.type,
-          raw: JSON.stringify(
-            event,
-            (key, value) =>
-              typeof value === "bigint" ? value.toString() : value // return everything else unchanged
-          ),
+          raw: event,
           txHash: eventInfo.txHash,
         })
         .catch((err) =>
@@ -128,6 +189,7 @@ export class EventsProcessing {
       await eventHandler.handle(event, eventInfo, this.entitiesService);
       return event;
     } catch (e) {
+      this.dropped.factory += 1;
       console.error(
         `${blockNumber}-${messageId}: error handling factory event`,
         e
@@ -144,6 +206,7 @@ export class EventsProcessing {
     try {
       const event = this.coinParser.getCoinEvent(payload);
       if (!event) {
+        this.unknown.coin += 1;
         console.warn(
           `${blockNumber}-${messageId}: unknown event type`,
           payload
@@ -155,11 +218,7 @@ export class EventsProcessing {
           blockNumber: eventInfo.blockNumber,
           timestamp: eventInfo.timestamp,
           type: event.type,
-          raw: JSON.stringify(
-            event,
-            (key, value) =>
-              typeof value === "bigint" ? value.toString() : value // return everything else unchanged
-          ),
+          raw: event,
           txHash: eventInfo.txHash,
         })
         .catch((err) =>
@@ -168,7 +227,7 @@ export class EventsProcessing {
       console.log(
         `${blockNumber}-${messageId}: detected event: ${
           event.type
-        }\n${JSON.stringify(event)}`
+        }\n${toRawJson(event)}`
       );
       const eventHandler = coinEventsToHandler[event.type];
       if (!eventHandler) {
@@ -180,6 +239,7 @@ export class EventsProcessing {
       await eventHandler.handle(event, eventInfo, this.entitiesService);
       return event;
     } catch (e) {
+      this.dropped.coin += 1;
       console.error(
         `${blockNumber}-${messageId}: error handling coin event`,
         e,

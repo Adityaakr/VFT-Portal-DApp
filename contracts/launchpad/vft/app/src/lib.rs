@@ -5,6 +5,11 @@
 //! `Vft`, the same constructor `New(init: Init)`, the same method names and the same events,
 //! so the indexer, the frontend client and the launchpad's hand-written encoders keep working
 //! against either build.
+//!
+//! One addition for curve launches: `NewLocked` creates the token with transfers locked. While
+//! locked, a transfer must have an admin (the launchpad) as sender or recipient, so the token can
+//! only move between a holder and the launchpad. Nobody can seed a DEX pool before the launchpad
+//! lists the token; the launchpad calls `UnlockTransfers` once its liquidity is in.
 #![no_std]
 
 use sails_rs::{
@@ -48,6 +53,7 @@ pub enum Event {
     ExternalLinksChanged { new_external_links: ExternalLinks },
     Approval { owner: ActorId, spender: ActorId, value: U256 },
     Transfer { from: ActorId, to: ActorId, value: U256 },
+    TransfersUnlocked,
 }
 
 #[derive(Debug)]
@@ -64,10 +70,11 @@ pub struct State {
     minters: HashSet<ActorId>,
     burners: HashSet<ActorId>,
     admins: HashSet<ActorId>,
+    transfers_locked: bool,
 }
 
 impl State {
-    fn seed(init: Init) -> Self {
+    fn seed(init: Init, transfers_locked: bool) -> Self {
         if init.initial_supply > init.max_supply {
             panic!("SupplyError");
         }
@@ -93,6 +100,7 @@ impl State {
             minters: [init.admin_id].into(),
             burners: [init.admin_id].into(),
             admins: [init.admin_id].into(),
+            transfers_locked,
         }
     }
 
@@ -125,6 +133,9 @@ impl State {
     fn transfer(&mut self, from: ActorId, to: ActorId, value: U256) -> bool {
         if from == to || value.is_zero() {
             return false;
+        }
+        if self.transfers_locked && !self.admins.contains(&from) && !self.admins.contains(&to) {
+            panic!("TransfersLocked")
         }
         let new_from = self
             .balance_of(from)
@@ -226,6 +237,9 @@ impl<'a> VftService<'a> {
         let from = msg::source();
         let mutated = {
             let mut st = self.state.borrow_mut();
+            if st.transfers_locked && !st.admins.contains(&from) {
+                panic!("TransfersLocked")
+            }
             if value.is_zero() {
                 false
             } else {
@@ -318,7 +332,22 @@ impl<'a> VftService<'a> {
     #[export]
     pub fn revoke_admin_role(&mut self, from: ActorId) {
         self.ensure_is_admin();
-        self.state.borrow_mut().admins.remove(&from);
+        let mut st = self.state.borrow_mut();
+        // Without an admin a locked token could never be unlocked or moved again.
+        if st.transfers_locked && st.admins.len() == 1 && st.admins.contains(&from) {
+            panic!("TransfersLocked")
+        }
+        st.admins.remove(&from);
+    }
+
+    /// Opens transfers for everyone, for good. Admin only; a no-op once unlocked.
+    #[export]
+    pub fn unlock_transfers(&mut self) {
+        self.ensure_is_admin();
+        let was_locked = core::mem::replace(&mut self.state.borrow_mut().transfers_locked, false);
+        if was_locked {
+            self.emit_event(Event::TransfersUnlocked).expect("event");
+        }
     }
 
     #[export]
@@ -435,6 +464,11 @@ impl<'a> VftService<'a> {
     pub fn total_supply(&self) -> U256 {
         self.state.borrow().total_supply
     }
+
+    #[export]
+    pub fn transfers_locked(&self) -> bool {
+        self.state.borrow().transfers_locked
+    }
 }
 
 pub struct VftProgram {
@@ -445,7 +479,14 @@ pub struct VftProgram {
 impl VftProgram {
     pub fn new(init: Init) -> Self {
         Self {
-            state: RefCell::new(State::seed(init)),
+            state: RefCell::new(State::seed(init, false)),
+        }
+    }
+
+    /// Same as `New`, with transfers locked until an admin calls `UnlockTransfers`.
+    pub fn new_locked(init: Init) -> Self {
+        Self {
+            state: RefCell::new(State::seed(init, true)),
         }
     }
 

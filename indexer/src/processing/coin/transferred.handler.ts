@@ -5,7 +5,7 @@ import { EventInfo } from "../event-info.type";
 import { Coin, Transfer } from "../../model";
 import { NullAddress } from "../../consts";
 import { TransferEvent } from "../../types/coin.events";
-import { deductBalance } from "../../types/balance.utils";
+import { countsAsHolder, deductBalance } from "../../types/balance.utils";
 
 export class TransferredHandler implements ICoinEventHandler {
   async handle(
@@ -22,8 +22,7 @@ export class TransferredHandler implements ICoinEventHandler {
     }
 
     const fromBalance = await storage.getAccountBalance(from, coin);
-    // Curve tokens: the launchpad and the pool hold supply but are not holders.
-    const counts = (address: string) => !(coin.excludedHolders ?? []).includes(address);
+    const counts = (address: string) => countsAsHolder(coin, address);
 
     storage.addTransfer(
       new Transfer({

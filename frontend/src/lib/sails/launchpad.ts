@@ -11,15 +11,15 @@ export class LaunchpadProgram {
 
   constructor(public api: GearApi, programId?: `0x${string}`) {
     const types: Record<string, any> = {
-      Config: {"vft_code_id":"[u8;32]","addrs":"Addrs","raise_target_vara":"u128","graduation_fee_vara":"u128","pair_creation_fee_vara":"u128","total_supply":"U256","curve_supply":"U256","token_decimals":"u8","fee_bps":"u16","creator_fee_bps":"u16","min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32","gas":"GasConfig"},
+      Config: {"vft_code_id":"[u8;32]","addrs":"Addrs","raise_target_vara":"u128","graduation_fee_vara":"u128","pair_creation_fee_vara":"u128","total_supply":"U256","curve_supply":"U256","token_decimals":"u8","fee_bps":"u16","creator_fee_bps":"u16","min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32","graduation_creator_share_bps":"u16","max_launches_per_day":"u32","gas":"GasConfig"},
       Addrs: {"rivr_factory":"[u8;32]","wvara":"[u8;32]","lp_dead":"[u8;32]","treasury":"[u8;32]"},
       GasConfig: {"gas_for_vft_init":"u64","gas_for_token_ops":"u64","gas_for_reply_deposit":"u64","reply_timeout":"u32","gas_for_create_pair":"u64","gas_for_add_liquidity":"u64"},
       TradeReceipt: {"seq":"u64","side":"Side","vara":"u128","tokens":"U256","fee":"u128","price_after_e18":"U256","completed_curve":"bool"},
       Side: {"_enum":["Buy","Sell"]},
       LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null"}},
-      GradStep: {"_enum":["WrapVara","FindOrCreatePair","ApproveToken","ApproveWvara","AlignPrice","AddLiquidity","BurnLp","RevokeMinter","RevokeBurner","RevokeAdmin","Settle","Done"]},
+      GradStep: {"_enum":["WrapVara","FindOrCreatePair","ApproveToken","ApproveWvara","AddLiquidity","BurnLp","UnlockTransfers","RevokeMinter","RevokeBurner","RevokeAdmin","Settle","Done"]},
       TokenMeta: {"name":"String","symbol":"String","description":"String","image":"String","website":"Option<String>","telegram":"Option<String>","twitter":"Option<String>","discord":"Option<String>","tokenomics":"Option<String>"},
-      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","wvara_budget":"U256","token_budget":"U256","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16"},
+      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16"},
       LaunchState: {"_enum":["Trading","Ready","Graduating","Graduated","Failed","Aborted"]},
       PendingTrade: {"side":"Side","trader":"[u8;32]","seq":"u64","vara_gross":"u128","vara_net":"u128","fee_creator":"u128","fee_protocol":"u128","tokens":"U256","prev_virtual_vara":"U256","prev_virtual_tokens":"U256","prev_real_remaining":"U256","prev_escrow":"u128","stuck":"bool","expires_at":"u32"},
       Quote: {"side":"Side","amount_in":"U256","amount_out":"U256","fee_vara":"u128","price_after_e18":"U256","completes_curve":"bool","refund_vara":"u128"},
@@ -79,6 +79,21 @@ export class LaunchpadProgram {
 
 export class LaunchpadService {
   constructor(private _program: LaunchpadProgram) {}
+
+  public acceptAdmin(): TransactionBuilder<null> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<null>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'AcceptAdmin',
+      null,
+      null,
+      'Null',
+      this._program.programId,
+    );
+  }
 
   public buy(token: ActorId, min_tokens_out: number | string | bigint, deadline_block: number): TransactionBuilder<{ ok: TradeReceipt } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -239,6 +254,10 @@ export class LaunchpadService {
     );
   }
 
+  /**
+   * Names the next admin. Nothing changes until that account calls `accept_admin`, so a
+   * mistyped address cannot lock the admin out.
+  */
   public setAdmin(admin: ActorId): TransactionBuilder<null> {
     if (!this._program.programId) throw new Error('Program ID is not set');
     return new TransactionBuilder<null>(
@@ -279,6 +298,21 @@ export class LaunchpadService {
       'SetGas',
       gas,
       'GasConfig',
+      'Null',
+      this._program.programId,
+    );
+  }
+
+  public setLaunchPolicy(graduation_creator_share_bps: number, max_launches_per_day: number): TransactionBuilder<null> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<null>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'SetLaunchPolicy',
+      [graduation_creator_share_bps, max_launches_per_day],
+      '(u16, u32)',
       'Null',
       this._program.programId,
     );
@@ -363,7 +397,7 @@ export class LaunchpadService {
   }
 
   /**
-   * Pulls the pool VARA back out of wVARA after a failed or stale graduation and reopens
+   * Pulls the pool VARA back out of wVARA after a failed graduation and reopens
    * sells at the frozen curve. Buys stay closed for good.
   */
   public unwind(token: ActorId): TransactionBuilder<{ ok: null } | { err: LaunchpadError }> {
@@ -488,6 +522,19 @@ export class LaunchpadService {
       name,
       'String',
       'bool',
+    );
+  }
+
+  public pendingAdmin(): QueryBuilder<ActorId | null> {
+    return new QueryBuilder<ActorId | null>(
+      this._program.api,
+      this._program.registry,
+      this._program.programId,
+      'Launchpad',
+      'PendingAdmin',
+      null,
+      null,
+      'Option<[u8;32]>',
     );
   }
 
@@ -647,19 +694,6 @@ export class LaunchpadService {
     });
   }
 
-  public subscribeToImbalancedListingEvent(callback: (data: { token: ActorId; pair: ActorId; reserve0: number | string | bigint; reserve1: number | string | bigint }) => void | Promise<void>): Promise<() => void> {
-    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
-      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
-        return;
-      }
-
-      const payload = message.payload.toHex();
-      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'ImbalancedListing') {
-        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","pair":"[u8;32]","reserve0":"U256","reserve1":"U256"})', message.payload)[2].toJSON() as unknown as { token: ActorId; pair: ActorId; reserve0: number | string | bigint; reserve1: number | string | bigint });
-      }
-    });
-  }
-
   public subscribeToGraduatedEvent(callback: (data: { token: ActorId; pair: ActorId; wvara_in_pool: number | string | bigint; tokens_in_pool: number | string | bigint; lp_burned: number | string | bigint; roles_renounced: boolean }) => void | Promise<void>): Promise<() => void> {
     return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
       if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
@@ -713,8 +747,6 @@ export class LaunchpadService {
   }
 }
 
-// ---- types (from the generated global.d.ts, exported instead of ambient) ----
-
 export interface Config {
   vft_code_id: CodeId;
   addrs: Addrs;
@@ -756,6 +788,16 @@ export interface Config {
    * new token's existential deposit, so this bounds how fast one wallet can drain it.
   */
   launch_cooldown_blocks: number;
+  /**
+   * Share of the graduation fee (after the pair fee) paid to the creator when the token
+   * lists, in basis points; the rest goes to the treasury. Frozen per launch.
+  */
+  graduation_creator_share_bps: number;
+  /**
+   * Launches the program accepts per day (28 800 blocks). Launching is free, so this is what
+   * bounds how fast the reserve and the launch cap can be used up.
+  */
+  max_launches_per_day: number;
   gas: GasConfig;
 }
 
@@ -821,7 +863,7 @@ export type LaunchpadError =
   | { NothingToClaim: null }
   | { BelowExistentialDeposit: null };
 
-export type GradStep = "WrapVara" | "FindOrCreatePair" | "ApproveToken" | "ApproveWvara" | "AlignPrice" | "AddLiquidity" | "BurnLp" | "RevokeMinter" | "RevokeBurner" | "RevokeAdmin" | "Settle" | "Done";
+export type GradStep = "WrapVara" | "FindOrCreatePair" | "ApproveToken" | "ApproveWvara" | "AddLiquidity" | "BurnLp" | "UnlockTransfers" | "RevokeMinter" | "RevokeBurner" | "RevokeAdmin" | "Settle" | "Done";
 
 export interface TokenMeta {
   name: string;
@@ -880,11 +922,6 @@ export interface Launch {
    * tells from them whether it landed; reserves are moved by anyone and are not trusted.
   */
   pre_add_balances: [number | string | bigint, number | string | bigint] | null;
-  /**
-   * wVARA / tokens this launch may deposit after AlignPrice (its swap moves value between them).
-  */
-  wvara_budget: number | string | bigint;
-  token_budget: number | string | bigint;
   lp_burned: number | string | bigint;
   roles_renounced: boolean;
   created_at: number;
@@ -904,6 +941,7 @@ export interface Launch {
   terms_hash: Array<number>;
   fee_bps: number;
   creator_fee_bps: number;
+  graduation_creator_share_bps: number;
 }
 
 export type LaunchState = "Trading" | "Ready" | "Graduating" | "Graduated" | "Failed" | "Aborted";

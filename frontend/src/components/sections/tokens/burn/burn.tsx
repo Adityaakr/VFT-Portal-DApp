@@ -32,7 +32,7 @@ export const BurnCoin = ({ token }: Props) => {
 	const router = useRouter()
 	const { walletAccount } = useAuth()
 	const [isPending, setIsPending] = useState(false)
-	const { balances } = useFetchBalances(isPending)
+	const { balances } = useFetchBalances(isPending, token.id)
 
 	const [inputAmount, setInputAmount] = useState('')
 	const sendMessage = useMessages()

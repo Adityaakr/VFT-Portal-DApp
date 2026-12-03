@@ -1,6 +1,6 @@
 'use client'
 
-import { getSafeImageSrc } from '@/lib/sanitize'
+import { NAME_MAX, SYMBOL_MAX, cleanLabel, getSafeImageSrc, shortAddress } from '@/lib/sanitize'
 import { cn, formatDistributedPercentage } from '@/lib/utils'
 import Link from 'next/link'
 import Image from 'next/image'
@@ -59,10 +59,11 @@ export function AllCoins({ className }: Props) {
 								</div>
 								<div className="grow space-y-1 md:space-y-3">
 									<h3 className="flex items-center space-x-4 text-[14px]/[22px] text-[#242424] md:text-[20px]/[22px]">
-										<span>{coin.name}</span>{' '}
+										<span className="truncate">{cleanLabel(coin.name, NAME_MAX)}</span>{' '}
 										<span className="font-silkscreen inline-flex text-[12px]/[22px] opacity-80 md:text-[18px]/[1.4]">
-											{coin.symbol}
+											{cleanLabel(coin.symbol, SYMBOL_MAX)}
 										</span>
+										<span className="font-poppins text-[11px]/[22px] opacity-60">{shortAddress(coin.id)}</span>
 									</h3>
 									<p className="font-silkscreen text-[12px]/[15px] text-[#8B2786] md:text-[18px]/[1.4]">
 										Distributed:{' '}

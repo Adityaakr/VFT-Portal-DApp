@@ -60,8 +60,8 @@ All `NEXT_PUBLIC_*` values are inlined at **build** time. Changing them requires
 | `FACTORY_PROGRAM` | `0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3` |
 | `MIN_BLOCK_NUMBER` | recent block, not genesis (fresh DB + full reindex is expensive) |
 | `RATE_LIMIT` | same as production |
-| `DNS_API_URL` / `DNS_PROGRAM_NAME` | same as production |
-| `LAUNCHPAD_PROGRAM` | staging launchpad program id |
+| `DNS_API_URL` / `DNS_PROGRAM_NAME` | leave unset: `FACTORY_PROGRAM` is authoritative and DNS is only used when it is missing |
+| `LAUNCHPAD_PROGRAM` | the launchpad id, set **before** the launchpad is used; the indexer records it and refuses to start with a different one |
 
 ### Explorer — Railway staging
 
@@ -88,7 +88,9 @@ All `NEXT_PUBLIC_*` values are inlined at **build** time. Changing them requires
 | `ALLOWED_ORIGINS` | `https://stg.tokenator.club` |
 | `STATE_FILE` | `/data/voucher-state.json` with a persistent Railway volume mounted at `/data` |
 | `PORT` | `4010` |
-| `TRUST_PROXY` | `true` behind Railway's proxy |
+| `TRUST_PROXY_HOPS` | `1` behind Railway's proxy (`TRUST_PROXY=true` still means 1) |
+| `DAILY_BUDGET_VARA`, `KEEPER_DAILY_BUDGET_VARA` | hard daily spend caps for the two wallets (default 2000 each) |
+| `MAX_VOUCHER_VARA`, `RESERVE_MARGIN_VARA`, `KEEPER_MAX_GAS` | defaults in `voucher-server/.env.example` |
 | `LAUNCH_GAS`, `VOUCHER_DURATION_BLOCKS`, `RATE_LIMIT_HOURS`, `KEEPER_INTERVAL_MS`, `PER_IP_PER_HOUR`, `GLOBAL_PER_HOUR`, `ISSUER_FLOOR_VARA` | copy from `voucher-server/.env.example` |
 
 ### Contracts — staging launchpad

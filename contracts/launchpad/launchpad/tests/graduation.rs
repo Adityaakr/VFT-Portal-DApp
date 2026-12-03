@@ -150,36 +150,6 @@ async fn pre_seeded_pair_is_reused_not_recreated() {
 }
 
 #[tokio::test]
-async fn stale_ready_launch_can_be_unwound_and_sold_back() {
-    let h = setup().await;
-    let token = h.launch("Grad Five", "G5").await;
-    sell_out(&h, token).await;
-
-    let early = h
-        .svc()
-        .unwind(token)
-        .with_params(|p| p.with_actor_id(actor(KEEPER)))
-        .await;
-    assert!(early.is_err(), "not stale yet");
-
-    h.system().run_to_block(h.system().block_height() + 1_001);
-    h.svc()
-        .unwind(token)
-        .with_params(|p| p.with_actor_id(actor(KEEPER)))
-        .await
-        .unwrap()
-        .unwrap();
-    let info = h.info(token).await;
-    assert_eq!(info.state, LaunchState::Aborted);
-
-    let held = vft_balance(h.system(), token, actor(BUYER2));
-    let before = h.balance(BUYER2);
-    let receipt = h.sell(token, BUYER2, held).await;
-    assert!(receipt.vara > 0);
-    assert!(h.balance(BUYER2) > before);
-}
-
-#[tokio::test]
 async fn concurrent_graduate_calls_run_the_step_once() {
     let h = setup().await;
     let token = h.launch("Grad Six", "G6").await;
@@ -277,54 +247,3 @@ async fn unwind_after_wrap_recovers_the_pool_vara_for_sellers() {
     assert!(err_text(&buy).contains("NotTrading"), "{}", err_text(&buy));
 }
 
-#[tokio::test]
-async fn pre_seeded_pair_with_reserves_lists_at_its_ratio_and_recovers_leftover_wvara() {
-    let h = setup().await;
-    let token = h.launch("Grad Nine", "G9").await;
-    let bought = h.buy(token, BUYER2, vara(300)).await;
-    // The griefer wraps VARA, creates the pair and seeds it at a price far above the curve's.
-    let system = h.system();
-    call_raw(system, h.wvara, BUYER2, launchpad_app::wire::encode_call("VftNativeExchange", "Mint", ()), vara(20));
-    call_raw(system, h.factory, BUYER2, launchpad_app::wire::encode_call("Factory", "CreatePair", (h.wvara, token)), vara(1));
-    let pair = factory_get_pair(system, h.factory, h.wvara, token);
-    assert!(vft_approve(system, h.wvara, BUYER2, pair, U256::from(vara(20))));
-    assert!(vft_approve(system, token, BUYER2, pair, bought.tokens));
-    let (t0, _) = pair_tokens(system, pair);
-    let (a0, a1) = if t0 == h.wvara { (U256::from(vara(20)), tokens(1_000)) } else { (tokens(1_000), U256::from(vara(20))) };
-    let program = system.get_program(pair).unwrap();
-    let mid = program.send_bytes_with_gas(
-        BUYER2,
-        launchpad_app::wire::encode_call("Pair", "AddLiquidity", (a0, a1, U256::zero(), U256::zero(), u64::MAX)),
-        300_000_000_000,
-        0,
-    );
-    let res = system.run_next_block();
-    assert!(res.succeed.contains(&mid), "griefer seeds the pair");
-    system.run_to_block(system.block_height() + 3);
-    let (r0, r1) = pair_reserves(system, pair);
-    assert!(!r0.is_zero() && !r1.is_zero());
-
-    h.buy(token, BUYER, vara(1_000)).await;
-    assert_eq!(h.info(token).await.state, LaunchState::Ready);
-    let liabilities_ready = h.liabilities().await;
-    let pool_vara = h.info(token).await.pool_vara;
-    loop {
-        if graduate_step(&h, token).await.unwrap() == GradStep::Done {
-            break;
-        }
-    }
-    let info = h.info(token).await;
-    assert_eq!(info.state, LaunchState::Graduated);
-    assert!(!info.pair_created_by_us);
-    assert!(info.roles_renounced);
-    // The pool followed the seeded ratio, so part of the pool VARA could not go in and came
-    // back as protocol revenue; nothing is stranded in wVARA.
-    assert_eq!(vft_balance(h.system(), h.wvara, h.launchpad_id), U256::zero());
-    assert!(info.protocol_fees > vara(GRAD_FEE_VARA), "leftover wVARA recovered: {}", info.protocol_fees);
-    assert_eq!(h.liabilities().await, info.creator_fees + info.protocol_fees);
-    assert!(h.liabilities().await < liabilities_ready, "pool VARA left the books");
-    assert!(h.program_balance() >= h.liabilities().await);
-    let lp_dead = vft_balance(h.system(), pair, ActorId::from(LP_DEAD));
-    assert!(lp_dead > U256::from(1000u32) && vft_balance(h.system(), pair, h.launchpad_id).is_zero());
-    let _ = pool_vara;
-}

@@ -3,10 +3,9 @@ import {
 	type IToken,
 } from '@/components/sections/tokens/single-token/single-token'
 import { notFound } from 'next/navigation'
-import { EXPLORER } from '@/lib/consts'
+import { CURVE_ENABLED, EXPLORER } from '@/lib/consts'
 import { ChainToken } from '@/components/sections/tokens/curve/chain-token'
 import { isValidHexString } from '@/lib/utils'
-import { LAUNCHPAD } from '@/lib/consts'
 
 async function getData(id: string) {
 	const query = `query TokenById($id: String!) {
@@ -64,13 +63,13 @@ export default async function Page(props: { params: Promise<{ id: string }> }) {
 
 	const { id } = params
 
-	const curveEnabled = LAUNCHPAD.ADDRESS.length === 66
+	const curveEnabled = CURVE_ENABLED
 	// Without the launchpad, behave exactly as before (indexer errors surface to the error page).
 	const data = (curveEnabled ? await getData(id).catch(() => null) : await getData(id)) as ITokenResponse | null
 
 	if (!data || !data.data.coinById) {
 		// Curve tokens exist on chain before the indexer has seen them.
-		if (curveEnabled && isValidHexString(id) && id.length === 66) {
+		if (curveEnabled && /^0x[0-9a-fA-F]{64}$/.test(id) && isValidHexString(id)) {
 			return (
 				<div className="container xl:max-w-[1440px]">
 					<ChainToken id={id} />

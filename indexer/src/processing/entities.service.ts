@@ -14,6 +14,7 @@ import { BatchService } from "./batch.service";
 import { NullAddress } from "../consts";
 import { DnsService } from "../dns/dns.service";
 import { config } from "../config";
+import { toRawJson } from "../sanitize";
 
 export class EntitiesService {
   constructor(
@@ -23,20 +24,44 @@ export class EntitiesService {
   ) {}
 
   async init() {
-    const factory = await this.storage.getFactory();
-    if (config.dnsApiUrl === "off") return;
+    const factory = this.storage.getFactory();
+    if (config.factoryProgram) {
+      // FACTORY_PROGRAM is authoritative: DNS is not asked, and an address that an earlier
+      // version took from DNS is put back.
+      if (factory.address !== config.factoryProgram) {
+        console.warn(
+          `[entities] factory address ${factory.address} replaced by FACTORY_PROGRAM ${config.factoryProgram}`
+        );
+        factory.address = config.factoryProgram;
+        this.setFactory(factory);
+      }
+      return;
+    }
+    if (!this.dnsService.enabled) return;
     try {
       const dnsAddress = await this.dnsService.getAddressByName(
         config.dnsProgramName
       );
       if (dnsAddress && factory.address !== dnsAddress) {
+        console.warn(
+          `[entities] factory address ${factory.address} replaced by DNS: ${dnsAddress}`
+        );
         factory.address = dnsAddress;
-        await this.setFactory(factory);
+        this.setFactory(factory);
       }
     } catch (e) {
-      // An unreachable DNS API must not stop indexing; keep the configured address.
+      // An unreachable DNS API must not stop indexing; keep the known address.
       console.warn(`[entities] DNS lookup failed, keeping ${factory.address}`, e);
     }
+  }
+
+  /** Whether `source` is the factory this indexer accepts events from. */
+  isFactory(source: string): boolean {
+    if (config.factoryProgram) {
+      return source === config.factoryProgram;
+    }
+    const factory = this.storage.getFactory();
+    return factory.address === source || factory.id === source;
   }
 
   async saveAll() {
@@ -87,6 +112,33 @@ export class EntitiesService {
     return new AccountBalance({ ...accountBalance, coin });
   }
 
+  /**
+   * The balances of many addresses with one query. Addresses without a stored balance get a
+   * new zero one, as in `getAccountBalance`.
+   */
+  async getAccountBalances(
+    addresses: string[],
+    coin: Coin
+  ): Promise<Map<string, AccountBalance>> {
+    const stored = await this.storage.getAccountBalances(addresses, coin.id);
+    const balances = new Map<string, AccountBalance>();
+    for (const address of addresses) {
+      const accountBalance = stored.get(address);
+      balances.set(
+        address,
+        accountBalance === undefined
+          ? new AccountBalance({
+              id: randomUUID(),
+              address,
+              coin,
+              balance: BigInt(0),
+            })
+          : new AccountBalance({ ...accountBalance, coin })
+      );
+    }
+    return balances;
+  }
+
   async setCoin(coin: Coin) {
     await this.storage.updateCoin(coin);
     this.batchService.addCoinUpdate(coin);
@@ -128,9 +180,13 @@ export class EntitiesService {
     this.batchService.addCurveCandle(candle);
   }
 
-  async addEvent(event: Omit<MemcoinFactoryEvent, "factory" | "id">) {
+  /** `raw` is the decoded event itself; it is serialized, stripped and capped here. */
+  async addEvent(
+    event: Omit<MemcoinFactoryEvent, "factory" | "id" | "raw"> & { raw: unknown }
+  ) {
     const entity = new MemcoinFactoryEvent({
       ...event,
+      raw: toRawJson(event.raw),
       id: randomUUID(),
       factory: this.storage.getFactory(),
     } as MemcoinFactoryEvent);

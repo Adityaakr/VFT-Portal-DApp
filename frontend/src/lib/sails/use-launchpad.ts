@@ -2,49 +2,121 @@
 
 import { useApi } from '@gear-js/react-hooks'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { GearApi, HexString } from '@gear-js/api'
+import { GearApi, HexString, decodeAddress } from '@gear-js/api'
 import { TransactionBuilder, ZERO_ADDRESS } from 'sails-js'
 import { useCallback, useMemo } from 'react'
 
-import { CURVE, LAUNCHPAD } from '@/lib/consts'
+import { CURVE, CURVE_ENABLED, LAUNCHPAD } from '@/lib/consts'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeReceipt } from './launchpad'
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/curve'
 
-export const launchpadEnabled = () => LAUNCHPAD.ADDRESS.length === 66
+type RawSigner = {
+	signRaw?: (raw: { address: string; data: string; type: 'bytes' }) => Promise<{ signature: string }>
+}
+type Signer = { address: string; decodedAddress: HexString; signer: unknown }
 
-type Signer = { address: string; signer: unknown }
+export const vouchersEnabled = () => CURVE_ENABLED && LAUNCHPAD.VOUCHER_API.length > 0
 
-export const vouchersEnabled = () => LAUNCHPAD.VOUCHER_API.length > 0
+const VOUCHER_ID = /^0x[0-9a-f]{64}$/
+const VOUCHER_API_TIMEOUT_MS = 20_000
+
+/** Same key in every notation (SS58 or hex), as lowercase hex; undefined when it is not an address. */
+const toHexKey = (address: unknown): string | undefined => {
+	try {
+		return decodeAddress(String(address)).toLowerCase()
+	} catch {
+		return undefined
+	}
+}
+
+let issuerRequest: Promise<string> | undefined
+
+/** The account that issues Tokenator vouchers, read once from the voucher service. */
+function voucherIssuer(): Promise<string> {
+	if (!issuerRequest) {
+		issuerRequest = (async () => {
+			const res = await fetch(`${LAUNCHPAD.VOUCHER_API}/health`, {
+				signal: AbortSignal.timeout(VOUCHER_API_TIMEOUT_MS),
+			})
+			if (!res.ok) throw new Error(`voucher service responded ${res.status}`)
+			const issuer = toHexKey(((await res.json()) as { issuer?: unknown }).issuer)
+			if (!issuer) throw new Error('voucher service did not name its issuer')
+			return issuer
+		})()
+		// A failed lookup is not cached, so the next launch asks again.
+		issuerRequest.catch(() => {
+			issuerRequest = undefined
+		})
+	}
+	return issuerRequest
+}
+
+/** The exact text the voucher service verifies; any change here must be mirrored there. */
+export const sponsorshipMessage = (publicKey: HexString, timestamp: number) =>
+	`Tokenator gas sponsorship\naddress: ${publicKey.toLowerCase()}\ntimestamp: ${timestamp}`
+
+const utf8ToHex = (text: string) =>
+	`0x${Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, '0')).join('')}`
+
+export const SPONSOR_SIGNATURE_NOTICE =
+	'One signature is needed for free gas. Sign the message in your wallet; it is not a transaction and costs nothing.'
 
 /**
- * Returns a usable voucher for `address`: an unexpired one it already holds for the launchpad
- * (so a cancelled signature does not burn the day's sponsorship), or a fresh one from the
- * voucher service. Undefined means the user pays gas.
+ * Returns a usable voucher for `account`: an unexpired one issued by Tokenator that it already
+ * holds for the launchpad (so a cancelled signature does not burn the day's sponsorship), or a
+ * fresh one from the voucher service, which asks the wallet to prove ownership with one
+ * signature. Throws with the reason when the launch cannot be sponsored.
  */
-async function getVoucher(api: GearApi, address: string): Promise<HexString | undefined> {
-	if (!vouchersEnabled()) return undefined
+async function getVoucher(api: GearApi, account: Signer, notify?: (message: string) => void): Promise<HexString> {
+	const issuer = await voucherIssuer()
+
 	try {
 		const head = (await api.rpc.chain.getHeader()).number.toNumber()
-		const existing = await api.voucher.getAllForAccount(address, LAUNCHPAD.ADDRESS)
+		const existing = await api.voucher.getAllForAccount(account.address, LAUNCHPAD.ADDRESS)
 		for (const [id, details] of Object.entries(existing)) {
-			if (Number(details.expiry) > head + 5) return id as HexString
+			// Anyone can issue a voucher to anyone; only Tokenator's own are used.
+			if (toHexKey(details.owner) !== issuer) continue
+			if (Number(details.expiry) > head + 5 && VOUCHER_ID.test(id.toLowerCase())) return id.toLowerCase() as HexString
 		}
 	} catch {
 		// fall through to the service
 	}
-	try {
-		const res = await fetch(`${LAUNCHPAD.VOUCHER_API}/voucher`, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({ address }),
-		})
-		if (!res.ok) return undefined
-		const data = (await res.json()) as { voucherId?: HexString }
-		return data.voucherId
-	} catch {
-		return undefined
+
+	const signRaw = (account.signer as RawSigner | undefined)?.signRaw
+	if (!signRaw) throw new Error('this wallet cannot sign messages')
+	notify?.(SPONSOR_SIGNATURE_NOTICE)
+	const timestamp = Date.now()
+	const { signature } = await signRaw.call(account.signer, {
+		address: account.address,
+		data: utf8ToHex(sponsorshipMessage(account.decodedAddress, timestamp)),
+		type: 'bytes',
+	})
+
+	const res = await fetch(`${LAUNCHPAD.VOUCHER_API}/voucher`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: JSON.stringify({ address: account.address, timestamp, signature }),
+		signal: AbortSignal.timeout(VOUCHER_API_TIMEOUT_MS),
+	})
+	if (!res.ok) {
+		const body = (await res.json().catch(() => null)) as { error?: unknown } | null
+		const reason = typeof body?.error === 'string' ? body.error.slice(0, 120) : `voucher service responded ${res.status}`
+		throw new Error(reason)
+	}
+	const voucherId = String(((await res.json()) as { voucherId?: unknown }).voucherId ?? '').toLowerCase()
+	if (!VOUCHER_ID.test(voucherId)) throw new Error('voucher service returned an invalid voucher')
+	return voucherId as HexString
+}
+
+const errorText = (e: unknown) => (e instanceof Error ? e.message : describeError(e))
+
+/** Thrown when gas estimation shows the message would fail, so nothing is offered for signing. */
+export class WouldFailError extends Error {
+	constructor(reason: string) {
+		super(`This would fail on chain, so it was not sent for signing${reason ? `: ${reason}` : '.'}`)
+		this.name = 'WouldFailError'
 	}
 }
 
@@ -58,7 +130,16 @@ async function run<T>(
 	tx.withAccount(account.address, { signer: account.signer as never })
 	if (opts.value && opts.value > BigInt(0)) tx.withValue(opts.value)
 	if (opts.voucher) tx.withVoucher(opts.voucher)
-	await tx.calculateGas(true, 15)
+	try {
+		// `allowOtherPanics = false`: a message that would panic fails here, before the wallet opens.
+		await tx.calculateGas(false, 15)
+	} catch (e) {
+		const reason = errorText(e)
+		// Known contract refusals get plain words instead of the panic text.
+		if (/DailyLaunchLimit/.test(reason))
+			throw new Error('Tokenator has reached its launch limit for today. Your token was not launched; please try again tomorrow.')
+		throw new WouldFailError(reason.slice(0, 200))
+	}
 	const { response } = await tx.signAndSend()
 	return response()
 }
@@ -81,15 +162,48 @@ export function describeError(err: unknown): string {
 	return String(err)
 }
 
-export const useLaunchpad = () => {
+/** The launchpad client, or undefined when this build has no launchpad or the node is not connected. */
+const useLaunchpadProgram = () => {
 	const { api, isApiReady } = useApi()
-	const { walletAccount: account } = useAuth()
-	const queryClient = useQueryClient()
-
 	const program = useMemo(() => {
-		if (!api || !launchpadEnabled()) return undefined
+		if (!api || !CURVE_ENABLED) return undefined
 		return new LaunchpadProgram(api, LAUNCHPAD.ADDRESS)
 	}, [api])
+	return { api, program, isReady: isApiReady && !!program }
+}
+
+/** The launchpad's on-chain `config()`. Until it has loaded nothing may be signed. */
+export const useRaiseTarget = () => {
+	const { program, isReady } = useLaunchpadProgram()
+	return useQuery({
+		queryKey: ['launchpad-config'],
+		enabled: isReady,
+		refetchInterval: 15_000,
+		queryFn: async () => {
+			const cfg = await program!.launchpad.config().withAddress(ZERO_ADDRESS).call()
+			return {
+				raiseTargetVara: BigInt(cfg.raise_target_vara),
+				feeBps: Number(cfg.fee_bps),
+				creatorFeeBps: Number(cfg.creator_fee_bps),
+				minTradeVara: BigInt(cfg.min_trade_vara),
+				totalSupply: BigInt(cfg.total_supply),
+				curveSupply: BigInt(cfg.curve_supply),
+				decimals: Number(cfg.token_decimals),
+				graduationTimeoutBlocks: Number(cfg.graduation_timeout_blocks),
+				headBlock: (await program!.api.rpc.chain.getHeader()).number.toNumber(),
+			}
+		},
+	})
+}
+
+export const useLaunchpad = () => {
+	const { api, program, isReady } = useLaunchpadProgram()
+	const { walletAccount: account } = useAuth()
+	const queryClient = useQueryClient()
+	// Write actions stay closed until the launchpad has answered `config()`: that proves the
+	// address is a live launchpad and gives the decimals and fees the UI quotes with.
+	const { data: config } = useRaiseTarget()
+	const canWrite = isReady && !!config
 
 	const deadline = useCallback(async () => {
 		if (!api) return 4_294_967_295
@@ -100,6 +214,7 @@ export const useLaunchpad = () => {
 	const requireAccount = () => {
 		if (!account) throw new Error('Connect a wallet first')
 		if (!program) throw new Error('Launchpad is not configured')
+		if (!canWrite) throw new Error('The launchpad has not answered yet. Try again in a moment.')
 		return { account, program }
 	}
 
@@ -111,14 +226,40 @@ export const useLaunchpad = () => {
 	}
 
 	const launch = useCallback(
-		async (meta: TokenMeta, firstBuy: bigint, minTokensOut: bigint): Promise<LaunchResult> => {
+		async (
+			meta: TokenMeta,
+			firstBuy: bigint,
+			minTokensOut: bigint,
+			notify?: (message: string) => void
+		): Promise<LaunchResult> => {
 			const { account, program } = requireAccount()
-			const voucher = api ? await getVoucher(api, account.address) : undefined
 			const hash = await termsHash(LAUNCHPAD.TERMS_VERSION)
-			const res = await run(program.launchpad.launch(meta, hash, minTokensOut), account, {
-				value: firstBuy,
-				voucher,
-			})
+			const send = (voucher?: HexString) =>
+				run(program.launchpad.launch(meta, hash, minTokensOut), account, { value: firstBuy, voucher })
+
+			// Sponsorship is a courtesy: whatever goes wrong with it, the launch goes ahead unsponsored.
+			let voucher: HexString | undefined
+			let res: Awaited<ReturnType<typeof send>> | undefined
+			if (api && vouchersEnabled()) {
+				try {
+					voucher = await getVoucher(api, account, notify)
+				} catch (e) {
+					notify?.(`Free gas is not available for this launch (${errorText(e).slice(0, 120)}). Continuing with your own gas.`)
+				}
+			}
+			if (voucher) {
+				try {
+					res = await send(voucher)
+				} catch (e) {
+					// Only a voucher the chain refused is retried: that message was never sent. Any
+					// other failure (a cancelled signature, a lost reply) must not launch twice.
+					const refused = !(e instanceof WouldFailError) && /voucher/i.test(typeof e === 'string' ? e : JSON.stringify(e) ?? '')
+					if (!refused) throw e
+					notify?.('The gas voucher could not be used. Continuing with your own gas.')
+					voucher = undefined
+				}
+			}
+			if (!res) res = await send()
 			if ('ok' in res) {
 				const token = res.ok as HexString
 				invalidate(token)
@@ -141,7 +282,7 @@ export const useLaunchpad = () => {
 			throw new Error(describeError(res.err))
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[account, program, api]
+		[account, program, api, canWrite]
 	)
 
 	const buy = useCallback(
@@ -154,7 +295,7 @@ export const useLaunchpad = () => {
 			return unwrap(res)
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[account, program, deadline]
+		[account, program, deadline, canWrite]
 	)
 
 	const sell = useCallback(
@@ -182,7 +323,7 @@ export const useLaunchpad = () => {
 			return { receipt, deferred }
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[account, program, api, deadline]
+		[account, program, api, deadline, canWrite]
 	)
 
 	const graduate = useCallback(
@@ -193,7 +334,18 @@ export const useLaunchpad = () => {
 			return unwrap(res)
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[account, program]
+		[account, program, canWrite]
+	)
+
+	const reconcile = useCallback(
+		async (token: HexString) => {
+			const { account, program } = requireAccount()
+			const res = await run(program.launchpad.reconcile(token), account)
+			invalidate(token)
+			return unwrap(res)
+		},
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+		[account, program, canWrite]
 	)
 
 	const unwind = useCallback(
@@ -204,7 +356,7 @@ export const useLaunchpad = () => {
 			return unwrap(res)
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[account, program]
+		[account, program, canWrite]
 	)
 
 	const claimCreatorFees = useCallback(
@@ -215,7 +367,7 @@ export const useLaunchpad = () => {
 			return BigInt(unwrap(res))
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[account, program]
+		[account, program, canWrite]
 	)
 
 	const claimPayout = useCallback(
@@ -226,16 +378,20 @@ export const useLaunchpad = () => {
 			return BigInt(unwrap(res))
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
-		[account, program]
+		[account, program, canWrite]
 	)
 
 	return {
-		isReady: isApiReady && !!program,
+		isReady,
+		/** True once `config()` has succeeded; launch, buy, sell and the rest are disabled before. */
+		canWrite,
+		config,
 		program,
 		launch,
 		buy,
 		sell,
 		graduate,
+		reconcile,
 		unwind,
 		claimCreatorFees,
 		claimPayout,
@@ -295,29 +451,6 @@ export const useVaraBalance = (address: string | undefined) => {
 		enabled: isApiReady && !!api && !!address,
 		refetchInterval: CURVE.QUOTE_POLL_MS,
 		queryFn: async () => (await api!.balance.findOut(address!)).toBigInt(),
-	})
-}
-
-export const useRaiseTarget = () => {
-	const { program, isReady } = useLaunchpad()
-	return useQuery({
-		queryKey: ['launchpad-config'],
-		enabled: isReady,
-		refetchInterval: 15_000,
-		queryFn: async () => {
-			const cfg = await program!.launchpad.config().withAddress(ZERO_ADDRESS).call()
-			return {
-				raiseTargetVara: BigInt(cfg.raise_target_vara),
-				feeBps: Number(cfg.fee_bps),
-				creatorFeeBps: Number(cfg.creator_fee_bps),
-				minTradeVara: BigInt(cfg.min_trade_vara),
-				totalSupply: BigInt(cfg.total_supply),
-				curveSupply: BigInt(cfg.curve_supply),
-				decimals: Number(cfg.token_decimals),
-				graduationTimeoutBlocks: Number(cfg.graduation_timeout_blocks),
-				headBlock: (await program!.api.rpc.chain.getHeader()).number.toNumber(),
-			}
-		},
 	})
 }
 

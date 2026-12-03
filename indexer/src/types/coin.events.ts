@@ -85,7 +85,8 @@ export class CoinEventsParser {
     }
     const serviceName = getServiceNamePrefix(payload);
     const functionName = getFnNamePrefix(payload);
-    if (!this.sails.services[serviceName].events[functionName]) {
+    // A service or event the IDL does not name (e.g. one a newer VFT adds) is skipped.
+    if (!this.sails.services[serviceName]?.events?.[functionName]) {
       return undefined;
     }
     const ev =

@@ -14,8 +14,20 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY idl ./idl
 
+# The service holds two hot-wallet seeds: run it unprivileged. Only /data is writable; mount a
+# volume there so the limits, the budget and the voucher records survive a redeploy.
+RUN mkdir -p /data && chown node:node /data
+VOLUME /data
+
 ENV NODE_ENV=production
 ENV PORT=4010
+ENV STATE_FILE=/data/voucher-state.json
 EXPOSE 4010
 
-CMD ["pnpm", "start"]
+USER node
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+	CMD wget -q -O /dev/null "http://127.0.0.1:${PORT}/health" || exit 1
+
+# node directly, not pnpm, so it is PID 1 and receives SIGTERM.
+CMD ["node", "--import", "tsx", "src/main.ts"]

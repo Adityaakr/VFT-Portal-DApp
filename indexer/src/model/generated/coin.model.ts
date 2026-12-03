@@ -89,6 +89,9 @@ export class Coin {
     @DateTimeColumn_({nullable: false})
     timestamp!: Date
 
+    /**
+     * The size estimate lets the API cost a query that nests balances without a limit (see --max-response-size)
+     */
     @OneToMany_(() => AccountBalance, e => e.coin)
     balances!: AccountBalance[]
 

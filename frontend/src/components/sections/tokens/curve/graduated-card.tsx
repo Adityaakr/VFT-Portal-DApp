@@ -2,8 +2,8 @@
 
 import Link from 'next/link'
 import { Sprite } from '@/components/ui/sprite'
-import { LAUNCHPAD } from '@/lib/consts'
-import { big, formatTokens, formatVara } from '@/lib/curve'
+import { big, formatTokens, formatVara, rivrdexPoolUrl, rivrdexTradeUrl } from '@/lib/curve'
+import { shortAddress } from '@/lib/sanitize'
 import type { Launch } from '@/lib/sails/launchpad'
 
 export function GraduatedCard({ launch }: { launch: Launch }) {
@@ -18,7 +18,7 @@ export function GraduatedCard({ launch }: { launch: Launch }) {
 				{launch.roles_renounced && ' Every mint, burn and admin role on the token is renounced.'}
 			</p>
 			<Link
-				href={LAUNCHPAD.RIVRDEX_APP}
+				href={rivrdexTradeUrl(launch.token as string, pair)}
 				target="_blank"
 				rel="noreferrer"
 				className="btn btn--primary w-full gap-2 py-3"
@@ -27,13 +27,16 @@ export function GraduatedCard({ launch }: { launch: Launch }) {
 				<Sprite name="arrow-right-up" className="size-4" aria-hidden />
 			</Link>
 			<a
-				href={`${LAUNCHPAD.RIVRDEX_APP}/pool/${pair}`}
+				href={rivrdexPoolUrl(pair)}
 				target="_blank"
 				rel="noreferrer"
 				className="link link-primary font-poppins mx-auto text-[14px]"
 			>
 				View pool
 			</a>
+			<p className="font-poppins text-center text-[11px] text-[#FDFDFD]/60">
+				Pool {shortAddress(pair)}. Check it matches on RivrDEX before you trade.
+			</p>
 		</div>
 	)
 }

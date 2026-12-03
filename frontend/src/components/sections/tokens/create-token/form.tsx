@@ -12,7 +12,7 @@ import {
 	ICreateTokenForm,
 } from '@/components/sections/tokens/create-token/schema'
 import { SegmentedControl } from '@/components/sections/tokens/curve/segmented-control'
-import { launchpadEnabled } from '@/lib/sails/use-launchpad'
+import { CURVE_ENABLED } from '@/lib/consts'
 import { TooltipContainer } from '@/components/ui/tooltip'
 import { Sprite } from '@/components/ui/sprite'
 import { InputArea } from '@/components/ui/InputArea'
@@ -26,7 +26,7 @@ export const CreateForm = () => {
 	const [, setStep] = useAtom(stepAtom)
 	const [dataToken, setDataToken] = useAtom(dataTokenAtom)
 	const [mode, setMode] = useAtom(launchModeAtom)
-	const curve = mode === 'curve' && launchpadEnabled()
+	const curve = mode === 'curve' && CURVE_ENABLED
 
 	const {
 		handleSubmit,
@@ -112,7 +112,7 @@ export const CreateForm = () => {
 							</li>
 						</ol>
 					</div>
-					{launchpadEnabled() && (
+					{CURVE_ENABLED && (
 						<SegmentedControl<LaunchMode>
 							value={mode}
 							onChange={setMode}

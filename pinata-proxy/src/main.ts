@@ -1,18 +1,36 @@
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
+import { Server } from 'http';
 import { AppModule } from './app.module';
+import { allowedOrigins, ConfigError, trustProxyHops } from './config';
+
+// Time limits for a 5 MB upload: headers, then the whole request, then an idle socket (the last
+// one also covers the wait for Pinata, including its short 429 retries).
+const HEADERS_TIMEOUT_MS = 15_000;
+const REQUEST_TIMEOUT_MS = 60_000;
+const SOCKET_TIMEOUT_MS = 120_000;
 
 async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  // Importing AppModule has already loaded .env, so this sees the same values as the app.
   // Number of reverse proxies in front of this service; 0 means req.ip is the socket address and
-  // a client-supplied X-Forwarded-For is ignored.
-  app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS ?? 0));
+  // a client-supplied X-Forwarded-For is ignored. Mandatory in production.
+  const hops = trustProxyHops(process.env);
   // Only the Tokenator frontends may upload from a browser.
-  const allowed = (process.env.ALLOWED_ORIGINS ?? 'https://tokenator.club,http://localhost:3000')
-    .split(',')
-    .map((o) => o.trim());
+  const allowed = allowedOrigins(process.env);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  app.set('trust proxy', hops);
   app.enableCors({ origin: allowed });
-  const server = await app.listen(Number(process.env.PORT ?? 3000));
-  server.setTimeout(1800000);
+  const server: Server = await app.listen(Number(process.env.PORT ?? 3000));
+  server.headersTimeout = HEADERS_TIMEOUT_MS;
+  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.setTimeout(SOCKET_TIMEOUT_MS);
 }
-bootstrap();
+bootstrap().catch((error) => {
+  // Message only: never dump an error object that may hold configuration.
+  console.error(
+    error instanceof ConfigError
+      ? `configuration error: ${error.message}`
+      : `failed to start: ${error?.message}`,
+  );
+  process.exit(1);
+});

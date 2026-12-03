@@ -1,38 +1,30 @@
+import { createHash, randomBytes } from 'node:crypto'
 import { createServer, IncomingMessage, ServerResponse } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GearApi, GearKeyring, HexString } from '@gear-js/api'
-import { decodeAddress } from '@polkadot/util-crypto'
+import type { SubmittableExtrinsic } from '@polkadot/api/types'
+import { u8aToHex } from '@polkadot/util'
+import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto'
 import { Sails } from 'sails-js'
 import { SailsIdlParser } from 'sails-js-parser'
 
-import { IssueLimiter, SlidingCap, normaliseAddress } from './rate-limit.ts'
+import { ReplayGuard, SIGNATURE_WINDOW_MS, verifySponsorSignature } from './auth.ts'
+import { isDevChain, isDevSeed, loadConfig } from './config.ts'
 import { Keeper, withTimeout } from './keeper.ts'
+import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress } from './rate-limit.ts'
 
-const env = (key: string, fallback?: string) => {
-	const v = process.env[key] ?? fallback
-	if (v === undefined || v === '') throw new Error(`${key} is required`)
-	return v
-}
-
-const NODE = env('NODE_ADDRESS', 'ws://127.0.0.1:9944')
-const LAUNCHPAD = env('LAUNCHPAD_ADDRESS') as HexString
-// Gas a sponsored Launch may use; the voucher is sized from the chain's own gas price.
-const LAUNCH_GAS = BigInt(env('LAUNCH_GAS', '120000000000'))
-// Short lifetime: a voucher is for launching now, not a gas budget to keep (~3 s blocks).
-const DURATION = Number(env('VOUCHER_DURATION_BLOCKS', '600'))
-const WINDOW_MS = Number(env('RATE_LIMIT_HOURS', '24')) * 3600_000
-const PER_IP_PER_HOUR = Number(env('PER_IP_PER_HOUR', '3'))
-const GLOBAL_PER_HOUR = Number(env('GLOBAL_PER_HOUR', '120'))
-// Stop issuing below this issuer balance (VARA), so the keeper's gas is never starved.
-const ISSUER_FLOOR_PLANCK = BigInt(Math.round(Number(env('ISSUER_FLOOR_VARA', '200')))) * 10n ** 12n
-// Only trust X-Forwarded-For when running behind a known proxy that sets it.
-const TRUST_PROXY = env('TRUST_PROXY', 'false') === 'true'
-const ORIGINS = env('ALLOWED_ORIGINS', 'http://localhost:3000').split(',').map((o) => o.trim())
-const PORT = Number(env('PORT', '4010'))
-const KEEPER_MS = Number(env('KEEPER_INTERVAL_MS', '6000'))
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
+const READ_MS = 20_000
+/** Requests allowed to wait for the issuer at once; each can take a block or more. */
+const MAX_QUEUED = 20
+/** Blocks added to a voucher's recorded expiry, so a revoke is never sent a block early. */
+const EXPIRY_MARGIN_BLOCKS = 20
+/** A voucher that still cannot be revoked this long after it expired (~7 days) is given up on. */
+const ABANDON_AFTER_BLOCKS = 201_600
+const SWEEP_MS = 10 * 60_000
+const SWEEP_BATCH = 20
 
 class HttpError extends Error {
 	constructor(
@@ -43,6 +35,9 @@ class HttpError extends Error {
 		super(message)
 	}
 }
+
+/** The chain refused the extrinsic for good; `message` is the error's name. */
+class Rejected extends Error {}
 
 function json(res: ServerResponse, status: number, body: unknown, origin?: string) {
 	res.writeHead(status, {
@@ -69,69 +64,203 @@ async function readJson(req: IncomingMessage, limit = 4096): Promise<Record<stri
 	}
 }
 
-function clientIp(req: IncomingMessage): string {
-	if (TRUST_PROXY) {
-		const fwd = req.headers['x-forwarded-for']
-		const first = (Array.isArray(fwd) ? fwd[0] : fwd)?.split(',')[0]?.trim()
-		if (first) return first
-	}
-	return req.socket.remoteAddress ?? 'unknown'
-}
-
 async function main() {
-	const api = await GearApi.create({ providerAddress: NODE })
+	const cfg = loadConfig(process.env)
+	await cryptoWaitReady()
+	const api = await withTimeout(GearApi.create({ providerAddress: cfg.node }), 60_000, 'node connection')
 	// A dropped node connection leaves the API object unusable here; exit so the supervisor
 	// (systemd / docker restart policy) brings the service back with a fresh connection.
 	api.on('disconnected', () => {
 		console.error('[voucher] node disconnected, exiting for a clean restart')
 		process.exit(1)
 	})
-	const issuer = await GearKeyring.fromSuri(env('ISSUER_SEED'))
-	const keeperSigner = await GearKeyring.fromSuri(env('KEEPER_SEED'))
-	if (issuer.address === keeperSigner.address) {
-		console.warn('[voucher] ISSUER_SEED and KEEPER_SEED are the same account; their nonces can collide')
+	const read = <T>(p: Promise<T>, what: string) => withTimeout(p, READ_MS, what)
+
+	const chain = (await read(api.rpc.system.chain(), 'chain name')).toString()
+	if ((isDevSeed(cfg.issuerSeed) || isDevSeed(cfg.keeperSeed)) && !isDevChain(chain, cfg.node)) {
+		throw new Error(`ISSUER_SEED / KEEPER_SEED is a public dev seed; refusing to use it on "${chain}"`)
 	}
-	const limiter = new IssueLimiter(WINDOW_MS, process.env.STATE_FILE ?? join(ROOT, 'voucher-state.json'))
-	const perIp = new SlidingCap(3600_000, PER_IP_PER_HOUR)
-	const global = new SlidingCap(3600_000, GLOBAL_PER_HOUR)
+	const issuer = await GearKeyring.fromSuri(cfg.issuerSeed)
+	const keeperSigner = await GearKeyring.fromSuri(cfg.keeperSeed)
+	if (issuer.address === keeperSigner.address) {
+		throw new Error('ISSUER_SEED and KEEPER_SEED are the same account; their nonces would collide')
+	}
+	if (cfg.durationBlocks < api.voucher.minDuration || cfg.durationBlocks > api.voucher.maxDuration) {
+		throw new Error(`VOUCHER_DURATION_BLOCKS must be ${api.voucher.minDuration}..${api.voucher.maxDuration} on this chain`)
+	}
 
 	const valuePerGas = BigInt(
 		((api.consts as any).gearBank.gasMultiplier.toJSON() as { valuePerGas: string | number }).valuePerGas
 	)
 	// 10 % headroom for the transaction fee on top of the message gas.
-	const VOUCHER_PLANCK = (LAUNCH_GAS * valuePerGas * 11n) / 10n
-	console.log(`[voucher] gas price ${valuePerGas} planck/gas -> voucher ${VOUCHER_PLANCK} planck for ${LAUNCH_GAS} gas`)
+	const VOUCHER_PLANCK = (cfg.launchGas * valuePerGas * 11n) / 10n
+	if (VOUCHER_PLANCK > cfg.maxVoucherPlanck || VOUCHER_PLANCK > cfg.dailyBudgetPlanck) {
+		throw new Error(`a voucher would be ${VOUCHER_PLANCK} planck, above MAX_VOUCHER_VARA or DAILY_BUDGET_VARA`)
+	}
+	console.log(`[voucher] ${chain}: ${valuePerGas} planck/gas -> voucher ${VOUCHER_PLANCK} planck for ${cfg.launchGas} gas`)
+
+	// An unusable state file disables issuing (503) but must not stop the keeper.
+	const store = new StateFile(cfg.stateFile ?? join(ROOT, 'voucher-state.json'))
+	const saveQuietly = () => {
+		try {
+			store.save()
+		} catch (e) {
+			console.error(`[voucher] ALERT cannot write the state file: ${String(e)}`)
+		}
+	}
+	const limiter = new IssueLimiter(cfg.windowMs, store)
+	const budget = new DailyBudget(cfg.dailyBudgetPlanck, store.data.budget, () => store.save())
+	const replays = new ReplayGuard()
+	const perIp = new SlidingCap(3600_000, cfg.perIpPerHour)
+	const global = new SlidingCap(3600_000, cfg.globalPerHour)
+	// IPs are logged only as a short hash, salted per process so it cannot be reversed by listing.
+	const logSalt = randomBytes(16)
+	const ipTag = (ip: string) => createHash('sha256').update(logSalt).update(ip).digest('hex').slice(0, 8)
 
 	const sails = new Sails(await SailsIdlParser.new())
 	sails.parseIdl(readFileSync(join(ROOT, 'idl', 'launchpad.idl'), 'utf8'))
 	sails.setApi(api)
-	sails.setProgramId(LAUNCHPAD)
-	const keeper = new Keeper(api, sails, keeperSigner)
+	sails.setProgramId(cfg.launchpad)
+	const launchpad = sails.services.Launchpad.queries
+	const keeper = new Keeper(api, sails, keeperSigner, {
+		valuePerGas,
+		maxGas: cfg.keeperMaxGas,
+		budget: new DailyBudget(cfg.keeperDailyBudgetPlanck, store.ok ? store.data.keeperBudget : undefined, saveQuietly),
+		keepAlivePlanck: api.existentialDeposit.toBigInt(),
+	})
 
-	let issuing = Promise.resolve()
+	// The issuer signs one extrinsic at a time (issues and revokes alike), so nonces never collide
+	// and two requests for one address cannot both pass the limiter.
+	let queue: Promise<unknown> = Promise.resolve()
+	let queued = 0
+	function serial<T>(job: () => Promise<T>): Promise<T> {
+		queued++
+		const run = queue.then(job).finally(() => queued--)
+		queue = run.catch(() => undefined)
+		return run
+	}
 
-	async function issueVoucher(spender: HexString): Promise<HexString> {
-		const balance = (await api.balance.findOut(issuer.address)).toBigInt()
-		if (balance < ISSUER_FLOOR_PLANCK + VOUCHER_PLANCK) throw new HttpError(503, 'sponsorship is paused')
-		const { extrinsic, voucherId } = await api.voucher.issue(spender, VOUCHER_PLANCK, DURATION, [LAUNCHPAD], false)
-		await withTimeout(
-			new Promise<void>((resolve, reject) => {
-				extrinsic
-					.signAndSend(issuer, ({ status, dispatchError }) => {
-						if (dispatchError) reject(new Error(dispatchError.toString()))
-						else if (status.isInBlock) resolve()
-						else if (status.isDropped || status.isInvalid || status.isUsurped) reject(new Error(status.type))
-					})
-					.catch(reject)
+	/**
+	 * Signs and sends as the issuer; resolves once the extrinsic is in a block, with the id from
+	 * its `VoucherIssued` event if it has one.
+	 */
+	function submit(tx: SubmittableExtrinsic<'promise'>, what: string): Promise<HexString | undefined> {
+		return withTimeout(
+			new Promise<HexString | undefined>((resolve, reject) => {
+				tx.signAndSend(issuer, ({ status, dispatchError, events }) => {
+					if (dispatchError) {
+						const name = dispatchError.isModule
+							? api.registry.findMetaError(dispatchError.asModule).name
+							: dispatchError.type
+						reject(new Rejected(name))
+					} else if (status.isInBlock) {
+						for (const { event } of events) {
+							if (api.events.gearVoucher.VoucherIssued.is(event)) return resolve(event.data[2].toHex())
+						}
+						resolve(undefined)
+					} else if (status.isDropped || status.isInvalid || status.isUsurped) reject(new Rejected(status.type))
+				}).catch((e) => reject(new Rejected(String(e))))
 			}),
 			60_000,
-			'voucher issue'
+			what
 		)
-		return voucherId as HexString
+	}
+
+	/** Why sponsorship is paused right now, if it is; refreshed by every attempt to issue. */
+	let paused: string | undefined
+
+	/** Refuses while the issuer, the daily budget or the launchpad's reserve cannot back a launch. */
+	async function ensureFunded() {
+		const [balance, free, config] = await Promise.all([
+			read(api.balance.findOut(issuer.address), 'issuer balance'),
+			read(launchpad.FreeBalance().call(), 'FreeBalance'),
+			read(launchpad.Config().call(), 'Config'),
+		])
+		const minFree = BigInt((config as { min_free_balance: string | number | bigint }).min_free_balance)
+		paused = undefined
+		if (balance.toBigInt() < cfg.issuerFloorPlanck + VOUCHER_PLANCK) paused = 'issuer balance is at its floor'
+		else if (!budget.covers(VOUCHER_PLANCK)) paused = 'daily budget is spent'
+		// Below its reserve the launchpad rejects every Launch (LowReserve); a voucher would be wasted.
+		else if (BigInt(free as string | number | bigint) < minFree + cfg.reserveMarginPlanck) paused = 'launchpad reserve is low'
+		if (paused) {
+			console.error(`[voucher] ALERT sponsorship is paused: ${paused}`)
+			throw new HttpError(503, 'sponsorship is paused')
+		}
+	}
+
+	const dropVoucher = (record: unknown) => {
+		store.data.vouchers = store.data.vouchers.filter((v) => v !== record)
+		store.save()
+	}
+
+	async function issueVoucher(spender: HexString): Promise<HexString> {
+		await ensureFunded()
+		const head = (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber()
+		const { extrinsic, voucherId: predicted } = await api.voucher.issue(
+			spender,
+			VOUCHER_PLANCK,
+			cfg.durationBlocks,
+			[cfg.launchpad],
+			false
+		)
+		// Record first: a crash or a timeout after sending must not allow a second voucher, and the
+		// sweeper must know about a voucher that may exist.
+		const record = { id: predicted as string, spender, expiry: head + cfg.durationBlocks + EXPIRY_MARGIN_BLOCKS }
+		store.data.vouchers.push(record)
+		budget.spend(VOUCHER_PLANCK)
+		limiter.record(spender, 'pending')
+		try {
+			// The id depends on the issuer's on-chain counter, so only the event is authoritative.
+			const voucherId = await submit(extrinsic, 'voucher issue')
+			if (!voucherId) throw new Error('no VoucherIssued event in the block')
+			record.id = voucherId
+			limiter.record(spender, voucherId)
+			return voucherId
+		} catch (e) {
+			// Only a definite refusal frees the address; after a timeout the voucher may exist.
+			if (e instanceof Rejected) {
+				limiter.forget(spender)
+				budget.refund(VOUCHER_PLANCK)
+				dropVoucher(record)
+			}
+			throw e
+		}
+	}
+
+	/** Revokes expired vouchers so whatever the spender did not use returns to the issuer. */
+	async function sweep() {
+		if (!store.ok) return
+		const head = (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber()
+		for (const v of store.data.vouchers.filter((v) => head > v.expiry).slice(0, SWEEP_BATCH)) {
+			await serial(async () => {
+				try {
+					await submit(api.voucher.revoke(v.spender, v.id), 'voucher revoke')
+					console.log(`[voucher] revoked ${v.id}`)
+					dropVoucher(v)
+				} catch (e) {
+					const gone = e instanceof Rejected && e.message === 'InexistentVoucher'
+					if (gone || head > v.expiry + ABANDON_AFTER_BLOCKS) dropVoucher(v)
+					if (!gone) console.error(`[voucher] revoke ${v.id} failed: ${String(e)}`)
+				}
+			})
+		}
 	}
 
 	const server = createServer(async (req, res) => {
-		const origin = req.headers.origin && ORIGINS.includes(req.headers.origin) ? req.headers.origin : undefined
+		const origin = req.headers.origin && cfg.origins.includes(req.headers.origin) ? req.headers.origin : undefined
+		const path = req.url?.split('?')[0]
+		if (path === '/health') {
+			if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+			const keeperTickAgeMs = keeper.lastTickAt ? Date.now() - keeper.lastTickAt : null
+			const ok = api.isConnected && keeperTickAgeMs !== null && keeperTickAgeMs < Math.max(300_000, 10 * cfg.keeperMs)
+			return json(res, ok ? 200 : 503, {
+				ok,
+				launchpad: cfg.launchpad,
+				issuer: u8aToHex(issuer.publicKey),
+				keeperTickAgeMs,
+				issuing: store.ok && !paused,
+			})
+		}
 		if (req.method === 'OPTIONS') {
 			res.writeHead(204, {
 				...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
@@ -140,56 +269,58 @@ async function main() {
 			})
 			return res.end()
 		}
-		if (req.url === '/health') {
-			const ok = api.isConnected
-			return json(res, ok ? 200 : 503, { ok, launchpad: LAUNCHPAD })
-		}
-		if (req.url !== '/voucher' || req.method !== 'POST') return json(res, 404, { error: 'not found' }, origin)
+		if (path !== '/voucher' || req.method !== 'POST') return json(res, 404, { error: 'not found' }, origin)
 		if (req.headers.origin && !origin) return json(res, 403, { error: 'origin not allowed' })
 
 		try {
+			if (!store.ok) throw new HttpError(503, 'sponsorship is paused')
 			const body = await readJson(req)
 			const spender = normaliseAddress(body.address, (a) => decodeAddress(a))
 			if (!spender) throw new HttpError(400, 'invalid address')
+			const { timestamp } = body
+			const now = Date.now()
+			if (!Number.isSafeInteger(timestamp) || Math.abs(now - (timestamp as number)) > SIGNATURE_WINDOW_MS) {
+				throw new HttpError(400, 'timestamp must be unix milliseconds within 5 minutes of server time', { serverTime: now })
+			}
+			if (!verifySponsorSignature(spender, timestamp as number, body.signature)) {
+				throw new HttpError(401, 'invalid signature')
+			}
 
 			const wait = limiter.retryAfterMs(spender)
 			if (wait > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day', { retryAfterMs: wait })
-			const ip = clientIp(req)
-			if (!perIp.allow(ip)) throw new HttpError(429, 'too many sponsored launches from this network')
-			if (!global.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
+			if (!replays.claim(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
+			// The global cap comes first, so a flood that is refused anyway never grows the per-IP map.
+			if (queued >= MAX_QUEUED || !global.hasRoom('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
+			const ip = clientIp(req.headers['x-forwarded-for'], req.socket.remoteAddress, cfg.proxyHops)
+			if (!ip) throw new HttpError(400, 'cannot determine the client address')
+			if (!perIp.allow(ipBucket(ip))) throw new HttpError(429, 'too many sponsored launches from this network')
+			global.allow('all')
 
-			// Serialise issuing so two requests for one address cannot both pass the limiter.
-			const result = issuing.then(async () => {
+			const voucherId = await serial(async () => {
 				if (limiter.retryAfterMs(spender) > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day')
-				// Record first: a crash after issuing must not allow a second voucher.
-				limiter.record(spender, 'pending')
-				try {
-					const voucherId = await issueVoucher(spender)
-					limiter.record(spender, voucherId)
-					return voucherId
-				} catch (e) {
-					limiter.forget(spender)
-					throw e
-				}
+				return issueVoucher(spender)
 			})
-			issuing = result.then(
-				() => undefined,
-				() => undefined
-			)
-			const voucherId = await result
-			console.log(`[voucher] issued ${voucherId} to ${spender} from ${ip}`)
-			return json(res, 200, { voucherId, durationBlocks: DURATION, gasLimit: LAUNCH_GAS.toString() }, origin)
+			console.log(`[voucher] issued ${voucherId} to ${spender} from ip#${ipTag(ipBucket(ip))}`)
+			return json(res, 200, { voucherId, durationBlocks: cfg.durationBlocks, gasLimit: cfg.launchGas.toString() }, origin)
 		} catch (e) {
 			if (e instanceof HttpError) return json(res, e.status, { error: e.message, ...e.extra }, origin)
 			console.error('[voucher] error', e)
 			return json(res, 500, { error: 'could not issue voucher' }, origin)
 		}
 	})
+	// Slow or idle clients must not hold sockets open.
+	server.headersTimeout = 10_000
+	server.requestTimeout = 15_000
+	server.keepAliveTimeout = 5_000
 
-	server.listen(PORT, () => console.log(`[voucher] listening on :${PORT} for launchpad ${LAUNCHPAD}`))
+	server.listen(cfg.port, () => console.log(`[voucher] listening on :${cfg.port} for launchpad ${cfg.launchpad}`))
 	setInterval(() => {
 		keeper.tick().catch((e) => console.error('[keeper] tick failed', e))
-	}, KEEPER_MS)
+	}, cfg.keeperMs)
+	setInterval(() => {
+		sweep().catch((e) => console.error('[voucher] sweep failed', e))
+	}, SWEEP_MS)
+	for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => process.exit(0))
 }
 
 main().catch((e) => {

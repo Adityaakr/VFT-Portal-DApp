@@ -1,8 +1,16 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { decodeAddress } from '@polkadot/util-crypto'
-import { IssueLimiter, SlidingCap, normaliseAddress } from '../src/rate-limit.ts'
-import { Backoff, decide, withTimeout } from '../src/keeper.ts'
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Keyring } from '@polkadot/keyring'
+import { stringToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util'
+import { cryptoWaitReady } from '@polkadot/util-crypto'
+import { ReplayGuard, sponsorMessage, verifySponsorSignature } from '../src/auth.ts'
+import { isDevChain, isDevSeed, loadConfig } from '../src/config.ts'
+import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress } from '../src/rate-limit.ts'
+import { Backoff, decide, isSettled, withTimeout } from '../src/keeper.ts'
 
 const HOUR = 3600_000
 
@@ -28,36 +36,68 @@ test('addresses normalise from SS58 and hex, and reject junk', () => {
 	assert.equal(normaliseAddress(42, (a) => decodeAddress(a)), undefined)
 })
 
-test('keeper graduates ready launches and unwinds stale or dead ones', () => {
-	const base = {
-		step: 'WrapVara',
-		ready_at: 100,
-		fail_retryable: true,
-		failed_since: null,
-		graduation_timeout_blocks: 1000,
-		busy: null,
-		lock: false,
-		lock_expires_at: 0,
-	}
-	assert.equal(decide({ ...base, state: 'Trading' }, 150), 'none')
-	assert.equal(decide({ ...base, state: 'Ready' }, 150), 'graduate')
-	assert.equal(decide({ ...base, state: 'Ready' }, 1100), 'unwind')
-	assert.equal(decide({ ...base, state: 'Graduating' }, 150), 'graduate')
-	assert.equal(decide({ ...base, state: 'Graduated' }, 150), 'none')
-	// Failures: retried until the contract's unwind delay has passed, then unwound if early.
-	const failed = { ...base, state: 'Failed', step: 'FindOrCreatePair', failed_since: 200 }
+const launch = {
+	state: 'Trading',
+	step: 'WrapVara',
+	ready_at: 100,
+	fail_retryable: true,
+	failed_since: null as number | null,
+	graduation_timeout_blocks: 1000,
+	busy: null as { stuck: boolean; expires_at: number } | null,
+	lock: false,
+	lock_expires_at: 0,
+	liquidity_added: false,
+	pre_add_balances: null as unknown,
+}
+
+test('keeper decides for every state', () => {
+	assert.equal(decide({ ...launch, state: 'Trading' }, 150), 'none')
+	assert.equal(decide({ ...launch, state: 'Graduating' }, 150), 'graduate')
+	assert.equal(decide({ ...launch, state: 'Graduated' }, 150), 'none')
+	assert.equal(decide({ ...launch, state: 'Aborted' }, 150), 'none')
+	// Ready is always graduated: time alone never unwinds a launch that hit its target.
+	assert.equal(decide({ ...launch, state: 'Ready' }, 150), 'graduate')
+	assert.equal(decide({ ...launch, state: 'Ready' }, 1_000_000), 'graduate')
+})
+
+test('keeper retries a failed launch, then unwinds it only while that is still possible', () => {
+	const failed = { ...launch, state: 'Failed', step: 'FindOrCreatePair', failed_since: 200 }
 	assert.equal(decide(failed, 250), 'graduate')
+	assert.equal(decide(failed, 1199), 'graduate', 'one block before the timeout')
 	assert.equal(decide(failed, 1200), 'unwind')
 	assert.equal(decide({ ...failed, fail_retryable: false }, 250), 'none')
-	assert.equal(decide({ ...failed, step: 'AddLiquidity' }, 5000), 'graduate', 'late steps never unwind')
+	assert.equal(decide({ ...failed, fail_retryable: false }, 1200), 'unwind')
+	for (const step of ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara', 'AddLiquidity']) {
+		assert.equal(decide({ ...failed, step }, 1200), 'unwind', step)
+	}
+	for (const step of ['BurnLp', 'UnlockTransfers', 'RevokeMinter', 'RevokeBurner', 'RevokeAdmin', 'Settle', 'Done']) {
+		assert.equal(decide({ ...failed, step }, 5000), 'graduate', `${step} never unwinds`)
+		assert.equal(decide({ ...failed, step, fail_retryable: false }, 5000), 'none', step)
+	}
+	// Liquidity that may have reached the pair cannot be pulled back.
+	const adding = { ...failed, step: 'AddLiquidity' }
+	assert.equal(decide({ ...adding, liquidity_added: true }, 1200), 'graduate')
+	assert.equal(decide({ ...adding, pre_add_balances: ['1', '2'] }, 1200), 'graduate')
+	assert.equal(decide({ ...failed, failed_since: null }, 5000), 'graduate', 'no failure block, no unwind')
+})
+
+test('keeper waits for locks and reconciles stuck trades in any state', () => {
 	// Locks: held until they expire, then the step is resumed.
-	assert.equal(decide({ ...base, state: 'Graduating', lock: true, lock_expires_at: 400 }, 150), 'none')
-	assert.equal(decide({ ...base, state: 'Graduating', lock: true, lock_expires_at: 400 }, 400), 'graduate')
+	assert.equal(decide({ ...launch, state: 'Graduating', lock: true, lock_expires_at: 400 }, 150), 'none')
+	assert.equal(decide({ ...launch, state: 'Graduating', lock: true, lock_expires_at: 400 }, 400), 'graduate')
 	// Trades in flight: reconciled once stuck or expired.
-	const busy = { ...base, state: 'Trading', busy: { stuck: false, expires_at: 300 } }
+	const busy = { ...launch, busy: { stuck: false, expires_at: 300 } }
 	assert.equal(decide(busy, 150), 'none')
 	assert.equal(decide(busy, 300), 'reconcile')
 	assert.equal(decide({ ...busy, busy: { stuck: true, expires_at: 300 } }, 150), 'reconcile')
+	assert.equal(decide({ ...busy, state: 'Aborted', busy: { stuck: true, expires_at: 300 } }, 150), 'reconcile')
+})
+
+test('only finished launches with no trade in flight are skipped', () => {
+	assert.equal(isSettled({ ...launch, state: 'Graduated' }), true)
+	assert.equal(isSettled({ ...launch, state: 'Aborted' }), true)
+	assert.equal(isSettled({ ...launch, state: 'Aborted', busy: { stuck: true, expires_at: 1 } }), false)
+	for (const state of ['Trading', 'Ready', 'Graduating', 'Failed']) assert.equal(isSettled({ ...launch, state }), false)
 })
 
 test('sliding caps limit per key and recover after the window', () => {
@@ -71,24 +111,263 @@ test('sliding caps limit per key and recover after the window', () => {
 	assert.equal(cap.allow('1.2.3.4'), true)
 })
 
-test('keeper backoff grows and gives up', () => {
+test('keeper backoff is per action, grows, and never gives up', () => {
 	let now = 0
 	const b = new Backoff(1000, 60_000, 3, () => now)
-	assert.equal(b.ready('t'), true)
-	b.failed('t')
-	assert.equal(b.ready('t'), false)
+	assert.equal(b.ready('t:graduate'), true)
+	b.failed('t:graduate')
+	assert.equal(b.ready('t:graduate'), false)
+	assert.equal(b.ready('t:unwind'), true, 'another action on the same launch is not held back')
+	assert.equal(b.ready('u:graduate'), true, 'nor is another launch')
 	now += 2000
-	assert.equal(b.ready('t'), true)
-	b.failed('t')
-	b.failed('t')
-	assert.equal(b.gaveUp('t'), true)
-	now += 10_000_000
-	assert.equal(b.ready('t'), false, 'stays parked after giving up')
-	b.succeeded('t')
-	assert.equal(b.ready('t'), true)
+	assert.equal(b.ready('t:graduate'), true)
+	b.failed('t:graduate')
+	assert.equal(b.alerting('t:graduate'), false)
+	b.failed('t:graduate')
+	assert.equal(b.failures('t:graduate'), 3)
+	assert.equal(b.alerting('t:graduate'), true)
+	now += 59_999
+	assert.equal(b.ready('t:graduate'), false, 'parked for the long interval')
+	now += 1
+	assert.equal(b.ready('t:graduate'), true, 'but retried after it, for ever')
+	b.failed('t:graduate')
+	now += 60_000
+	assert.equal(b.ready('t:graduate'), true)
+	b.succeeded('t:graduate')
+	assert.equal(b.failures('t:graduate'), 0)
+	assert.equal(b.ready('t:graduate'), true)
+})
+
+test('a successful reconcile still waits out its minimum gap', () => {
+	let now = 0
+	const b = new Backoff(1000, 60_000, 3, () => now)
+	b.failed('t:reconcile')
+	b.succeeded('t:reconcile', 30_000)
+	assert.equal(b.failures('t:reconcile'), 0)
+	assert.equal(b.ready('t:reconcile'), false)
+	assert.equal(b.ready('t:graduate'), true)
+	now += 30_000
+	assert.equal(b.ready('t:reconcile'), true)
 })
 
 test('withTimeout rejects slow promises', async () => {
 	await assert.rejects(withTimeout(new Promise(() => {}), 10, 'slow'), /timed out/)
 	assert.equal(await withTimeout(Promise.resolve(7), 10, 'fast'), 7)
+})
+
+test('the sponsorship message is exactly what the frontend signs', () => {
+	const address = '0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d'
+	assert.equal(
+		sponsorMessage(address, 1764700000000),
+		'Tokenator gas sponsorship\naddress: 0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d\ntimestamp: 1764700000000'
+	)
+})
+
+test('signatures verify wrapped and raw, for sr25519 and ed25519, and nothing else', async () => {
+	await cryptoWaitReady()
+	const ts = 1764700000000
+	for (const type of ['sr25519', 'ed25519'] as const) {
+		const pair = new Keyring({ type }).addFromUri('//Alice')
+		const other = new Keyring({ type }).addFromUri('//Bob')
+		const address = u8aToHex(pair.publicKey)
+		const message = stringToU8a(sponsorMessage(address, ts))
+		// What a wallet's signRaw({ type: 'bytes' }) signs, and what a bare keyring signs.
+		const wrapped = u8aToHex(pair.sign(u8aWrapBytes(message)))
+		const raw = u8aToHex(pair.sign(message))
+		assert.equal(verifySponsorSignature(address, ts, wrapped), true, `${type} wrapped`)
+		assert.equal(verifySponsorSignature(address, ts, raw), true, `${type} raw`)
+		assert.equal(verifySponsorSignature(address, ts + 1, wrapped), false, 'another timestamp')
+		assert.equal(verifySponsorSignature(u8aToHex(other.publicKey), ts, wrapped), false, 'another address')
+		assert.equal(verifySponsorSignature(address, ts, u8aToHex(other.sign(u8aWrapBytes(message)))), false, 'another signer')
+	}
+	const address = u8aToHex(new Keyring({ type: 'sr25519' }).addFromUri('//Alice').publicKey)
+	for (const junk of [undefined, null, 42, '', '0x', '0x1234', 'zz'.repeat(64), `0x${'00'.repeat(64)}`, `0x${'0'.repeat(129)}`]) {
+		assert.equal(verifySponsorSignature(address, ts, junk), false, String(junk))
+	}
+})
+
+test('a signed request is accepted once', () => {
+	let now = 1_000_000
+	const guard = new ReplayGuard(300_000, () => now, 2)
+	assert.equal(guard.claim('0xa', now), true)
+	assert.equal(guard.claim('0xa', now), false, 'replayed')
+	assert.equal(guard.claim('0xa', now + 1), true, 'a new timestamp is a new request')
+	assert.equal(guard.claim('0xb', now), false, 'full: refuse rather than forget')
+	now += 300_002
+	assert.equal(guard.claim('0xb', now), true, 'expired entries make room')
+})
+
+test('client ip is taken from the right of X-Forwarded-For by hop count', () => {
+	const socket = '10.0.0.9'
+	assert.equal(clientIp('6.6.6.6', socket, 0), socket, 'no proxy: the header is ignored')
+	assert.equal(clientIp('6.6.6.6, 1.2.3.4', socket, 1), '1.2.3.4', 'the spoofed left entry is ignored')
+	assert.equal(clientIp('6.6.6.6, 1.2.3.4, 10.0.0.2', socket, 2), '1.2.3.4')
+	assert.equal(clientIp(['6.6.6.6', '1.2.3.4'], socket, 1), '1.2.3.4', 'repeated headers')
+	assert.equal(clientIp(undefined, socket, 1), socket, 'no header: the socket')
+	assert.equal(clientIp('1.2.3.4', socket, 2), socket, 'header shorter than the proxy chain: the socket')
+	assert.equal(clientIp('6.6.6.6, not-an-ip', socket, 1), undefined)
+	assert.equal(clientIp('1.2.3.4, <script>', socket, 1), undefined)
+	assert.equal(clientIp(undefined, undefined, 0), undefined)
+	assert.equal(clientIp(undefined, 'fe80::1%eth0', 0), 'fe80::1', 'zone id dropped')
+	assert.equal(clientIp('2001:db8::1', socket, 1), '2001:db8::1')
+})
+
+test('ipv6 is bucketed by /64, ipv4 by address', () => {
+	assert.equal(ipBucket('1.2.3.4'), '1.2.3.4')
+	assert.equal(ipBucket('::ffff:1.2.3.4'), '1.2.3.4', 'mapped ipv4')
+	assert.equal(ipBucket('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), '2001:db8:1:2::/64')
+	assert.equal(ipBucket('2001:db8:1:2::1'), '2001:db8:1:2::/64')
+	assert.equal(ipBucket('2001:0DB8:0001:0002::ffff'), '2001:db8:1:2::/64', 'case and leading zeros')
+	assert.equal(ipBucket('2001:db8::1'), '2001:db8:0:0::/64')
+	assert.equal(ipBucket('2001:db8:1:3::1') === ipBucket('2001:db8:1:2::1'), false, 'neighbouring /64')
+	assert.equal(ipBucket('::1'), '0:0:0:0::/64')
+	assert.equal(ipBucket('fe80::'), 'fe80:0:0:0::/64')
+})
+
+test('the limiter map is capped and peeking does not record', () => {
+	let now = 0
+	const cap = new SlidingCap(3600_000, 1, () => now, 3)
+	assert.equal(cap.hasRoom('a'), true)
+	assert.equal(cap.size, 0, 'hasRoom records nothing')
+	for (const k of ['a', 'b', 'c']) assert.equal(cap.allow(k), true)
+	assert.equal(cap.hasRoom('a'), false)
+	assert.equal(cap.allow('a'), false)
+	assert.equal(cap.allow('d'), true)
+	assert.equal(cap.size, 3, 'the oldest key was evicted')
+	assert.equal(cap.hasRoom('a'), true)
+	assert.equal(cap.hasRoom('d'), false)
+	assert.equal(cap.allow('e'), true)
+	assert.equal(cap.size, 3)
+	assert.equal(cap.hasRoom('b'), true, 'least recently used goes first')
+	assert.equal(cap.hasRoom('d'), false)
+})
+
+test('the daily budget is a hard cap that resets at UTC midnight', () => {
+	let now = Date.UTC(2026, 0, 1, 23, 0)
+	const slot = { day: '', spent: '0' }
+	let saves = 0
+	const budget = new DailyBudget(100n, slot, () => saves++, () => now)
+	assert.equal(budget.covers(100n), true)
+	budget.spend(60n)
+	assert.equal(budget.covers(40n), true)
+	assert.equal(budget.covers(41n), false)
+	budget.spend(40n)
+	assert.equal(budget.covers(1n), false)
+	budget.refund(40n)
+	assert.equal(budget.covers(40n), true)
+	assert.deepEqual(slot, { day: '2026-01-01', spent: '60' })
+	assert.equal(saves, 3, 'every change is persisted')
+	now += 3600_000
+	assert.equal(budget.covers(100n), true, 'a new day')
+	budget.refund(40n)
+	assert.deepEqual(slot, { day: '2026-01-02', spent: '0' }, 'a refund never goes below zero')
+})
+
+test('the state file survives restarts, is written atomically and prunes old entries', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'voucher-state-'))
+	const file = join(dir, 'state.json')
+	let now = 1_000_000
+	const store = new StateFile(file)
+	const limiter = new IssueLimiter(24 * HOUR, store, () => now)
+	limiter.record('0xAA', '0xv1')
+	store.data.vouchers.push({ id: '0xv1', spender: '0xaa', expiry: 700 })
+	new DailyBudget(100n, store.data.budget, () => store.save(), () => now).spend(7n)
+	assert.deepEqual(readdirSync(dir), ['state.json'], 'no temp file left behind')
+
+	const reopened = new StateFile(file)
+	assert.equal(reopened.ok, true)
+	assert.equal(new IssueLimiter(24 * HOUR, reopened, () => now).retryAfterMs('0xaa'), 24 * HOUR)
+	assert.deepEqual(reopened.data.vouchers, [{ id: '0xv1', spender: '0xaa', expiry: 700 }])
+	assert.equal(reopened.data.budget.spent, '7')
+
+	now += 24 * HOUR
+	const later = new StateFile(file)
+	new IssueLimiter(24 * HOUR, later, () => now).record('0xBB', '0xv2')
+	assert.deepEqual(Object.keys(JSON.parse(readFileSync(file, 'utf8')).issued), ['0xbb'], 'expired entry pruned')
+	assert.equal(later.data.vouchers.length, 1, 'voucher records are kept until revoked')
+})
+
+test('the old state format is still read', () => {
+	const file = join(mkdtempSync(join(tmpdir(), 'voucher-state-')), 'state.json')
+	writeFileSync(file, JSON.stringify({ '0xaa': { at: 500, voucherId: '0xv1' } }))
+	const store = new StateFile(file)
+	assert.equal(store.ok, true)
+	assert.equal(new IssueLimiter(24 * HOUR, store, () => 1000).lastVoucher('0xAA'), '0xv1')
+	assert.deepEqual(store.data.vouchers, [])
+})
+
+test('a corrupt state file disables issuing instead of crashing or resetting', () => {
+	for (const content of ['{ "issued": ', '[]', '"x"', '{"issued":{"0xaa":{"at":"soon"}}}', '{"issued":{},"budget":{"day":"","spent":"1e9"}}']) {
+		const file = join(mkdtempSync(join(tmpdir(), 'voucher-state-')), 'state.json')
+		writeFileSync(file, content)
+		const logs: string[] = []
+		const store = new StateFile(file, (m) => logs.push(m))
+		assert.equal(store.ok, false, content)
+		assert.match(logs[0], /ALERT/)
+		assert.throws(() => store.save(), /unusable/)
+		assert.equal(readFileSync(file, 'utf8'), content, 'the bad file is left for the operator')
+	}
+	const logs: string[] = []
+	assert.equal(new StateFile(join(tmpdir(), 'no-such-dir-voucher', 'state.json'), (m) => logs.push(m)).ok, false)
+	assert.equal(logs.length, 1, 'an unwritable path is caught at startup')
+})
+
+test('config fails closed', () => {
+	const good = {
+		LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`,
+		ISSUER_SEED: 'issuer words',
+		KEEPER_SEED: 'keeper words',
+	}
+	const cfg = loadConfig(good)
+	assert.equal(cfg.proxyHops, 0)
+	assert.equal(cfg.dailyBudgetPlanck, 2000n * 10n ** 12n)
+	assert.equal(cfg.launchGas, 120_000_000_000n)
+	assert.equal(loadConfig({ ...good, TRUST_PROXY: 'true' }).proxyHops, 1, 'legacy flag')
+	assert.equal(loadConfig({ ...good, TRUST_PROXY: 'true', TRUST_PROXY_HOPS: '2' }).proxyHops, 2)
+	assert.equal(loadConfig({ ...good, ISSUER_FLOOR_VARA: '0.5' }).issuerFloorPlanck, 5n * 10n ** 11n)
+	const bad: Array<Record<string, string>> = [
+		{ LAUNCHPAD_ADDRESS: '' },
+		{ LAUNCHPAD_ADDRESS: `0x${'AB'.repeat(32)}` },
+		{ LAUNCHPAD_ADDRESS: '0x1234' },
+		{ LAUNCHPAD_ADDRESS: '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY' },
+		{ ISSUER_SEED: '' },
+		{ KEEPER_SEED: ' ' },
+		{ LAUNCH_GAS: 'abc' },
+		{ LAUNCH_GAS: '1e12' },
+		{ LAUNCH_GAS: '999999999999999' },
+		{ VOUCHER_DURATION_BLOCKS: '0' },
+		{ VOUCHER_DURATION_BLOCKS: '600.5' },
+		{ RATE_LIMIT_HOURS: '-1' },
+		{ RATE_LIMIT_HOURS: 'NaN' },
+		{ PER_IP_PER_HOUR: '0' },
+		{ GLOBAL_PER_HOUR: 'Infinity' },
+		{ ISSUER_FLOOR_VARA: '-5' },
+		{ DAILY_BUDGET_VARA: '0' },
+		{ MAX_VOUCHER_VARA: '100000' },
+		{ PORT: '70000' },
+		{ KEEPER_INTERVAL_MS: '10' },
+		{ KEEPER_MAX_GAS: '0' },
+		{ KEEPER_DAILY_BUDGET_VARA: 'lots' },
+		{ TRUST_PROXY: 'yes' },
+		{ TRUST_PROXY_HOPS: '-1' },
+		{ TRUST_PROXY_HOPS: '50' },
+		{ ALLOWED_ORIGINS: '*' },
+		{ ALLOWED_ORIGINS: 'https://tokenator.app/path' },
+	]
+	for (const override of bad) assert.throws(() => loadConfig({ ...good, ...override }), Error, JSON.stringify(override))
+})
+
+test('dev seeds are recognised and allowed only on dev chains', () => {
+	assert.equal(isDevSeed('//Alice'), true)
+	assert.equal(isDevSeed('//Bob//stash'), true)
+	assert.equal(isDevSeed('bottom drive obey lake curtain smoke basket hold race lonely fit walk//Alice'), true)
+	assert.equal(isDevSeed('legal winner thank year wave sausage worth useful legal winner thank yellow'), false)
+	assert.equal(isDevChain('Development', 'wss://example.org'), true)
+	assert.equal(isDevChain('Vara Local Testnet', 'wss://example.org'), true)
+	assert.equal(isDevChain('Vara Network', 'ws://127.0.0.1:9944'), true)
+	assert.equal(isDevChain('Vara Network', 'ws://localhost:9944'), true)
+	assert.equal(isDevChain('Vara Network', 'ws://[::1]:9944'), true)
+	assert.equal(isDevChain('Vara Network', 'wss://rpc.vara.network'), false)
+	assert.equal(isDevChain('Vara Network Testnet', 'wss://testnet.vara.network'), false)
+	assert.equal(isDevChain('Vara Network', 'wss://localhost.evil.example'), false)
 })

@@ -60,69 +60,6 @@ async fn starved_buy_at_any_gas_is_recoverable() {
     core::panic!("buy never ran");
 }
 
-/// Attacker creates the pair and seeds it with raw (base-unit) amounts.
-fn seed_pair_raw(h: &Harness, who: u64, token: ActorId, wvara_amt: U256, token_amt: U256) -> ActorId {
-    let system = h.system();
-    call_raw(system, h.factory, who, encode_call("Factory", "CreatePair", (h.wvara, token)), vara(1));
-    let pair = factory_get_pair(system, h.factory, h.wvara, token);
-    add_liquidity_raw(h, who, pair, token, wvara_amt, token_amt);
-    pair
-}
-
-/// `who` deposits raw amounts into an existing pair (minting the wVARA it needs first).
-fn add_liquidity_raw(h: &Harness, who: u64, pair: ActorId, token: ActorId, wvara_amt: U256, token_amt: U256) {
-    let system = h.system();
-    let need = wvara_amt.low_u128();
-    if need > 0 {
-        call_raw(system, h.wvara, who, encode_call("VftNativeExchange", "Mint", ()), need.max(vara(1)));
-    }
-    assert!(vft_approve(system, h.wvara, who, pair, wvara_amt));
-    assert!(vft_approve(system, token, who, pair, token_amt));
-    let (t0, _) = pair_tokens(system, pair);
-    let (a0, a1) = if t0 == h.wvara { (wvara_amt, token_amt) } else { (token_amt, wvara_amt) };
-    let program = system.get_program(pair).unwrap();
-    let mid = program.send_bytes_with_gas(
-        who,
-        encode_call("Pair", "AddLiquidity", (a0, a1, U256::zero(), U256::zero(), u64::MAX)),
-        300_000_000_000,
-        0,
-    );
-    let res = system.run_next_block();
-    let reply = res.log().iter().find(|l| l.reply_to() == Some(mid)).map(|l| String::from_utf8_lossy(l.payload()).into_owned());
-    assert!(res.succeed.contains(&mid), "AddLiquidity: {reply:?}");
-    system.run_to_block(system.block_height() + 3);
-}
-
-/// A dust-seeded pair is deepened and re-aligned: the listing opens at the curve's final price
-/// and almost all of the pool VARA goes in.
-#[tokio::test]
-async fn dust_seed_lists_at_the_curve_price() {
-    let h = setup().await;
-    let token = h.launch("Dust List", "DL").await;
-    h.buy(token, BUYER2, vara(300)).await;
-    let pair = seed_pair_raw(&h, BUYER2, token, U256::from(1_001u64), U256::from(1_001u64));
-    h.buy(token, BUYER, vara(1_000)).await;
-    let info = h.info(token).await;
-    let (pv, pt) = (U256::from(info.pool_vara), info.pool_tokens);
-    for _ in 0..25 {
-        let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
-        if matches!(step, Ok(Ok(GradStep::Done))) {
-            break;
-        }
-    }
-    assert_eq!(h.info(token).await.state, LaunchState::Graduated);
-    let (r0, r1) = pair_reserves(h.system(), pair);
-    let (t0, _) = pair_tokens(h.system(), pair);
-    let (rw, rt) = if t0 == h.wvara { (r0, r1) } else { (r1, r0) };
-    let (lhs, rhs) = (rw * pt, rt * pv);
-    let diff = if lhs > rhs { lhs - rhs } else { rhs - lhs };
-    assert!(diff * U256::from(100u32) <= rhs, "listed at {rw}/{rt}, curve price {pv}/{pt}");
-    // Alignment stops within 1 %, and the pair deposits at its own ratio; the rest of the pool
-    // VARA comes back as protocol revenue at Settle.
-    assert!(rw * U256::from(100u32) >= pv * U256::from(99u32), "pool got {rw} of {pv} wVARA");
-    assert_eq!(vft_balance(h.system(), h.wvara, h.launchpad_id), U256::zero());
-}
-
 /// Starves `FindOrCreatePair` of gas, which anyone can do by front-running the keeper with a
 /// low-gas `graduate`, so the launch is `Failed` at an unwindable step.
 async fn force_early_failure(h: &Harness, token: ActorId) {
@@ -186,46 +123,6 @@ async fn persistent_early_failure_unwinds_after_the_timeout() {
     h.system().run_to_block(since + 1_000);
     h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
     assert_eq!(h.info(token).await.state, LaunchState::Aborted);
-}
-
-/// A rejected deposit must not leave a snapshot behind that someone else's liquidity can later
-/// satisfy: the retry deposits for real and the LP is burned.
-#[tokio::test]
-async fn rejected_deposit_is_redone_after_third_party_liquidity() {
-    let h = setup().await;
-    let token = h.launch("Resume Snap", "RS").await;
-    h.buy(token, BUYER, vara(300)).await;
-    h.buy(token, BUYER2, vara(1_000)).await;
-    let mut step = GradStep::WrapVara;
-    while step != GradStep::AddLiquidity {
-        step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap().unwrap();
-    }
-    let mut gas = gas_config();
-    gas.gas_for_add_liquidity = 30 * GIGA; // the pair's own gas check rejects the deposit
-    h.set_gas(gas).await;
-    let failed = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
-    assert!(failed.unwrap().is_err());
-    h.set_gas(gas_config()).await;
-    let info = h.info(token).await;
-    assert!(!info.liquidity_added);
-    assert_eq!(info.pre_add_balances, None, "a rejected deposit leaves nothing to resume");
-
-    // Someone else deposits about as much at the curve price.
-    let pair = info.pair;
-    let all = vft_balance(h.system(), token, actor(BUYER));
-    call_raw(h.system(), token, BUYER, encode_call("Vft", "Transfer", (actor(BUYER2), all)), 0);
-    add_liquidity_raw(&h, BUYER2, pair, token, U256::from(info.pool_vara), info.pool_tokens);
-
-    for _ in 0..20 {
-        let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
-        if step.unwrap().unwrap() == GradStep::Done {
-            break;
-        }
-    }
-    let info = h.info(token).await;
-    assert_eq!(info.state, LaunchState::Graduated);
-    assert!(info.lp_burned > U256::zero(), "our own deposit was made and its LP burned");
-    assert_eq!(vft_balance(h.system(), h.wvara, h.launchpad_id), U256::zero());
 }
 
 /// Fees for a program treasury (e.g. a multisig): a keeper-triggered send bounces, because a
@@ -322,36 +219,3 @@ async fn launches_are_paged() {
     assert_eq!(s.launches_page(0, u32::MAX).await.unwrap().len(), 3);
 }
 
-async fn graduate_until(h: &Harness, token: ActorId, stop: GradStep) {
-    for _ in 0..60 {
-        let info = h.info(token).await;
-        if info.step == stop || info.state == LaunchState::Graduated {
-            return;
-        }
-        let _ = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
-    }
-    core::panic!("graduation stuck at {:?}", h.info(token).await.step);
-}
-
-/// A pair seeded deep and far above the curve price cannot be aligned with the launch's budget.
-/// Alignment gives up after a bounded number of rounds and the launch lists at the pool's own
-/// price instead of failing at AddLiquidity forever with its escrow locked.
-#[tokio::test]
-async fn deep_mispriced_seed_still_lists() {
-    let h = setup().await;
-    let token = h.launch("Deep Seed", "DEEP").await;
-    h.buy(token, BUYER2, vara(300)).await;
-    let seed_tokens = vft_balance(h.system(), token, actor(BUYER2));
-    let pair = seed_pair_raw(&h, BUYER2, token, U256::from(vara(200_000)), seed_tokens);
-    h.buy(token, BUYER, vara(1_000)).await;
-    assert_eq!(h.info(token).await.state, LaunchState::Ready);
-
-    graduate_until(&h, token, GradStep::Done).await;
-    let info = h.info(token).await;
-    assert_eq!(info.state, LaunchState::Graduated);
-    assert!(info.lp_burned > U256::zero(), "our deposit was made and its LP burned");
-    let (r0, r1) = pair_reserves(h.system(), pair);
-    println!("pool after listing {r0} / {r1}");
-    assert!(h.program_balance() >= h.liabilities().await);
-    assert_eq!(vft_balance(h.system(), h.wvara, h.launchpad_id), U256::zero());
-}

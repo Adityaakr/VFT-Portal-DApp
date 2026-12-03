@@ -54,6 +54,12 @@ pub struct Config {
     /// Blocks a creator must wait between launches. Each launch costs the operating reserve the
     /// new token's existential deposit, so this bounds how fast one wallet can drain it.
     pub launch_cooldown_blocks: u32,
+    /// Share of the graduation fee (after the pair fee) paid to the creator when the token
+    /// lists, in basis points; the rest goes to the treasury. Frozen per launch.
+    pub graduation_creator_share_bps: u16,
+    /// Launches the program accepts per day (28 800 blocks). Launching is free, so this is what
+    /// bounds how fast the reserve and the launch cap can be used up.
+    pub max_launches_per_day: u32,
     pub gas: GasConfig,
 }
 
@@ -73,9 +79,9 @@ pub enum GradStep {
     FindOrCreatePair,
     ApproveToken,
     ApproveWvara,
-    AlignPrice,
     AddLiquidity,
     BurnLp,
+    UnlockTransfers,
     RevokeMinter,
     RevokeBurner,
     RevokeAdmin,
@@ -90,10 +96,10 @@ impl GradStep {
             WrapVara => FindOrCreatePair,
             FindOrCreatePair => ApproveToken,
             ApproveToken => ApproveWvara,
-            ApproveWvara => AlignPrice,
-            AlignPrice => AddLiquidity,
+            ApproveWvara => AddLiquidity,
             AddLiquidity => BurnLp,
-            BurnLp => RevokeMinter,
+            BurnLp => UnlockTransfers,
+            UnlockTransfers => RevokeMinter,
             RevokeMinter => RevokeBurner,
             RevokeBurner => RevokeAdmin,
             RevokeAdmin => Settle,
@@ -101,14 +107,15 @@ impl GradStep {
         }
     }
 
-    /// Steps after which the pool VARA may still be pulled back out of wVARA.
-    pub fn is_unwindable(self) -> bool {
+    /// Steps before the deposit: the pool VARA can still be pulled back out of wVARA.
+    pub fn is_before_deposit(self) -> bool {
         matches!(
             self,
             GradStep::WrapVara
                 | GradStep::FindOrCreatePair
                 | GradStep::ApproveToken
                 | GradStep::ApproveWvara
+                | GradStep::AddLiquidity
         )
     }
 }
@@ -200,9 +207,6 @@ pub struct Launch {
     /// deposit can lower the first and raise the second at once, so a resume after a lost reply
     /// tells from them whether it landed; reserves are moved by anyone and are not trusted.
     pub pre_add_balances: Option<(U256, U256)>,
-    /// wVARA / tokens this launch may deposit after AlignPrice (its swap moves value between them).
-    pub wvara_budget: U256,
-    pub token_budget: U256,
     pub lp_burned: U256,
     pub roles_renounced: bool,
     pub created_at: u32,
@@ -218,9 +222,16 @@ pub struct Launch {
     pub terms_hash: [u8; 32],
     pub fee_bps: u16,
     pub creator_fee_bps: u16,
+    pub graduation_creator_share_bps: u16,
 }
 
 impl Launch {
+    /// Whether the pool VARA can still be taken back: nothing has been deposited and no deposit
+    /// is waiting to be resolved.
+    pub fn is_unwindable(&self) -> bool {
+        self.step.is_before_deposit() && !self.liquidity_added && self.pre_add_balances.is_none()
+    }
+
     pub fn lock_held(&self, now: u32) -> bool {
         self.lock && now < self.lock_expires_at
     }
@@ -263,8 +274,10 @@ pub struct State {
     /// in `handle_reply`, which runs even when the sending continuation is starved of gas, so a
     /// mint can never sit unbooked in the shared wVARA balance.
     pub wvara_in_flight: HashMap<MessageId, (ActorId, WvaraOp, u128)>,
-    /// Alignment actions taken per graduating launch; see `MAX_ALIGN_ROUNDS`.
-    pub align_rounds: HashMap<ActorId, u8>,
+    /// (day index, launches accepted that day); see `Config::max_launches_per_day`.
+    pub launches_today: (u32, u32),
+    /// Set by `set_admin`; becomes the admin once it calls `accept_admin`.
+    pub pending_admin: Option<ActorId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,7 +305,8 @@ impl State {
             wvara_expected: 0,
             payouts_in_flight: HashMap::new(),
             wvara_in_flight: HashMap::new(),
-            align_rounds: HashMap::new(),
+            launches_today: (0, 0),
+            pending_admin: None,
         }
     }
 

@@ -84,15 +84,22 @@ export const getGatewayUrl = (ipfsUrl: string) => {
 	return `${ADDRESS.IPFS_GETAWAY}/${ipfsHash}`
 }
 
-export const uploadToIpfs = async (files: File[]) => {
+/** `turnstileToken` is sent only when the build has a Turnstile site key (see `TURNSTILE_SITE_KEY`). */
+export const uploadToIpfs = async (files: File[], turnstileToken?: string) => {
 	const formData = new FormData()
+	// Text fields go first so the upload service has them before the file streams in.
+	if (turnstileToken) formData.append('turnstileToken', turnstileToken)
 	files.forEach((file) => formData.append('file', file))
 
 	const response = await fetch(ADDRESS.IPFS_UPLOAD, {
 		method: 'POST',
 		body: formData,
 	})
-	if (!response.ok) throw new Error(response.statusText)
+	if (!response.ok) {
+		const body = (await response.json().catch(() => null)) as { message?: unknown } | null
+		const reason = typeof body?.message === 'string' ? body.message.slice(0, 160) : response.statusText
+		throw new Error(`Image upload failed: ${reason || response.status}`)
+	}
 
 	const result = await (response.json() as Promise<
 		Record<'ipfsHash', string>[]
