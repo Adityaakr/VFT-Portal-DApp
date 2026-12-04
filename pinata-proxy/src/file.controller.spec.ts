@@ -6,6 +6,7 @@ import {
   UploadGateInterceptor,
   UploadRateGuard,
 } from './file.controller';
+import { originAllowed } from './origin';
 import { contentName } from './pinata.service';
 import {
   ConcurrencyGate,
@@ -18,7 +19,7 @@ const PNG = Buffer.concat([
   Buffer.alloc(92),
 ]);
 const file = (buffer = PNG, originalname = 'evil\nname.png') =>
-  ({ buffer, size: buffer.length, originalname, mimetype: 'image/png' } as any);
+  ({ buffer, size: buffer.length, originalname, mimetype: 'image/png' }) as any;
 
 function setup(
   opts: {
@@ -26,6 +27,7 @@ function setup(
     dayCount?: number;
     dayBytes?: number;
     turnstile?: string;
+    requireOrigin?: boolean;
   } = {},
 ) {
   const limits = {
@@ -44,14 +46,22 @@ function setup(
     limits,
     turnstile as any,
   );
-  const guard = new UploadRateGuard(limits);
-  const ctx = (ip: string) =>
+  const origins = {
+    allows: (headers: any) =>
+      originAllowed(
+        headers,
+        ['https://tokenator.club'],
+        opts.requireOrigin ?? false,
+      ),
+  } as any;
+  const guard = new UploadRateGuard(limits, origins);
+  const ctx = (ip: string, headers: Record<string, string> = {}) =>
     ({
       switchToHttp: () => ({
-        getRequest: () => ({ ip }),
+        getRequest: () => ({ ip, headers }),
         getResponse: () => ({}),
       }),
-    } as unknown as ExecutionContext);
+    }) as unknown as ExecutionContext;
   return { limits, pinata, turnstile, controller, guard, ctx };
 }
 
@@ -201,6 +211,82 @@ describe('upload limits in the controller', () => {
     const off = setup();
     await off.controller.upload([file()], {}, req);
     expect(off.turnstile.verify).not.toHaveBeenCalled();
+  });
+});
+
+describe('UploadRateGuard origin check (P4B-13)', () => {
+  const status = (fn: () => unknown) => {
+    try {
+      fn();
+      return 'passed';
+    } catch (e) {
+      return `${e.getStatus()} ${e.getResponse().code}`;
+    }
+  };
+
+  it('refuses another site before anything is recorded, in every environment', () => {
+    for (const requireOrigin of [true, false]) {
+      const { guard, ctx, limits } = setup({ requireOrigin });
+      for (const headers of [
+        { origin: 'https://evil.example' },
+        { origin: 'null' },
+        { origin: 'https://tokenator.club.evil.example' },
+        { referer: 'https://evil.example/page' },
+        { referer: 'not a url' },
+      ]) {
+        expect(
+          status(() => guard.canActivate(ctx('203.0.113.9', headers))),
+        ).toBe('403 ORIGIN_NOT_ALLOWED');
+      }
+      // A cross-site page cannot spend its visitors' per-IP budget.
+      for (let i = 0; i < 2000; i++)
+        status(() =>
+          guard.canActivate(
+            ctx('203.0.113.9', { origin: 'https://evil.example' }),
+          ),
+        );
+      expect(limits.attempts.hasRoom('203.0.113.9')).toBe(true);
+    }
+  });
+
+  it('accepts the allowed origin, or its Referer when Origin is absent', () => {
+    const { guard, ctx } = setup({ requireOrigin: true });
+    expect(
+      status(() =>
+        guard.canActivate(ctx('1.1.1.1', { origin: 'https://tokenator.club' })),
+      ),
+    ).toBe('passed');
+    expect(
+      status(() =>
+        guard.canActivate(
+          ctx('1.1.1.2', { origin: 'HTTPS://Tokenator.club/' }),
+        ),
+      ),
+    ).toBe('passed');
+    expect(
+      status(() =>
+        guard.canActivate(
+          ctx('1.1.1.3', { referer: 'https://tokenator.club/create?x=1' }),
+        ),
+      ),
+    ).toBe('passed');
+  });
+
+  it('refuses a request with no origin at all only when required (production default)', () => {
+    expect(
+      status(() =>
+        setup({ requireOrigin: true }).guard.canActivate(
+          setup().ctx('1.1.1.1'),
+        ),
+      ),
+    ).toBe('403 ORIGIN_NOT_ALLOWED');
+    expect(
+      status(() =>
+        setup({ requireOrigin: false }).guard.canActivate(
+          setup().ctx('1.1.1.1'),
+        ),
+      ),
+    ).toBe('passed');
   });
 });
 

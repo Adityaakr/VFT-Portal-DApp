@@ -22,6 +22,7 @@ import { Express } from 'express';
 import { Observable, throwError } from 'rxjs';
 import { catchError, finalize } from 'rxjs/operators';
 import { clientKey } from './client-key';
+import { OriginPolicy } from './origin';
 import { contentName, PinataService } from './pinata.service';
 import { TurnstileService, TURNSTILE_TOKEN_MAX } from './turnstile';
 import { UploadLimits } from './upload-limits';
@@ -79,17 +80,29 @@ export function sniffImage(buf: Buffer): string | undefined {
 }
 
 /**
- * Cheap checks that run as a guard, i.e. before multer buffers the upload. The client is its
- * `clientKey` bucket of `req.ip` (which honours the `trust proxy` setting in main.ts). Only the
- * attempt is recorded here; an upload counts against the per-IP limit and the daily caps in the
- * controller, once it has been accepted.
+ * Cheap checks that run as a guard, i.e. before multer buffers the upload. First the browser
+ * origin (see `originAllowed`), then the client's `clientKey` bucket of `req.ip` (which honours
+ * the `trust proxy` setting in main.ts). Only the attempt is recorded here; an upload counts
+ * against the per-IP limit and the daily caps in the controller, once it has been accepted.
  */
 @Injectable()
 export class UploadRateGuard implements CanActivate {
-  constructor(private readonly limits: UploadLimits) {}
+  constructor(
+    private readonly limits: UploadLimits,
+    private readonly origins: OriginPolicy,
+  ) {}
 
   canActivate(ctx: ExecutionContext): boolean {
-    const req = ctx.switchToHttp().getRequest<{ ip?: string }>();
+    const req = ctx
+      .switchToHttp()
+      .getRequest<{ ip?: string; headers?: Record<string, any> }>();
+    if (!this.origins.allows(req.headers)) {
+      throw reject(
+        HttpStatus.FORBIDDEN,
+        'ORIGIN_NOT_ALLOWED',
+        'uploads are accepted from the Tokenator website only',
+      );
+    }
     const key = clientKey(req.ip);
     if (
       !this.limits.attempts.tryRecord(key) ||

@@ -7,6 +7,7 @@ import {
   allowedOrigins,
   ConfigError,
   describeProxyTrust,
+  requireOrigin,
   trustProxyHops,
 } from './config';
 
@@ -21,8 +22,10 @@ async function bootstrap() {
   // Number of reverse proxies in front of this service; 0 means req.ip is the socket address and
   // a client-supplied X-Forwarded-For is ignored. Mandatory in production.
   const hops = trustProxyHops(process.env);
-  // Only the Tokenator frontends may upload from a browser.
+  // Only the Tokenator frontends may upload from a browser (CORS here, the Origin check in the
+  // upload guard); both values are validated before anything starts.
   const allowed = allowedOrigins(process.env);
+  requireOrigin(process.env);
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.set('trust proxy', hops);
   new Logger('Bootstrap').log(describeProxyTrust(hops));

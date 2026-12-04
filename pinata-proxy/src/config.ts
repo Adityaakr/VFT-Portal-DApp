@@ -77,3 +77,21 @@ export function allowedOrigins(env: Env): string[] {
     .map((o) => o.trim())
     .filter(Boolean);
 }
+
+/** A yes/no switch from the environment; the default when unset or empty. */
+export function boolEnv(env: Env, name: string, def: boolean): boolean {
+  const raw = env[name]?.trim().toLowerCase();
+  if (raw === undefined || raw === '') return def;
+  if (raw === 'true' || raw === '1') return true;
+  if (raw === 'false' || raw === '0') return false;
+  throw new ConfigError(`${name} must be true or false, got "${env[name]}"`);
+}
+
+/**
+ * Whether an upload without any browser origin (no `Origin`, no `Referer`) is refused. On by
+ * default in production, so a page on another site cannot hide its origin; off elsewhere, so curl
+ * and local tools keep working.
+ */
+export function requireOrigin(env: Env): boolean {
+  return boolEnv(env, 'REQUIRE_ORIGIN', isProduction(env));
+}
