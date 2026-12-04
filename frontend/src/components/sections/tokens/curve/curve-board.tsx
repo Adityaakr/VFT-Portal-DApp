@@ -6,13 +6,14 @@ import { useRouter } from 'next/navigation'
 import Ticker from 'framer-motion-ticker'
 
 import { age, compact, formatPrice, planckToVara, trendScore, useBoard, type BoardToken, type BoardTrade } from '@/lib/curve/market'
+import { curveStatusLabel, isLiveStatus } from '@/lib/curve/indexer-status'
 import { cn, prettyWord } from '@/lib/utils'
 import { NAME_MAX, SYMBOL_MAX, cleanLabel, shortAddress } from '@/lib/sanitize'
 import { AddressAvatar, Delta, LiveDot, Panel, Sparkline, Tabs, TokenAvatar } from './ui'
 
 type Sort = 'trending' | 'top' | 'gainers' | 'new' | 'graduated'
 
-const isLive = (t: BoardToken) => t.status === 'TRADING' || t.status === 'STUCK'
+const isLive = (t: BoardToken) => isLiveStatus(t.status)
 const isGraduated = (t: BoardToken) => t.status === 'GRADUATED'
 const href = (id: string) => `/tokens/${id}`
 const price = (t: BoardToken) => t.mcap / 1e9
@@ -220,8 +221,8 @@ function SummaryPanels({ tokens, recent }: { tokens: BoardToken[]; recent: Board
 function CurveCell({ t }: { t: BoardToken }) {
 	if (isGraduated(t))
 		return <span className="font-ps2p bg-primary rounded-sm px-1.5 py-1 text-[7px] uppercase text-black">On RivrDEX</span>
-	if (t.status === 'READY' || t.status === 'GRADUATING')
-		return <span className="font-ps2p rounded-sm bg-white px-1.5 py-1 text-[7px] uppercase text-black">Graduating</span>
+	if (!isLive(t))
+		return <span className="font-ps2p rounded-sm bg-white px-1.5 py-1 text-[7px] uppercase text-black">{curveStatusLabel(t.status)}</span>
 	const pct = t.progressBps / 100
 	return (
 		<div className="flex w-full flex-col gap-1">

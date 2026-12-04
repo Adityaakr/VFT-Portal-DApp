@@ -11,6 +11,7 @@ import {
 import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeImageSrc } from '@/lib/sanitize'
 import { Sprite } from '@/components/ui/sprite'
 import { Token } from '@/lib/hooks/use-fetch-coins'
+import { CURVE_STATUS_HINT, curveStatusLabel, isLiveStatus, type CurveStatus } from '@/lib/curve/indexer-status'
 
 const handleCopyClickAddress = async (
 	address: string,
@@ -192,26 +193,17 @@ export function CoinStatus({ token }: { token: Token }) {
 			</div>
 		)
 	}
-	const OTHER: Record<string, string> = {
-		READY: 'Curve complete',
-		GRADUATING: 'Graduating',
-		FAILED: 'Paused',
-		ABORTED: 'Redeem only',
-	}
-	if (OTHER[launch.status]) {
+	// Anything not live and not graduated (POOL_STUCK, FAILED, ABORTED, or a status this build does
+	// not know) gets its label, never the "On curve" progress bar.
+	if (!isLiveStatus(launch.status) && launch.status !== 'GRADUATED') {
 		return (
 			<div className="flex justify-center">
-				<span className="font-ps2p w-max rounded-sm bg-white p-1 text-[8px] uppercase text-black">
-					{OTHER[launch.status]}
+				<span
+					className="font-ps2p w-max rounded-sm bg-white p-1 text-[8px] uppercase text-black"
+					title={CURVE_STATUS_HINT[launch.status as CurveStatus]}
+				>
+					{curveStatusLabel(launch.status)}
 				</span>
-			</div>
-		)
-	}
-	// A status this build does not know (the contract and indexer may add states) is not shown as live.
-	if (launch.status !== 'TRADING' && launch.status !== 'STUCK' && launch.status !== 'GRADUATED') {
-		return (
-			<div className="flex justify-center">
-				<span className="font-ps2p w-max rounded-sm bg-white p-1 text-[8px] uppercase text-black">Closed</span>
 			</div>
 		)
 	}

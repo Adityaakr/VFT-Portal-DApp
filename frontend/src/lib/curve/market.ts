@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { HexString } from '@gear-js/api'
 
 import { CURVE } from '@/lib/consts'
+import type { CurveStatus } from './indexer-status'
 import { gql } from '@/components/sections/tokens/curve/curve-tables'
 
 /**
@@ -65,7 +66,8 @@ export const age = (iso: string) => {
 export type BoardRow = {
 	id: string
 	creator: string
-	status: 'TRADING' | 'STUCK' | 'READY' | 'GRADUATING' | 'GRADUATED'
+	/** The board asks for TRADING, STUCK, READY, GRADUATING and GRADUATED only; see indexer-status.ts. */
+	status: CurveStatus
 	v0: string
 	t0: string
 	curveSupply: string
