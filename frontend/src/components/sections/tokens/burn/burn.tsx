@@ -13,7 +13,7 @@ import { Hero404 } from '../../404/hero'
 import { useRouter } from 'next/navigation'
 import { TooltipContainer } from '@/components/ui/tooltip'
 import { Sprite } from '@/components/ui/sprite'
-import { formatUnits, parseUnits } from '@/lib/utils'
+import { formatUnits, safeParseUnits, amountError } from '@/lib/utils'
 
 export interface IToken {
 	admins: HexString[]
@@ -43,7 +43,7 @@ export const BurnCoin = ({ token }: Props) => {
 	const isAdmin = walletAccount?.decodedAddress === token.createdBy
 
 	const value = useMemo(
-		() => parseUnits(inputAmount || '0', decimals),
+		() => safeParseUnits(inputAmount || '0', decimals) ?? BigInt(0),
 		[inputAmount, decimals]
 	)
 
@@ -113,7 +113,8 @@ export const BurnCoin = ({ token }: Props) => {
 									label=""
 									placeholder="Set amount"
 									type="number"
-									onChange={(e) => setInputAmount(e.target.value)}
+									error={amountError(inputAmount, decimals)}
+					onChange={(e) => setInputAmount(e.target.value)}
 									className="w-full"
 									value={inputAmount || ''}
 								/>

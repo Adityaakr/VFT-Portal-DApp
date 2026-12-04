@@ -106,6 +106,27 @@ export const uploadToIpfs = async (files: File[], turnstileToken?: string) => {
 	return result.map((item) => ipfsUri((item as { ipfsHash?: unknown } | null)?.ipfsHash))
 }
 
+const PLAIN_DECIMAL = /^\d+(\.\d*)?$|^\.\d+$/
+
+/**
+ * `parseUnits` for user input, which never throws: undefined for anything that is not a plain
+ * non-negative decimal (`1e5`, `-1`, `0x10`, `1,5`, `.`), so a typo cannot crash a page that
+ * parses while rendering (audit P4C-09).
+ */
+export function safeParseUnits(value: string, decimals: number): bigint | undefined {
+	const v = value.trim()
+	if (!PLAIN_DECIMAL.test(v)) return undefined
+	try {
+		return parseUnits(v, decimals)
+	} catch {
+		return undefined
+	}
+}
+
+/** Message for an amount field, or undefined when it is empty or a plain decimal. */
+export const amountError = (value: string, decimals: number) =>
+	value.trim() && safeParseUnits(value, decimals) === undefined ? 'Enter a plain decimal amount, like 1000 or 0.5' : undefined
+
 export function parseUnits(value: string, decimals: number) {
 	if (!/^(-?)([0-9]*)\.?([0-9]*)$/.test(value))
 		throw new Error(`Number \`${value}\` is not a valid decimal number.`)

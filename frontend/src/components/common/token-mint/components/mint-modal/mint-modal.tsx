@@ -9,7 +9,7 @@ import styles from './mint-modal.module.scss'
 import { Input } from '@/components/ui/input'
 import { useMessages } from '@/lib/sails/use-send-message-ft'
 import { useAuth } from '@/lib/hooks/use-auth'
-import { formatUnits, parseUnits } from '@/lib/utils'
+import { formatUnits, safeParseUnits, amountError } from '@/lib/utils'
 import { useRouter } from 'next/navigation'
 
 type Props = {
@@ -34,7 +34,7 @@ export const MintModal = ({
 	const sendMessage = useMessages()
 
 	const value = useMemo(
-		() => parseUnits(inputAmount || '0', decimals),
+		() => safeParseUnits(inputAmount || '0', decimals) ?? BigInt(0),
 		[decimals, inputAmount]
 	)
 
@@ -104,7 +104,8 @@ export const MintModal = ({
 											label="Amount"
 											placeholder="Set amount"
 											type="number"
-											onChange={(e) => setInputAmount(e.target.value)}
+											error={amountError(inputAmount, decimals)}
+					onChange={(e) => setInputAmount(e.target.value)}
 										/>
 										<div className={styles.available}>
 											Available:

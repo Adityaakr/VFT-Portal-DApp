@@ -4,7 +4,7 @@ import React, { useMemo, useState } from 'react'
 import { HexString, decodeAddress } from '@gear-js/api'
 
 import { Input } from '@/components/ui/input'
-import { isValidHexString, parseUnits } from '@/lib/utils'
+import { isValidHexString, safeParseUnits, amountError } from '@/lib/utils'
 import { useRouter } from 'next/navigation'
 import { useMessages } from '@/lib/sails/use-send-message-ft'
 
@@ -22,7 +22,7 @@ export const SendUser = ({ id, tokenBalance, decimals }: Props) => {
 	const [inputAmount, setInputAmount] = useState('')
 
 	const value = useMemo(
-		() => parseUnits(inputAmount || '0', decimals),
+		() => safeParseUnits(inputAmount || '0', decimals) ?? BigInt(0),
 		[decimals, inputAmount]
 	)
 
@@ -62,6 +62,7 @@ export const SendUser = ({ id, tokenBalance, decimals }: Props) => {
 					label="Amount"
 					placeholder="Set amount"
 					type="number"
+					error={amountError(inputAmount, decimals)}
 					onChange={(e) => setInputAmount(e.target.value)}
 				/>
 			</div>

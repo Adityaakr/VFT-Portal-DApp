@@ -6,7 +6,7 @@ import { HexString, decodeAddress } from '@gear-js/api'
 import { Sprite } from '@/components/ui/sprite'
 import { ScrollArea } from '@/components/common/scroll-area'
 import { Input } from '@/components/ui/input'
-import { isValidHexString, parseUnits } from '@/lib/utils'
+import { isValidHexString, safeParseUnits, amountError } from '@/lib/utils'
 
 import { useRouter } from 'next/navigation'
 import { useAuth } from '@/lib/hooks/use-auth'
@@ -30,7 +30,7 @@ export const SendAdmin = ({ id, tokenBalance, decimals }: Props) => {
 	const [inputAmount, setInputAmount] = useState('')
 
 	const value = useMemo(
-		() => parseUnits(inputAmount || '0', decimals),
+		() => safeParseUnits(inputAmount || '0', decimals) ?? BigInt(0),
 		[inputAmount, decimals]
 	)
 
@@ -134,6 +134,7 @@ export const SendAdmin = ({ id, tokenBalance, decimals }: Props) => {
 					label="Amount"
 					placeholder="Set amount"
 					type="number"
+					error={amountError(inputAmount, decimals)}
 					onChange={(e) => setInputAmount(e.target.value)}
 				/>
 			</div>
