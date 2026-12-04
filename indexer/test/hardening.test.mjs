@@ -89,6 +89,8 @@ const hex = (b) => '0x' + b.toString('hex')
 const launchedPayload = (name, description) => hex(Buffer.concat([
   str('Launchpad'), str('Launched'), bytes32(TOKEN), bytes32(CREATOR), str(name), str('SYM'), Buffer.from([18]), str(description), str('ipfs://x'),
   u(10n ** 12n, 32), u(10n ** 27n, 32), u(800, 32), u(200, 32), u(1000, 16), u(100, 2), u(50, 2), Buffer.alloc(32, 7),
+  // since C-03: vft_code_id, addrs { rivr_factory, wvara, lp_dead, treasury }, graduation fee, creator share, timeout
+  Buffer.alloc(32, 8), Buffer.alloc(32, 9), Buffer.alloc(32, 10), Buffer.alloc(32, 11), Buffer.alloc(32, 12), u(5n * 10n ** 12n, 16), u(5000, 2), u(14400, 4),
 ]))
 
 test('a NUL byte in launched token metadata is stripped before it reaches Postgres', async () => {
@@ -149,6 +151,26 @@ test('graduation: the new step names are stored as they come; removed and unknow
   }))
   assert.equal(lines.error.length, 0)
   assert.match(lines.warn.at(-1), /blocks 1-50: 6 unknown event\(s\) ignored \(launchpad 6\)/)
+})
+
+test('the launchpad admin events (C-03, P2C-13) are skipped as unknown, never fatal', async () => {
+  const s = await mk()
+  const parser = await getLaunchpadEventsParser()
+  const lines = await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, undefined, undefined, parser, lp)
+    const launchedEvent = await p.handleLaunchpadEvent(launchedPayload('N', 'd'), info(1, LP))
+    assert.equal(launchedEvent?.type, 'Launched')
+    assert.equal(launchedEvent.raiseTargetVara, 1000n)
+    for (const payload of [
+      hex(Buffer.concat([str('Launchpad'), str('AdminNominated'), Buffer.from([1]), bytes32(A)])),
+      hex(Buffer.concat([str('Launchpad'), str('AdminNominated'), Buffer.from([0])])),
+      hex(Buffer.concat([str('Launchpad'), str('AdminAccepted'), bytes32(A)])),
+      hex(Buffer.concat([str('Launchpad'), str('BuysPausedSet'), Buffer.from([1])])),
+    ]) assert.equal(await p.handleLaunchpadEvent(payload, info(2, LP)), null)
+    assert.equal(p.logSummary(1, 2), 0)
+  }))
+  assert.equal(lines.error.length, 0)
+  assert.equal((await coinOf(s)).name, 'N')
 })
 
 test('a launchpad event the IDL names but cannot decode is fatal', async () => {
