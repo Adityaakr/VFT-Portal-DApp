@@ -27,11 +27,19 @@ pub struct LaunchpadProgram {
 
 #[sails_rs::program]
 impl LaunchpadProgram {
-    pub fn new(config: Config) -> Self {
+    /// `admin_nominee` lets the deployer nominate the final admin (a multisig) at deployment:
+    /// it takes over with `AcceptAdmin`, without waiting out the admin timelock, and the
+    /// deployer stays admin until then (audit 2026-12-03, M-22, H-03).
+    pub fn new(config: Config, admin_nominee: Option<ActorId>) -> Self {
         service::validate_config(&config);
         let admin = msg::source();
+        if admin_nominee.is_some_and(|n| n.is_zero()) {
+            panic!("ZeroAddress")
+        }
+        let mut state = State::new(config, admin);
+        state.pending_admin = admin_nominee.filter(|n| *n != admin);
         Self {
-            state: Rc::new(RefCell::new(State::new(config, admin))),
+            state: Rc::new(RefCell::new(state)),
         }
     }
 

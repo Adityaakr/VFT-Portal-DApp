@@ -158,8 +158,9 @@ async fn c01_add_liquidity_refuses_a_wvara_shortfall() {
 // ------------------------------------------------------------------------------- C-03
 
 /// C-03: wVARA, the RivrDEX factory, the LP burn address and the token code are fixed at
-/// deployment. The old setters are gone, `SetTreasury` only reaches future launches, every config
-/// change is announced, and `Launched` publishes what the launch is bound to.
+/// deployment. The old setters are gone, a treasury change only reaches future launches, every
+/// config change is announced, and `Launched` publishes what the launch is bound to. (Since the
+/// 2026-12-04 decisions every change also waits out the admin timelock, H-03.)
 #[tokio::test]
 async fn c03_dependencies_are_immutable_and_changes_are_announced() {
     let h = setup().await;
@@ -172,11 +173,14 @@ async fn c03_dependencies_are_immutable_and_changes_are_announced() {
     assert!(call_fails(&h, ADMIN, encode_call("Launchpad", "SetVftCodeId", (CodeId::from([9u8; 32]),))));
 
     // The treasury can still move, for launches created afterwards, and the change is public.
-    let events = call_events(&h, ADMIN, "SetTreasury", (actor(BUYER2),), 0, 1);
+    let events = call_events(&h, ADMIN, "QueueChange", (launchpad_client::AdminChange::Treasury(actor(BUYER2)),), 0, 1);
+    assert!(events.iter().any(|e| matches!(e, LaunchpadEvents::ChangeQueued { .. })), "queueing is announced");
+    h.system().run_to_block(h.system().block_height() + ADMIN_DELAY);
+    let events = call_events(&h, ADMIN, "ApplyChange", (1u64,), 0, 1);
     let config = events
         .into_iter()
         .find_map(|e| match e {
-            LaunchpadEvents::ConfigUpdated { setter, config } if setter == "SetTreasury" => Some(config),
+            LaunchpadEvents::ConfigUpdated { setter, config } if setter == "Treasury" => Some(config),
             _ => None,
         })
         .expect("ConfigUpdated emitted");
@@ -196,7 +200,8 @@ async fn c03_dependencies_are_immutable_and_changes_are_announced() {
     assert_eq!(addrs.treasury, actor(BUYER2));
     assert_eq!(code, h.vft_code);
 
-    for (method, args) in [("SetAdmin", actor(BUYER).encode()), ("SetPausedBuys", true.encode())] {
+    let nominate = launchpad_client::AdminChange::Admin(actor(BUYER));
+    for (method, args) in [("QueueChange", nominate.encode()), ("CancelChange", 2u64.encode()), ("SetPausedBuys", true.encode())] {
         let mut payload = encode_call("Launchpad", method, ());
         payload.extend(args);
         let mid = h.system().get_program(h.launchpad_id).unwrap().send_bytes(ADMIN, payload);
@@ -238,13 +243,13 @@ async fn h03_gas_budgets_have_floors_and_the_floors_work() {
         launchpad_client::GasConfig { gas_for_add_liquidity: MIN_GAS_FOR_ADD_LIQUIDITY - 1, ..floors.clone() },
     ];
     for gas in below {
-        let res = h.svc().set_gas(gas.clone()).with_params(admin).await;
+        let res = h.svc().queue_change(launchpad_client::AdminChange::Gas(gas.clone())).with_params(admin).await;
         assert!(err_text(&res).contains("BadConfig"), "{gas:?} accepted: {}", err_text(&res));
     }
     assert_eq!(h.svc().config().await.unwrap().gas.gas_for_token_ops, gas_config().gas_for_token_ops);
 
     // Everything works at the floors: trade, sell, graduate, claim.
-    h.svc().set_gas(floors).with_params(admin).await.unwrap();
+    h.set_gas(floors).await;
     let token = h.launch("Floor Gas", "FG").await;
     h.buy(token, BUYER2, vara(300)).await;
     let held = vft_balance(h.system(), token, actor(BUYER2));
@@ -594,17 +599,26 @@ async fn p2a02_the_pair_fee_never_comes_out_of_the_reserve() {
 async fn m08_the_reserve_floor_covers_a_spawn() {
     let h = setup().await;
     let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
-    let zero = h.svc().set_limits(vara(1), 0, 1_000, 0).with_params(admin).await;
+    let limits = |min_free_balance| launchpad_client::AdminChange::Limits {
+        min_trade_vara: vara(1),
+        min_free_balance,
+        graduation_timeout_blocks: 1_000,
+        launch_cooldown_blocks: 0,
+    };
+    let zero = h.svc().queue_change(limits(0)).with_params(admin).await;
     assert!(err_text(&zero).contains("reserve floor"), "{}", err_text(&zero));
     let ed = vara(1);
-    h.svc().set_limits(vara(1), ed, 1_000, 0).with_params(admin).await.unwrap();
+    h.admin_change(limits(ed)).await;
     // Launch at the floor until the reserve refuses; every launch has a buyer with escrow.
     let mut launched = 0;
+    // Letters no look-alike rule maps, so every name and symbol has its own key.
+    const ABC: &[u8] = b"cdfghjkpqxyz";
     for i in 0..40u32 {
-        let name = format!("Floor {i}");
+        let tag: String = [ABC[(i / 12) as usize] as char, ABC[(i % 12) as usize] as char].iter().collect();
+        let name = format!("Floor {tag}");
         let res = h
             .svc()
-            .launch(meta(&name, &format!("F{i}")), [i as u8; 32], U256::zero())
+            .launch(meta(&name, &format!("F{}", tag.to_ascii_uppercase())), [i as u8; 32], U256::zero())
             .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(vara(10)))
             .await;
         if err_text(&res).contains("LowReserve") {
@@ -627,14 +641,16 @@ async fn m08_the_reserve_floor_covers_a_spawn() {
 async fn m06_fee_terms_are_capped() {
     let h = setup().await;
     let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    use launchpad_client::AdminChange::{Fees, RaiseTarget};
     for (fee, creator, grad_fee) in [(9_999u16, 0u16, vara(3)), (301, 0, vara(3)), (100, 50, vara(RAISE_VARA) / 4 + 1)] {
-        let res = h.svc().set_fees(fee, creator, grad_fee).with_params(admin).await;
+        let change = Fees { fee_bps: fee, creator_fee_bps: creator, graduation_fee_vara: grad_fee };
+        let res = h.svc().queue_change(change).with_params(admin).await;
         assert!(err_text(&res).contains("BadConfig"), "{fee} bps, graduation fee {grad_fee}: {}", err_text(&res));
     }
-    h.svc().set_fees(300, 100, vara(RAISE_VARA) / 4).with_params(admin).await.unwrap();
-    let raise = h.svc().set_raise_target(vara(RAISE_VARA) * 3).with_params(admin).await;
+    h.set_fees(300, 100, vara(RAISE_VARA) / 4).await;
+    let raise = h.svc().queue_change(RaiseTarget(vara(RAISE_VARA) * 3)).with_params(admin).await;
     assert!(raise.is_ok(), "a larger raise keeps the fee within its cap");
-    let shrink = h.svc().set_raise_target(vara(RAISE_VARA) / 2).with_params(admin).await;
+    let shrink = h.svc().queue_change(RaiseTarget(vara(RAISE_VARA) / 2)).with_params(admin).await;
     assert!(err_text(&shrink).contains("BadConfig"), "a smaller raise cannot lift the fee over its cap");
 }
 
@@ -783,8 +799,7 @@ async fn launch_gas_window(h: &Harness, name: &str, symbol: &str) -> (u64, u64) 
 async fn p2c09_a_launch_never_starves_after_its_spawn_at_a_table_boundary() {
     let h = setup().await;
     let system = h.system();
-    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
-    h.svc().set_launch_policy(5_000, 10_000).with_params(admin).await.unwrap();
+    h.set_launch_policy(5_000, 10_000).await;
     system.mint_to(ADMIN, vara(20_000));
     h.svc().top_up_reserve().with_params(|p| p.with_actor_id(actor(ADMIN)).with_value(vara(5_000))).await.unwrap();
     system.mint_to(CREATOR, vara(50_000));
@@ -888,8 +903,7 @@ async fn p2b11_a_lost_burn_reply_still_records_the_burned_lp() {
 async fn p2c14_the_daily_quota_is_a_sliding_window() {
     let h = setup().await;
     let system = h.system();
-    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
-    h.svc().set_launch_policy(5_000, 3).with_params(admin).await.unwrap();
+    h.set_launch_policy(5_000, 3).await;
     // Three launches just before a day boundary.
     let day = launchpad_app::service::DAY_BLOCKS;
     let boundary = (system.block_height() / day + 1) * day;
@@ -929,12 +943,13 @@ async fn p2a05_quotes_follow_the_entry_points() {
 async fn p2a08_p2c16_config_and_admin_edges() {
     let h = setup().await;
     let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
-    let tiny = h.svc().set_raise_target(vara(99)).with_params(admin).await;
+    use launchpad_client::AdminChange::{Admin, RaiseTarget};
+    let tiny = h.svc().queue_change(RaiseTarget(vara(99))).with_params(admin).await;
     assert!(err_text(&tiny).contains("raise target below the minimum"), "{}", err_text(&tiny));
-    let zero = h.svc().set_admin(ActorId::zero()).with_params(admin).await;
+    let zero = h.svc().queue_change(Admin(ActorId::zero())).with_params(admin).await;
     assert!(err_text(&zero).contains("ZeroAddress"), "{}", err_text(&zero));
-    h.svc().set_admin(actor(BUYER)).with_params(admin).await.unwrap();
-    h.svc().set_admin(actor(ADMIN)).with_params(admin).await.unwrap(); // clears the nomination
+    h.admin_change(Admin(actor(BUYER))).await;
+    h.admin_change(Admin(actor(ADMIN))).await; // clears the nomination
     let accept = h.svc().accept_admin().with_params(|p| p.with_actor_id(actor(BUYER))).await;
     assert!(err_text(&accept).contains("NotPendingAdmin"), "{}", err_text(&accept));
 }

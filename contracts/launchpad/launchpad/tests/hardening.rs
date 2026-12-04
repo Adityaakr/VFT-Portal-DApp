@@ -134,7 +134,7 @@ async fn bounced_payout_to_a_program_is_recredited_and_claimable() {
     let init = proxy.send_bytes(ADMIN, Vec::<u8>::new());
     assert!(system.run_next_block().succeed.contains(&init));
     let treasury = proxy.id();
-    h.svc().set_treasury(treasury).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.admin_change(launchpad_client::AdminChange::Treasury(treasury)).await;
     let token = h.launch("Multisig Fees", "MF").await;
     h.buy(token, BUYER, vara(400)).await;
     let fees = h.info(token).await.protocol_fees;
@@ -162,7 +162,7 @@ async fn bounced_payout_to_a_program_is_recredited_and_claimable() {
     assert_eq!(system.balance_of(treasury), start + fees);
     assert_eq!(h.svc().pending_payout(token, treasury).await.unwrap(), 0);
     assert_eq!(h.liabilities().await, liabilities - fees);
-    h.svc().set_treasury(actor(TREASURY)).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.admin_change(launchpad_client::AdminChange::Treasury(actor(TREASURY))).await;
 }
 
 /// Every setter validates the resulting config, and a live launch keeps the graduation timeout
@@ -172,24 +172,33 @@ async fn admin_setters_are_bounded_and_live_launches_keep_their_timeout() {
     let h = setup().await;
     let mut s = h.svc();
     let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
-    let rejected = [
-        err_text(&s.set_limits(vara(1), vara(5), 0, 0).with_params(admin).await),
-        err_text(&s.set_limits(0, vara(5), 1_000, 0).with_params(admin).await),
-        err_text(&s.set_fees(100, 200, vara(3)).with_params(admin).await),
-        err_text(&s.set_fees(100, 50, 0).with_params(admin).await),
-        err_text(&s.set_raise_target(vara(2)).with_params(admin).await),
-        err_text(&s.set_gas(launchpad_client::GasConfig { gas_for_reply_deposit: 0, ..gas_config() }).with_params(admin).await),
-        err_text(&s.set_gas(launchpad_client::GasConfig { reply_timeout: 0, ..gas_config() }).with_params(admin).await),
-        err_text(&s.set_gas(launchpad_client::GasConfig { gas_for_add_liquidity: 700 * GIGA, ..gas_config() }).with_params(admin).await),
+    use launchpad_client::AdminChange::{Fees, Gas, Limits, RaiseTarget};
+    let limits = |min_trade_vara, graduation_timeout_blocks| Limits {
+        min_trade_vara,
+        min_free_balance: vara(5),
+        graduation_timeout_blocks,
+        launch_cooldown_blocks: 0,
+    };
+    let changes = [
+        limits(vara(1), 0),
+        limits(0, 1_000),
+        Fees { fee_bps: 100, creator_fee_bps: 200, graduation_fee_vara: vara(3) },
+        Fees { fee_bps: 100, creator_fee_bps: 50, graduation_fee_vara: 0 },
+        RaiseTarget(vara(2)),
+        Gas(launchpad_client::GasConfig { gas_for_reply_deposit: 0, ..gas_config() }),
+        Gas(launchpad_client::GasConfig { reply_timeout: 0, ..gas_config() }),
+        Gas(launchpad_client::GasConfig { gas_for_add_liquidity: 700 * GIGA, ..gas_config() }),
     ];
-    for e in &rejected {
+    for change in changes {
+        let e = err_text(&s.queue_change(change).with_params(admin).await);
         assert!(e.contains("BadConfig"), "{e}");
     }
 
     let token = h.launch("Frozen Wait", "FW").await;
+    // A shorter timeout applied after the launch was created does not reach it.
+    h.admin_change(limits(vara(1), 600)).await;
     h.buy(token, BUYER, vara(2_000)).await;
     force_early_failure(&h, token).await;
-    s.set_limits(vara(1), vara(5), 600, 0).with_params(admin).await.unwrap();
     let since = h.info(token).await.failed_since.unwrap();
     h.system().run_to_block(since + 700);
     assert!(unwind_text(&h, token).await.contains("NotUnwindable"), "the launch keeps its 1000 blocks");

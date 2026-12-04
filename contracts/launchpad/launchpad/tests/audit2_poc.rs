@@ -128,7 +128,7 @@ async fn a_ready_launch_cannot_be_unwound_however_long_it_waits() {
 #[tokio::test]
 async fn launches_are_limited_per_day() {
     let h = setup().await;
-    h.svc().set_launch_policy(5_000, 2).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.set_launch_policy(5_000, 2).await;
     h.launch("Day One A", "DA").await;
     h.launch("Day One B", "DB").await;
     let third = h.svc().launch(meta("Day One C", "DC"), [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
@@ -141,7 +141,7 @@ async fn launches_are_limited_per_day() {
 async fn admin_changes_hands_only_when_accepted() {
     let h = setup().await;
     let mut s = h.svc();
-    s.set_admin(actor(BUYER)).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.admin_change(launchpad_client::AdminChange::Admin(actor(BUYER))).await;
     assert_eq!(s.admin().await.unwrap(), actor(ADMIN));
     let stranger = s.accept_admin().with_params(|p| p.with_actor_id(actor(BUYER2))).await;
     assert!(err_text(&stranger).contains("NotPendingAdmin"));
@@ -376,8 +376,8 @@ async fn racing_pair_creation_cannot_orphan_the_listing() {
 #[tokio::test]
 async fn launches_that_cannot_spawn_do_not_use_the_daily_limit() {
     let h = setup().await;
-    h.svc().set_launch_policy(5_000, 3).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
-    h.svc().set_limits(vara(1), vara(5), 1_000, 500).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.set_launch_policy(5_000, 3).await;
+    h.set_limits(vara(1), vara(5), 1_000, 500).await;
     let system = h.system();
     let program = system.get_program(h.launchpad_id).unwrap();
     for i in 0..6 {

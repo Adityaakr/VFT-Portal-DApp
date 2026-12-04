@@ -286,13 +286,15 @@ async fn fb_authorization_and_value_rejection() {
     h.buy(token, BUYER, vara(200)).await;
     let mut s = h.svc();
     let who = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(BUYER));
+    use launchpad_client::AdminChange;
     let results = [
-        ("set_raise_target", err_text(&s.set_raise_target(1).with_params(who).await)),
-        ("set_treasury", err_text(&s.set_treasury(actor(BUYER)).with_params(who).await)),
-        ("set_gas", err_text(&s.set_gas(gas_config()).with_params(who).await)),
-        ("set_fees", err_text(&s.set_fees(100, 50, vara(3)).with_params(who).await)),
-        ("set_limits", err_text(&s.set_limits(0, 0, 0, 0).with_params(who).await)),
-        ("set_admin", err_text(&s.set_admin(actor(BUYER)).with_params(who).await)),
+        ("queue raise target", err_text(&s.queue_change(AdminChange::RaiseTarget(1)).with_params(who).await)),
+        ("queue treasury", err_text(&s.queue_change(AdminChange::Treasury(actor(BUYER))).with_params(who).await)),
+        ("queue gas", err_text(&s.queue_change(AdminChange::Gas(gas_config())).with_params(who).await)),
+        ("queue admin", err_text(&s.queue_change(AdminChange::Admin(actor(BUYER))).with_params(who).await)),
+        ("apply_change", err_text(&s.apply_change(1).with_params(who).await)),
+        ("cancel_change", err_text(&s.cancel_change(1).with_params(who).await)),
+        ("clear_admin_nomination", err_text(&s.clear_admin_nomination().with_params(who).await)),
         ("set_paused_buys", err_text(&s.set_paused_buys(true).with_params(who).await)),
     ];
     for (m, e) in &results {
@@ -336,7 +338,7 @@ async fn fb_authorization_and_value_rejection() {
     s.claim_protocol_fees(token).with_params(who).await.unwrap().unwrap();
     assert!(h.balance(TREASURY) > t_before);
     // admin-only setters do not touch existing launches' frozen terms
-    s.set_fees(300, 0, vara(3)).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.set_fees(300, 0, vara(3)).await;
     assert_eq!(h.info(token).await.fee_bps, 100);
     inv(&h, &[token], &[BUYER], "auth").await;
 }

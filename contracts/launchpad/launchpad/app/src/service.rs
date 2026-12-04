@@ -39,6 +39,11 @@ pub enum Event {
         graduation_fee_vara: u128,
         graduation_creator_share_bps: u16,
         graduation_timeout_blocks: u32,
+        /// Launch fee the creator paid (M-05) and the anti-snipe and creator-cap terms (M-09).
+        launch_fee_vara: u128,
+        snipe_window_blocks: u32,
+        snipe_max_buy_bps: u16,
+        creator_max_bps: u16,
     },
     Bought {
         token: ActorId,
@@ -94,6 +99,19 @@ pub enum Event {
         tokens_in_pool: U256,
         lp_burned: U256,
         roles_renounced: bool,
+        /// The LP token was paused at `BurnLp`: the LP waits in the launchpad for
+        /// `BurnDeferredLp` (P3-04).
+        lp_burn_deferred: bool,
+    },
+    /// `BurnLp` found the pair's LP token paused; graduation went on without the burn (P3-04).
+    LpBurnDeferred {
+        token: ActorId,
+        pair: ActorId,
+    },
+    /// A deferred LP burn reached RivrDEX's dead address.
+    LpBurned {
+        token: ActorId,
+        lp: U256,
     },
     Unwound {
         token: ActorId,
@@ -123,6 +141,18 @@ pub enum Event {
     },
     BuysPausedSet {
         paused: bool,
+    },
+    /// An admin change entered the timelock; it can be applied from block `eta` (H-03).
+    ChangeQueued {
+        id: u64,
+        change: AdminChange,
+        eta: u32,
+    },
+    ChangeCancelled {
+        id: u64,
+    },
+    ChangeApplied {
+        id: u64,
     },
 }
 
@@ -245,9 +275,33 @@ fn revert_trade(st: &mut State, token: ActorId, pending: &PendingTrade) {
     }
 }
 
+/// The per-launch buy caps (audit 2026-12-03, M-09): during the anti-snipe window one buy may
+/// take at most `snipe_max_tokens`, and the creator's wallet may hold at most
+/// `creator_max_tokens` from the curve.
+fn check_buy_caps(launch: &Launch, buyer: ActorId, tokens_out: U256, now: u32) -> Result<(), &'static str> {
+    if now < launch.snipe_until && tokens_out > launch.snipe_max_tokens {
+        return Err("SnipeLimit");
+    }
+    if buyer == launch.creator && launch.creator_bought.saturating_add(tokens_out) > launch.creator_max_tokens {
+        return Err("CreatorCap");
+    }
+    Ok(())
+}
+
+/// Share `bps` of `supply`.
+fn bps_of(supply: U256, bps: u16) -> U256 {
+    supply * U256::from(bps) / U256::from(curve::BPS)
+}
+
 /// Validates a buy without touching state. Callers before an await turn `Err` into a panic
 /// (so attached value returns); callers after an await refund explicitly.
-fn check_buy(st: &State, token: &ActorId, gross: u128, min_tokens_out: U256) -> Result<BuyPlan, &'static str> {
+fn check_buy(
+    st: &State,
+    token: &ActorId,
+    buyer: ActorId,
+    gross: u128,
+    min_tokens_out: U256,
+) -> Result<BuyPlan, &'static str> {
     if st.paused_buys {
         return Err("BuysPaused");
     }
@@ -268,6 +322,7 @@ fn check_buy(st: &State, token: &ActorId, gross: u128, min_tokens_out: U256) -> 
     if plan.tokens_out.is_zero() {
         return Err("ZeroOutput");
     }
+    check_buy_caps(launch, buyer, plan.tokens_out, exec::block_height())?;
     Ok(plan)
 }
 
@@ -323,8 +378,9 @@ fn step_calls(step: GradStep, g: &GasConfig) -> Vec<u64> {
         GradStep::FindOrCreatePair => vec![t, g.gas_for_create_pair, t, t],
         GradStep::ApproveToken | GradStep::ApproveWvara => vec![t],
         GradStep::AddLiquidity => vec![t, t, t, t, t, t, t, t, t, g.gas_for_add_liquidity],
-        GradStep::BurnLp
-        | GradStep::UnlockTransfers
+        // Two reads or a read and the transfer, then the pause check (P3-04).
+        GradStep::BurnLp => vec![t, t, t],
+        GradStep::UnlockTransfers
         | GradStep::RevokeMinter
         | GradStep::RevokeBurner
         | GradStep::RevokeAdmin => vec![t, t],
@@ -381,9 +437,26 @@ pub const MIN_REPLY_DEPOSIT: u64 = 10_000_000_000;
 pub const MIN_GAS_FOR_CREATE_PAIR: u64 = 240_000_000_000;
 pub const MIN_GAS_FOR_ADD_LIQUIDITY: u64 = 140_000_000_000;
 pub const REPLY_TIMEOUT_BLOCKS: core::ops::RangeInclusive<u32> = 10..=1_000;
-/// Gives the keeper time to retry a forced failure before anyone may unwind (about 30 minutes
-/// to 30 days at 3 s blocks).
-pub const GRADUATION_TIMEOUT_BLOCKS: core::ops::RangeInclusive<u32> = 600..=864_000;
+/// Gives the keeper time to retry a forced failure before anyone may unwind (30 minutes to 3 days
+/// at 3 s blocks). Holders can neither sell nor transfer while a graduation waits, so the upper
+/// bound was lowered from 30 days (audit 2026-12-03, P5-13; owners' decision 2026-12-04).
+pub const GRADUATION_TIMEOUT_BLOCKS: core::ops::RangeInclusive<u32> = 600..=86_400;
+/// Blocks an admin change waits between `QueueChange` and `ApplyChange`: 24 hours at 3 s blocks
+/// (audit 2026-12-03, H-03, M-06; owners' decision 2026-12-04). A constant, so no admin call can
+/// shorten it. Pausing buys is not timelocked.
+pub const ADMIN_DELAY_BLOCKS: u32 = DAY_BLOCKS;
+/// Blocks after its eta during which a queued change may still be applied (14 days); after that
+/// it lapses and has to be queued again, so a forgotten change cannot land by surprise.
+pub const ADMIN_GRACE_BLOCKS: u32 = 14 * DAY_BLOCKS;
+/// Most admin changes queued at once.
+pub const MAX_QUEUED_CHANGES: usize = 16;
+/// Highest launch fee a config may set: 100 VARA (M-05).
+pub const MAX_LAUNCH_FEE_VARA: u128 = 100_000_000_000_000;
+/// Longest anti-snipe window: 1 hour at 3 s blocks (M-09).
+pub const MAX_SNIPE_WINDOW_BLOCKS: u32 = 1_200;
+/// Smallest per-buy cap during the anti-snipe window: 0.1 % of the curve supply, so a window
+/// never stops buying altogether.
+pub const MIN_SNIPE_MAX_BUY_BPS: u16 = 10;
 /// Blocks a resume waits, after sending `AddLiquidity`, before it treats wVARA that left the
 /// launchpad without minting liquidity as kept by the pair: the pair's own handler makes up to
 /// three awaited calls, each bounded by its reply timeout (RivrDEX ships 100 blocks; this
@@ -441,6 +514,13 @@ pub fn validate_config(c: &Config) {
     check(c.raise_target_vara >= MIN_RAISE_VARA, "raise target below the minimum");
     check(c.pair_creation_fee_vara > 0, "pair fee");
     check(GRADUATION_TIMEOUT_BLOCKS.contains(&c.graduation_timeout_blocks), "graduation timeout");
+    check(c.launch_fee_vara <= MAX_LAUNCH_FEE_VARA, "launch fee above its cap");
+    check(c.snipe_window_blocks <= MAX_SNIPE_WINDOW_BLOCKS, "anti-snipe window");
+    check(
+        (MIN_SNIPE_MAX_BUY_BPS..=curve::BPS as u16).contains(&c.snipe_max_buy_bps),
+        "anti-snipe buy cap",
+    );
+    check(c.creator_max_bps as u128 <= curve::BPS, "creator cap");
     let a = &c.addrs;
     check(
         ![a.rivr_factory, a.wvara, a.lp_dead, a.treasury].iter().any(|x| x.is_zero()),
@@ -473,6 +553,52 @@ pub fn validate_config(c: &Config) {
         .is_some()
     });
     check(ok, "curve");
+}
+
+/// Writes a config change into `c` (an `AdminChange::Admin` changes nothing here).
+fn apply_to_config(c: &mut Config, change: &AdminChange) {
+    match change.clone() {
+        AdminChange::RaiseTarget(raise_target_vara) => c.raise_target_vara = raise_target_vara,
+        AdminChange::Treasury(treasury) => c.addrs.treasury = treasury,
+        AdminChange::Gas(gas) => c.gas = gas,
+        AdminChange::Fees { fee_bps, creator_fee_bps, graduation_fee_vara } => {
+            c.fee_bps = fee_bps;
+            c.creator_fee_bps = creator_fee_bps;
+            c.graduation_fee_vara = graduation_fee_vara;
+        }
+        AdminChange::Limits { min_trade_vara, min_free_balance, graduation_timeout_blocks, launch_cooldown_blocks } => {
+            c.min_trade_vara = min_trade_vara;
+            c.min_free_balance = min_free_balance;
+            c.graduation_timeout_blocks = graduation_timeout_blocks;
+            c.launch_cooldown_blocks = launch_cooldown_blocks;
+        }
+        AdminChange::LaunchPolicy { graduation_creator_share_bps, max_launches_per_day } => {
+            c.graduation_creator_share_bps = graduation_creator_share_bps;
+            c.max_launches_per_day = max_launches_per_day;
+        }
+        AdminChange::LaunchFee(launch_fee_vara) => c.launch_fee_vara = launch_fee_vara,
+        AdminChange::AntiSnipe { snipe_window_blocks, snipe_max_buy_bps, creator_max_bps } => {
+            c.snipe_window_blocks = snipe_window_blocks;
+            c.snipe_max_buy_bps = snipe_max_buy_bps;
+            c.creator_max_bps = creator_max_bps;
+        }
+        AdminChange::Admin(_) => {}
+    }
+}
+
+/// The `setter` name `ConfigUpdated` carries for a change.
+fn change_name(change: &AdminChange) -> &'static str {
+    match change {
+        AdminChange::RaiseTarget(_) => "RaiseTarget",
+        AdminChange::Treasury(_) => "Treasury",
+        AdminChange::Gas(_) => "Gas",
+        AdminChange::Fees { .. } => "Fees",
+        AdminChange::Limits { .. } => "Limits",
+        AdminChange::LaunchPolicy { .. } => "LaunchPolicy",
+        AdminChange::LaunchFee(_) => "LaunchFee",
+        AdminChange::AntiSnipe { .. } => "AntiSnipe",
+        AdminChange::Admin(_) => "Admin",
+    }
 }
 
 /// First block at which a message making `calls` awaited calls can no longer be running: each
@@ -572,7 +698,8 @@ impl<'a> LaunchpadService<'a> {
     // ------------------------------------------------------------------ launch
 
     /// Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
-    /// curve. Any attached value is the creator's first buy (the voucher only covers gas).
+    /// curve. The attached value pays the launch fee (`Config::launch_fee_vara`, M-05); anything
+    /// above it is the creator's first buy (the voucher only covers gas).
     #[export]
     pub async fn launch(
         &mut self,
@@ -582,7 +709,10 @@ impl<'a> LaunchpadService<'a> {
     ) -> Result<ActorId, LaunchpadError> {
         let creator = msg::source();
         let value = msg::value();
-        let (payload, gas, config, name_key, symbol_key) = self.with_state_mut(|st| {
+        let (payload, gas, config, name_key, symbol_key, fee, buy_value) = self.with_state_mut(|st| {
+            // Every launch pays the fee (M-05); the rest of the value is the first buy.
+            let fee = st.config.launch_fee_vara;
+            let buy_value = value.checked_sub(fee).unwrap_or_else(|| panic!("LaunchFeeRequired"));
             // Names, symbols, links and the description are shown on every token page and stored
             // by the indexer: only plain text, unique up to look-alikes (M-07, P2C-07, P2C-11/12).
             if !name_ok(&meta.name) {
@@ -628,11 +758,11 @@ impl<'a> LaunchpadService<'a> {
             }
             st.recent_launches.push_back(now);
             st.last_launch_by_creator.insert(creator, now);
-            if value != 0 {
+            if buy_value != 0 {
                 if st.paused_buys {
                     panic!("BuysPaused")
                 }
-                if value < st.config.min_trade_vara {
+                if buy_value < st.config.min_trade_vara {
                     panic!("BelowMinTrade")
                 }
             }
@@ -642,14 +772,24 @@ impl<'a> LaunchpadService<'a> {
             if free < st.config.min_free_balance {
                 panic!("LowReserve")
             }
-            if value != 0 {
+            if buy_value != 0 {
                 // The curve of a fresh launch is fully determined by config, so the first buy can
                 // be quoted before the spawn await; a later mismatch is refunded, never trapped.
                 let (params, _, _) = curve_params_for(&st.config);
-                let split = curve::split_fee(value, st.config.fee_bps, st.config.creator_fee_bps);
+                let split = curve::split_fee(buy_value, st.config.fee_bps, st.config.creator_fee_bps);
                 let out = curve::buy_tokens_out(params.v0, params.t0, U256::from(split.net));
                 if out < first_buy_min_tokens_out || out.is_zero() {
                     panic!("Slippage")
+                }
+                // The first buy is the creator's, inside the anti-snipe window (M-09). A buy past
+                // the end of the curve takes the whole curve and has the rest refunded.
+                let c = &st.config;
+                let out = out.min(c.curve_supply);
+                if c.snipe_window_blocks > 0 && out > bps_of(c.curve_supply, c.snipe_max_buy_bps) {
+                    panic!("SnipeLimit")
+                }
+                if out > bps_of(c.curve_supply, c.creator_max_bps) {
+                    panic!("CreatorCap")
                 }
             }
             st.names.insert(name_key.clone());
@@ -682,6 +822,8 @@ impl<'a> LaunchpadService<'a> {
                 st.config.clone(),
                 name_key,
                 symbol_key,
+                fee,
+                buy_value,
             )
         });
 
@@ -739,6 +881,7 @@ impl<'a> LaunchpadService<'a> {
         };
 
         let (params, pool_vara_target, pool_tokens) = curve_params_for(&config);
+        let created_at = exec::block_height();
         self.with_state_mut(|st| {
             let launch = Launch {
                 token,
@@ -759,7 +902,6 @@ impl<'a> LaunchpadService<'a> {
                 graduation_fee: config.graduation_fee_vara,
                 pair_creation_fee: config.pair_creation_fee_vara,
                 creator_fees: 0,
-                protocol_fees: 0,
                 trade_seq: 0,
                 busy: None,
                 lock: false,
@@ -774,7 +916,7 @@ impl<'a> LaunchpadService<'a> {
                 deposit_sent_at: 0,
                 lp_burned: U256::zero(),
                 roles_renounced: false,
-                created_at: exec::block_height(),
+                created_at,
                 ready_at: 0,
                 fail_reason: String::new(),
                 fail_retryable: false,
@@ -785,9 +927,18 @@ impl<'a> LaunchpadService<'a> {
                 fee_bps: config.fee_bps,
                 creator_fee_bps: config.creator_fee_bps,
                 graduation_creator_share_bps: config.graduation_creator_share_bps,
+                launch_fee: fee,
+                snipe_until: created_at.saturating_add(config.snipe_window_blocks),
+                snipe_max_tokens: bps_of(config.curve_supply, config.snipe_max_buy_bps),
+                creator_max_tokens: bps_of(config.curve_supply, config.creator_max_bps),
+                creator_bought: U256::zero(),
+                lp_burn_deferred: false,
+                // The launch fee is the treasury's from here on (M-05).
+                protocol_fees: fee,
             };
             st.launches.insert(token, launch);
             st.launch_order.push(token);
+            st.owe(fee);
         });
         self.emit_event(Event::Launched {
             token,
@@ -810,19 +961,23 @@ impl<'a> LaunchpadService<'a> {
             graduation_fee_vara: config.graduation_fee_vara,
             graduation_creator_share_bps: config.graduation_creator_share_bps,
             graduation_timeout_blocks: config.graduation_timeout_blocks,
+            launch_fee_vara: fee,
+            snipe_window_blocks: config.snipe_window_blocks,
+            snipe_max_buy_bps: config.snipe_max_buy_bps,
+            creator_max_bps: config.creator_max_bps,
         })
         .expect("event");
 
-        if value > 0 {
+        if buy_value > 0 {
             // The first buy runs through the same path as any other buy. Nothing may panic
             // after the spawn await, so a failed check or transfer refunds the creator and
             // leaves the launch open.
-            match self.with_state(|st| check_buy(st, &token, value, first_buy_min_tokens_out)) {
+            match self.with_state(|st| check_buy(st, &token, creator, buy_value, first_buy_min_tokens_out)) {
                 Ok(plan) => {
                     let _ = self.run_buy(token, creator, plan).await;
                 }
                 Err(reason) => {
-                    self.pay(token, creator, value);
+                    self.pay(token, creator, buy_value);
                     return Err(LaunchpadError::FirstBuySkipped(String::from(reason)));
                 }
             }
@@ -845,7 +1000,7 @@ impl<'a> LaunchpadService<'a> {
         let buyer = msg::source();
         let gross = msg::value();
         let plan = self
-            .with_state(|st| check_buy(st, &token, gross, min_tokens_out))
+            .with_state(|st| check_buy(st, &token, buyer, gross, min_tokens_out))
             .unwrap_or_else(|reason| panic!("{reason}"));
         self.run_buy(token, buyer, plan).await
     }
@@ -1108,6 +1263,7 @@ impl<'a> LaunchpadService<'a> {
                         tokens_in_pool: launch.pool_tokens,
                         lp_burned: launch.lp_burned,
                         roles_renounced: launch.roles_renounced,
+                        lp_burn_deferred: launch.lp_burn_deferred,
                     })
                     .expect("event");
                 }
@@ -1225,6 +1381,47 @@ impl<'a> LaunchpadService<'a> {
         Ok(())
     }
 
+    /// Finishes an LP burn that `BurnLp` deferred because the pair's LP token was paused
+    /// (P3-04): sends the launchpad's LP for this launch to RivrDEX's dead address. Anyone may
+    /// call it; it fails, changing nothing, while the LP token is still paused.
+    #[export]
+    pub async fn burn_deferred_lp(&mut self, token: ActorId) -> Result<U256, LaunchpadError> {
+        ensure_no_value();
+        let gas = self.gas();
+        let launch = self.with_state_mut(|st| {
+            let now = exec::block_height();
+            let launch = st.launch_mut(&token);
+            if !launch.lp_burn_deferred {
+                panic!("NoDeferredBurn")
+            }
+            if launch.lock_held(now) {
+                panic!("GraduationInProgress")
+            }
+            launch.take_lock(msg::id(), lock_deadline(now, 3, &gas));
+            launch.clone()
+        });
+        let owner = msg::id();
+        self.on_trap(move |st| st.release_launch_lock(token, owner));
+        let lp_before = launch.lp_burned;
+        let result = self.burn_lp(&launch, exec::program_id(), &gas).await;
+        let owned = self.with_state_mut(|st| {
+            let owned = st.launch(&token).owns_lock(owner);
+            st.release_launch_lock(token, owner);
+            owned
+        });
+        let result = if owned { result } else { Err(CallError::LockLost) };
+        if let Err(err) = result {
+            return Err(LaunchpadError::GraduationFailed { step: GradStep::BurnLp, reason: fail_reason(&err), retryable: true });
+        }
+        let lp = self.with_state_mut(|st| {
+            let l = st.launch_mut(&token);
+            l.lp_burn_deferred = false;
+            l.lp_burned.saturating_sub(lp_before)
+        });
+        self.emit_event(Event::LpBurned { token, lp }).expect("event");
+        Ok(lp)
+    }
+
     // ------------------------------------------------------------------ claims
 
     /// Pays the creator in the reply itself, which reaches a program caller too.
@@ -1330,9 +1527,13 @@ impl<'a> LaunchpadService<'a> {
     pub fn quote_buy(&self, token: ActorId, vara_in: u128) -> Quote {
         self.with_state(|st| {
             let launch = st.launch(&token);
-            // Nothing for a buy `buy` would refuse (P2A-05).
+            // Nothing for a buy `buy` would refuse (P2A-05), including one above the anti-snipe
+            // cap (M-09). The creator cap depends on the buyer and is not applied here.
             let refused = st.paused_buys || launch.state != LaunchState::Trading || vara_in < st.config.min_trade_vara;
-            let plan = plan_buy(launch, if refused { 0 } else { vara_in });
+            let mut plan = plan_buy(launch, if refused { 0 } else { vara_in });
+            if check_buy_caps(launch, ActorId::zero(), plan.tokens_out, exec::block_height()).is_err() {
+                plan = plan_buy(launch, 0);
+            }
             let vs = launch.virtual_vara + U256::from(plan.split.net);
             let vt = launch.virtual_tokens - plan.tokens_out;
             Quote {
@@ -1439,7 +1640,7 @@ impl<'a> LaunchpadService<'a> {
     // ------------------------------------------------------------------ admin
 
     /// Applies `change` to a copy of the config and stores it only if it validates. The program
-    /// addresses and the token code are constructor-only: no setter may change them (C-03).
+    /// addresses and the token code are constructor-only: no change may touch them (C-03).
     fn update_config(&mut self, setter: &str, change: impl FnOnce(&mut Config)) {
         let mut config = self.with_state(|st| st.config.clone());
         let frozen = |c: &Config| (c.vft_code_id, c.addrs.rivr_factory, c.addrs.wvara, c.addrs.lp_dead);
@@ -1453,99 +1654,131 @@ impl<'a> LaunchpadService<'a> {
         self.emit_event(Event::ConfigUpdated { setter: String::from(setter), config }).expect("event");
     }
 
+    /// Puts an admin change in the timelock: it can be applied `ADMIN_DELAY_BLOCKS` (24 hours)
+    /// from now, by the admin, and lapses `ADMIN_GRACE_BLOCKS` after that. Every queued change is
+    /// public (`ChangeQueued`, `QueuedChanges`), so users see a fee, gas, limit or admin change a
+    /// day before it can take effect (audit 2026-12-03, H-03, M-06; owners' decision 2026-12-04).
+    /// A change that would not validate against the current configuration is refused here;
+    /// `ApplyChange` validates again against the configuration it then meets.
     #[export]
-    pub fn set_raise_target(&mut self, raise_target_vara: u128) {
+    pub fn queue_change(&mut self, change: AdminChange) -> u64 {
         ensure_no_value();
         self.ensure_admin();
-        self.update_config("SetRaiseTarget", |c| c.raise_target_vara = raise_target_vara);
-    }
-
-    /// Treasury of launches created from now on; live launches keep the one frozen at creation.
-    /// wVARA, the RivrDEX factory, the LP burn address and the token code cannot be changed after
-    /// deployment: new dependencies need a new launchpad (audit 2026-12-03, C-03).
-    #[export]
-    pub fn set_treasury(&mut self, treasury: ActorId) {
-        ensure_no_value();
-        self.ensure_admin();
-        self.update_config("SetTreasury", |c| c.addrs.treasury = treasury);
-    }
-
-    #[export]
-    pub fn set_gas(&mut self, gas: GasConfig) {
-        ensure_no_value();
-        self.ensure_admin();
-        self.update_config("SetGas", |c| c.gas = gas);
-    }
-
-    #[export]
-    pub fn set_fees(&mut self, fee_bps: u16, creator_fee_bps: u16, graduation_fee_vara: u128) {
-        ensure_no_value();
-        self.ensure_admin();
-        self.update_config("SetFees", |c| {
-            c.fee_bps = fee_bps;
-            c.creator_fee_bps = creator_fee_bps;
-            c.graduation_fee_vara = graduation_fee_vara;
-        });
-    }
-
-    #[export]
-    pub fn set_limits(
-        &mut self,
-        min_trade_vara: u128,
-        min_free_balance: u128,
-        graduation_timeout_blocks: u32,
-        launch_cooldown_blocks: u32,
-    ) {
-        ensure_no_value();
-        self.ensure_admin();
-        self.update_config("SetLimits", |c| {
-            c.min_trade_vara = min_trade_vara;
-            c.min_free_balance = min_free_balance;
-            c.graduation_timeout_blocks = graduation_timeout_blocks;
-            c.launch_cooldown_blocks = launch_cooldown_blocks;
-        });
-    }
-
-    #[export]
-    pub fn set_launch_policy(&mut self, graduation_creator_share_bps: u16, max_launches_per_day: u32) {
-        ensure_no_value();
-        self.ensure_admin();
-        self.update_config("SetLaunchPolicy", |c| {
-            c.graduation_creator_share_bps = graduation_creator_share_bps;
-            c.max_launches_per_day = max_launches_per_day;
-        });
-    }
-
-    /// Names the next admin. Nothing changes until that account calls `accept_admin`, so a
-    /// mistyped address cannot lock the admin out.
-    /// Nominating the zero address is refused; nominating the current admin clears a pending
-    /// nomination (P2C-16).
-    #[export]
-    pub fn set_admin(&mut self, admin: ActorId) {
-        ensure_no_value();
-        self.ensure_admin();
-        if admin.is_zero() {
-            panic!("ZeroAddress")
+        match &change {
+            AdminChange::Admin(admin) if admin.is_zero() => panic!("ZeroAddress"),
+            AdminChange::Admin(_) => {}
+            config_change => {
+                let mut config = self.with_state(|st| st.config.clone());
+                apply_to_config(&mut config, config_change);
+                validate_config(&config);
+            }
         }
-        let nominee = (admin != msg::source()).then_some(admin);
-        self.with_state_mut(|st| st.pending_admin = nominee);
-        self.emit_event(Event::AdminNominated { admin: nominee }).expect("event");
+        let now = exec::block_height();
+        let queued = self.with_state_mut(|st| {
+            st.queued_changes.retain(|q| now < q.expires_at);
+            if st.queued_changes.len() >= MAX_QUEUED_CHANGES {
+                panic!("TooManyQueuedChanges")
+            }
+            let eta = now.saturating_add(ADMIN_DELAY_BLOCKS);
+            let queued = QueuedChange {
+                id: st.next_change_id,
+                change,
+                eta,
+                expires_at: eta.saturating_add(ADMIN_GRACE_BLOCKS),
+            };
+            st.next_change_id += 1;
+            st.queued_changes.push(queued.clone());
+            queued
+        });
+        self.emit_event(Event::ChangeQueued { id: queued.id, change: queued.change, eta: queued.eta })
+            .expect("event");
+        queued.id
     }
 
+    /// Applies a queued change once its timelock has passed. Admin only. A config change is
+    /// validated again and announced with `ConfigUpdated`; an admin change nominates the new
+    /// admin (`AdminNominated`), who takes over with `AcceptAdmin`.
+    #[export]
+    pub fn apply_change(&mut self, id: u64) {
+        ensure_no_value();
+        self.ensure_admin();
+        let now = exec::block_height();
+        let queued = self.with_state_mut(|st| {
+            let at = st.queued_changes.iter().position(|q| q.id == id).unwrap_or_else(|| panic!("ChangeNotFound"));
+            let q = &st.queued_changes[at];
+            if now < q.eta {
+                panic!("ChangeNotReady")
+            }
+            if now >= q.expires_at {
+                panic!("ChangeExpired")
+            }
+            st.queued_changes.remove(at)
+        });
+        match queued.change {
+            AdminChange::Admin(admin) => {
+                let nominee = self.with_state_mut(|st| {
+                    let nominee = (admin != st.admin).then_some(admin);
+                    st.pending_admin = nominee;
+                    nominee
+                });
+                self.emit_event(Event::AdminNominated { admin: nominee }).expect("event");
+            }
+            change => self.update_config(change_name(&change), |c| apply_to_config(c, &change)),
+        }
+        self.emit_event(Event::ChangeApplied { id }).expect("event");
+    }
+
+    /// Drops a queued change before it is applied. Admin only.
+    #[export]
+    pub fn cancel_change(&mut self, id: u64) {
+        ensure_no_value();
+        self.ensure_admin();
+        self.with_state_mut(|st| {
+            let at = st.queued_changes.iter().position(|q| q.id == id).unwrap_or_else(|| panic!("ChangeNotFound"));
+            st.queued_changes.remove(at);
+        });
+        self.emit_event(Event::ChangeCancelled { id }).expect("event");
+    }
+
+    /// Withdraws a pending admin nomination at once: it only takes power away, so it needs no
+    /// timelock.
+    #[export]
+    pub fn clear_admin_nomination(&mut self) {
+        ensure_no_value();
+        self.ensure_admin();
+        self.with_state_mut(|st| st.pending_admin = None);
+        self.emit_event(Event::AdminNominated { admin: None }).expect("event");
+    }
+
+    /// Changes waiting out the timelock, oldest first (lapsed ones included until the next
+    /// `QueueChange` prunes them).
+    #[export]
+    pub fn queued_changes(&self) -> Vec<QueuedChange> {
+        self.with_state(|st| st.queued_changes.clone())
+    }
+
+    /// The nominee takes over as admin. Changes the previous admin queued are dropped, so the new
+    /// admin starts from an empty timelock.
     #[export]
     pub fn accept_admin(&mut self) {
         ensure_no_value();
         let admin = msg::source();
-        self.with_state_mut(|st| {
+        let dropped = self.with_state_mut(|st| {
             if st.pending_admin != Some(admin) {
                 panic!("NotPendingAdmin")
             }
             st.admin = admin;
             st.pending_admin = None;
+            core::mem::take(&mut st.queued_changes)
         });
+        for q in dropped {
+            self.emit_event(Event::ChangeCancelled { id: q.id }).expect("event");
+        }
         self.emit_event(Event::AdminAccepted { admin }).expect("event");
     }
 
+    /// Pauses or resumes buys (and first buys at launch). Not timelocked: an emergency pause, and
+    /// the resume after it, apply at once (H-03). Sells, graduation, unwinds and claims never stop.
     #[export]
     pub fn set_paused_buys(&mut self, paused: bool) {
         ensure_no_value();
@@ -1623,6 +1856,12 @@ impl<'a> LaunchpadService<'a> {
             launch.creator_fees += pending.fee_creator;
             launch.protocol_fees += pending.fee_protocol;
             launch.busy = None;
+            if pending.trader == launch.creator {
+                launch.creator_bought = match pending.side {
+                    Side::Buy => launch.creator_bought.saturating_add(pending.tokens),
+                    Side::Sell => launch.creator_bought.saturating_sub(pending.tokens),
+                };
+            }
             let completed = pending.side == Side::Buy && launch.real_remaining.is_zero();
             let mut ready_event = None;
             if completed {
@@ -1950,7 +2189,25 @@ impl<'a> LaunchpadService<'a> {
         });
     }
 
+    /// Sends our LP to RivrDEX's dead address. If the pair's LP token is paused (only RivrDEX's
+    /// admin can pause it), the burn is deferred instead of blocking the listing: the LP stays in
+    /// the launchpad, which has no way to move it anywhere but the dead address, and anyone may
+    /// finish the burn with `BurnDeferredLp` once the token is resumed (audit 2026-12-03, P3-04;
+    /// owners' decision 2026-12-04). The same admin key can already take the pool (C-02).
     async fn step_burn_lp(&mut self, launch: &Launch, me: ActorId, gas: &GasConfig) -> Result<(), CallError> {
+        let Err(err) = self.burn_lp(launch, me, gas).await else {
+            return Ok(());
+        };
+        if wire::vft_is_paused(launch.pair, gas).await != Ok(true) {
+            return Err(err);
+        }
+        self.guard(&launch.token)?;
+        self.with_state_mut(|st| st.launch_mut(&launch.token).lp_burn_deferred = true);
+        self.emit_event(Event::LpBurnDeferred { token: launch.token, pair: launch.pair }).expect("event");
+        Ok(())
+    }
+
+    async fn burn_lp(&mut self, launch: &Launch, me: ActorId, gas: &GasConfig) -> Result<(), CallError> {
         let lp = wire::vft_balance_of(launch.pair, me, gas).await?;
         if lp.is_zero() {
             // Liquidity was verified in the previous step, so no LP means it already went out.

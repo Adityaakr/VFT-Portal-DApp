@@ -5,7 +5,7 @@
 
 use launchpad_app::wire::{decode_reply, encode_call};
 use launchpad_client::{
-    launchpad::Launchpad as LaunchpadService, Addrs, Config, GasConfig, Launchpad as _,
+    launchpad::Launchpad as LaunchpadService, AdminChange, Addrs, Config, GasConfig, Launchpad as _,
     LaunchpadCtors as _, LaunchpadProgram, TokenMeta,
 };
 use sails_rs::{
@@ -158,9 +158,17 @@ pub fn config(vft_code: CodeId, factory: ActorId, wvara: ActorId) -> Config {
         launch_cooldown_blocks: 0,
         graduation_creator_share_bps: 5_000,
         max_launches_per_day: 1_000,
+        // Off unless a test turns them on (M-05, M-09).
+        launch_fee_vara: 0,
+        snipe_window_blocks: 0,
+        snipe_max_buy_bps: 10_000,
+        creator_max_bps: 10_000,
         gas: gas_config(),
     }
 }
+
+/// Blocks an admin change waits in the timelock (H-03).
+pub const ADMIN_DELAY: u32 = launchpad_app::service::ADMIN_DELAY_BLOCKS;
 
 pub fn meta(name: &str, symbol: &str) -> TokenMeta {
     TokenMeta {
@@ -189,6 +197,11 @@ pub async fn setup() -> Harness {
 /// `setup` with a change to the constructor config (the program addresses and the token code
 /// can only be set there).
 pub async fn setup_with(edit: impl FnOnce(&mut Config)) -> Harness {
+    setup_full(edit, None).await
+}
+
+/// `setup_with`, and the constructor's `admin_nominee` (M-22, H-03).
+pub async fn setup_full(edit: impl FnOnce(&mut Config), admin_nominee: Option<ActorId>) -> Harness {
     let system = System::new();
     system.init_logger_with_default_filter("gwasm=debug,gtest=info,sails_rs=debug");
     for user in [ADMIN, CREATOR, BUYER, BUYER2, KEEPER] {
@@ -241,11 +254,14 @@ pub async fn setup_with(edit: impl FnOnce(&mut Config)) -> Harness {
     let env = GtestEnv::new(system, actor(ADMIN));
     let launchpad = env
         .deploy::<LaunchpadProgram>(launchpad_code, b"launchpad".to_vec())
-        .new({
-            let mut cfg = config(vft_code, factory_id, wvara_id);
-            edit(&mut cfg);
-            cfg
-        })
+        .new(
+            {
+                let mut cfg = config(vft_code, factory_id, wvara_id);
+                edit(&mut cfg);
+                cfg
+            },
+            admin_nominee,
+        )
         .await
         .expect("launchpad deploys");
     let launchpad_id = launchpad.id();
@@ -276,6 +292,13 @@ impl Harness {
     /// fails, as on mainnet when the bridge pauser pauses wVARA (audit 2026-12-03, H-04). Tests use
     /// it to make a graduation step fail for real: gas budgets below the measured floors are
     /// refused (H-03) and a starved `Graduate` records no failure (H-01).
+    /// Pauses or resumes the LP token of a RivrDEX pair, as RivrDEX's admin (the factory's
+    /// admin, `ADMIN` here) can on mainnet (audit 2026-12-03, P3-04).
+    pub fn set_lp_paused(&self, pair: ActorId, paused: bool) {
+        let method = if paused { "Pause" } else { "Resume" };
+        call_raw(self.system(), pair, ADMIN, encode_call("Vft", method, ()), 0);
+    }
+
     pub fn set_wvara_paused(&self, paused: bool) {
         let method = if paused { "Pause" } else { "Resume" };
         call_raw(self.system(), self.wvara, ADMIN, encode_call("VftAdmin", method, ()), 0);
@@ -348,12 +371,37 @@ pub fn err_text<T: core::fmt::Debug>(res: &Result<T, impl core::fmt::Debug>) -> 
 }
 
 impl Harness {
+    /// Queues an admin change, waits out the timelock and applies it (H-03).
+    pub async fn admin_change(&self, change: AdminChange) {
+        let admin = |p: GtestParams| p.with_actor_id(actor(ADMIN));
+        let id = self.svc().queue_change(change).with_params(admin).await.expect("queue_change");
+        self.system().run_to_block(self.system().block_height() + ADMIN_DELAY);
+        self.svc().apply_change(id).with_params(admin).await.expect("apply_change");
+    }
+
+    /// `admin_change` sent by `who` (after a handover).
+    pub async fn admin_change_as(&self, who: u64, change: AdminChange) {
+        let by = |p: GtestParams| p.with_actor_id(actor(who));
+        let id = self.svc().queue_change(change).with_params(by).await.expect("queue_change");
+        self.system().run_to_block(self.system().block_height() + ADMIN_DELAY);
+        self.svc().apply_change(id).with_params(by).await.expect("apply_change");
+    }
+
     pub async fn set_gas(&self, gas: GasConfig) {
-        self.svc()
-            .set_gas(gas)
-            .with_params(|p| p.with_actor_id(actor(ADMIN)))
-            .await
-            .expect("set_gas");
+        self.admin_change(AdminChange::Gas(gas)).await;
+    }
+
+    pub async fn set_limits(&self, min_trade_vara: u128, min_free_balance: u128, graduation_timeout_blocks: u32, launch_cooldown_blocks: u32) {
+        self.admin_change(AdminChange::Limits { min_trade_vara, min_free_balance, graduation_timeout_blocks, launch_cooldown_blocks })
+            .await;
+    }
+
+    pub async fn set_fees(&self, fee_bps: u16, creator_fee_bps: u16, graduation_fee_vara: u128) {
+        self.admin_change(AdminChange::Fees { fee_bps, creator_fee_bps, graduation_fee_vara }).await;
+    }
+
+    pub async fn set_launch_policy(&self, graduation_creator_share_bps: u16, max_launches_per_day: u32) {
+        self.admin_change(AdminChange::LaunchPolicy { graduation_creator_share_bps, max_launches_per_day }).await;
     }
 
     pub fn program_balance(&self) -> u128 {

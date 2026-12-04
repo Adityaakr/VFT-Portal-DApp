@@ -58,10 +58,55 @@ pub struct Config {
     /// Share of the graduation fee (after the pair fee) paid to the creator when the token
     /// lists, in basis points; the rest goes to the treasury. Frozen per launch.
     pub graduation_creator_share_bps: u16,
-    /// Launches the program accepts per day (28 800 blocks). Launching is free, so this is what
+    /// Launches the program accepts per day (28 800 blocks). With the launch fee, this is what
     /// bounds how fast the reserve and the launch cap can be used up.
     pub max_launches_per_day: u32,
+    /// VARA a creator pays with `Launch`, on top of any first buy, so spam launches cost
+    /// something (audit 2026-12-03, M-05). Booked to the launch's protocol fees (the treasury).
+    /// At most `MAX_LAUNCH_FEE_VARA`; frozen per launch.
+    pub launch_fee_vara: u128,
+    /// Blocks after a launch during which one buy may take at most `snipe_max_buy_bps` of the
+    /// curve supply (audit 2026-12-03, M-09). Zero turns the window off. Frozen per launch.
+    pub snipe_window_blocks: u32,
+    /// Most tokens one buy may take during the anti-snipe window, in basis points of the curve
+    /// supply. Frozen per launch.
+    pub snipe_max_buy_bps: u16,
+    /// Most tokens the creator's own wallet may hold from the curve, in basis points of the curve
+    /// supply (M-09). Frozen per launch. Other wallets of the creator are not covered.
+    pub creator_max_bps: u16,
     pub gas: GasConfig,
+}
+
+/// An admin change waiting out the timelock (audit 2026-12-03, H-03, M-06; owners' decision of
+/// 2026-12-04). Pausing buys is not one: it applies at once.
+#[derive(Debug, Clone, Encode, Decode, TypeInfo)]
+pub enum AdminChange {
+    RaiseTarget(u128),
+    /// Treasury of launches created after the change; live launches keep theirs.
+    Treasury(ActorId),
+    Gas(GasConfig),
+    Fees { fee_bps: u16, creator_fee_bps: u16, graduation_fee_vara: u128 },
+    Limits {
+        min_trade_vara: u128,
+        min_free_balance: u128,
+        graduation_timeout_blocks: u32,
+        launch_cooldown_blocks: u32,
+    },
+    LaunchPolicy { graduation_creator_share_bps: u16, max_launches_per_day: u32 },
+    LaunchFee(u128),
+    AntiSnipe { snipe_window_blocks: u32, snipe_max_buy_bps: u16, creator_max_bps: u16 },
+    /// Nominates the next admin; it takes over when it calls `AcceptAdmin`.
+    Admin(ActorId),
+}
+
+#[derive(Debug, Clone, Encode, Decode, TypeInfo)]
+pub struct QueuedChange {
+    pub id: u64,
+    pub change: AdminChange,
+    /// First block at which the admin may apply it.
+    pub eta: u32,
+    /// First block at which it can no longer be applied (it must be queued again).
+    pub expires_at: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, TypeInfo)]
@@ -237,6 +282,21 @@ pub struct Launch {
     pub fee_bps: u16,
     pub creator_fee_bps: u16,
     pub graduation_creator_share_bps: u16,
+    /// Launch fee the creator paid (booked to `protocol_fees`), M-05.
+    pub launch_fee: u128,
+    /// Block the anti-snipe window ends (exclusive): until then a buy may take at most
+    /// `snipe_max_tokens` (M-09).
+    pub snipe_until: u32,
+    pub snipe_max_tokens: U256,
+    /// Most curve tokens the creator's wallet may hold from the curve (M-09).
+    pub creator_max_tokens: U256,
+    /// Curve tokens the creator's wallet holds from curve trades (buys minus sells). Transfers
+    /// are locked until graduation, so this is its whole balance; an approved spender can only
+    /// lower it, which makes the cap stricter, never looser.
+    pub creator_bought: U256,
+    /// The pair's LP token was paused at `BurnLp`, so graduation went on without the burn and the
+    /// LP sits in the launchpad until anyone calls `BurnDeferredLp` (audit 2026-12-03, P3-04).
+    pub lp_burn_deferred: bool,
 }
 
 impl Launch {
@@ -322,8 +382,12 @@ pub struct State {
     /// Launch with an `AddLiquidity` whose outcome is not settled yet. Its pool is already off
     /// `wvara_expected`; no other wVARA step may start until it is settled.
     pub deposit_outstanding: Option<ActorId>,
-    /// Set by `set_admin`; becomes the admin once it calls `accept_admin`.
+    /// Nominated by an applied `AdminChange::Admin` (or by the constructor); becomes the admin
+    /// once it calls `accept_admin`.
     pub pending_admin: Option<ActorId>,
+    /// Admin changes waiting out the timelock, oldest first (H-03).
+    pub queued_changes: Vec<QueuedChange>,
+    pub next_change_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -354,6 +418,8 @@ impl State {
             pending_admin: None,
             wvara_owner: None,
             deposit_outstanding: None,
+            queued_changes: Vec::new(),
+            next_change_id: 1,
         }
     }
 

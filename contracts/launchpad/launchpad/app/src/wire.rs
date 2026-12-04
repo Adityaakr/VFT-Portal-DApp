@@ -255,6 +255,11 @@ pub async fn vft_revoke_role(token: ActorId, method: &str, from: ActorId, g: &Ga
     call_null(token, "Vft", method, (from,), g.gas_for_token_ops, 0, g).await
 }
 
+/// Whether a RivrDEX pair's LP token ("Vft" service of the pair) is paused (P3-04).
+pub async fn vft_is_paused(token: ActorId, g: &GasConfig) -> Result<bool, CallError> {
+    call_typed(token, "Vft", "IsPaused", (), g.gas_for_token_ops, 0, g).await
+}
+
 pub async fn vft_transfers_locked(token: ActorId, g: &GasConfig) -> Result<bool, CallError> {
     call_typed(token, "Vft", "TransfersLocked", (), g.gas_for_token_ops, 0, g).await
 }

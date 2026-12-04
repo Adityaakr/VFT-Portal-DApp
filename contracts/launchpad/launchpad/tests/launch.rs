@@ -72,11 +72,7 @@ async fn launch_with_first_buy_gives_creator_tokens_at_floor_price() {
 async fn launch_refuses_when_operating_reserve_is_too_low() {
     let h = setup().await;
     // Drain the reserve requirement by raising the minimum far above what the program holds.
-    h.svc()
-        .set_limits(vara(1), vara(1_000_000), 1_000, 0)
-        .with_params(|p| p.with_actor_id(actor(ADMIN)))
-        .await
-        .unwrap();
+    h.set_limits(vara(1), vara(1_000_000), 1_000, 0).await;
     let res = h
         .svc()
         .launch(meta("Delta", "DEL"), [0u8; 32], U256::zero())
@@ -123,11 +119,7 @@ async fn first_buy_slippage_is_rejected_before_the_spawn() {
 #[tokio::test]
 async fn launch_cooldown_limits_one_creator() {
     let h = setup().await;
-    h.svc()
-        .set_limits(vara(1), vara(5), 1_000, 100)
-        .with_params(|p| p.with_actor_id(actor(ADMIN)))
-        .await
-        .unwrap();
+    h.set_limits(vara(1), vara(5), 1_000, 100).await;
     h.launch("Cool One", "C1").await;
     let again = h
         .svc()
