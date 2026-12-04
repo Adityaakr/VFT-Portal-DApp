@@ -17,6 +17,7 @@ import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
 import { Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
 import { LaunchFeeGate, launchFeeFromConfig } from './launch-fee.ts'
+import { TimelockWatch } from './timelock.ts'
 import { turnstileGate } from './turnstile.ts'
 import { WVARA_IDL, WvaraMonitor, type WvaraRoleQueries, wvaraFromConfig } from './wvara.ts'
 
@@ -148,9 +149,15 @@ async function main() {
 			}
 		)
 
+		// The admin timelock (H-03): every pass reads the queued changes; a new one is an ALERT.
+		const timelock = new TimelockWatch(() => read(launchpad.QueuedChanges().call(), 'QueuedChanges'))
+
 		// One pass per block, so a retry can go out in the very next block (H-01); the interval is a
 		// fallback should the head subscription stall.
-		const tick = (head?: number) => keeper.tick(head).catch((e) => console.error(`[keeper] tick failed: ${describeError(e)}`))
+		const tick = (head?: number) => {
+			void timelock.check(head)
+			return keeper.tick(head).catch((e) => console.error(`[keeper] tick failed: ${describeError(e)}`))
+		}
 		api.rpc.chain.subscribeNewHeads((h) => void tick(h.number.toNumber())).catch((e) =>
 			console.error(`[keeper] cannot follow new blocks, polling every ${cfg.keeperMs} ms: ${describeError(e)}`)
 		)
@@ -167,7 +174,7 @@ async function main() {
 		// A paused LP token deferred the LP burn: alert, then try BurnDeferredLp hourly (P3-04).
 		watch('LpBurnDeferred', (e) => keeper.onLpBurnDeferred(e.token as HexString, e.pair))
 		watch('LpBurned', (e) => keeper.wake(e.token as HexString))
-		return { keeper, wvara }
+		return { keeper, wvara, timelock }
 	}
 
 	async function startApi(issuer: Awaited<ReturnType<typeof GearKeyring.fromSuri>>) {
@@ -303,6 +310,9 @@ async function main() {
 									// mint, burn or pause it (H-04): pause state, roles and changes seen.
 									// Not part of `ok`: a restart would only reset the role baseline.
 									wvara: keeperPart.wvara.status(),
+									// Admin changes queued in the launchpad's 24 h timelock (H-03). Not part of
+									// `ok` either: a pending change is news for people, not a reason to restart.
+									timelock: keeperPart.timelock.status(),
 								}
 							: {}),
 					},
