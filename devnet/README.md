@@ -12,7 +12,7 @@ pnpm typecheck
 ```
 `wasm/` is populated from `contracts/launchpad/target/wasm32-gear/release` and `contracts/launchpad/tests-wasm`.
 
-Every script except `deploy-mainnet.ts` connects through `connect()` in `src/lib.ts`, which
+Every script except `deploy-mainnet.ts` and `fetch-mainnet-wasm.ts` connects through `connect()` in `src/lib.ts`, which
 refuses any chain that does not report itself as Development or Local (`system_chainType`) or
 whose genesis is Vara mainnet's, whatever `NODE_ADDRESS` points at: they sign with public dev
 keys. (`pnpm deploy` is a built-in pnpm command, hence `deploy:local`.)
@@ -29,3 +29,10 @@ keeper to graduate it. `VOUCHER_API` (default `http://127.0.0.1:4010`) and `VOUC
 defaults.
 
 `src/deploy-mainnet.ts` is for Vara mainnet only; read its header before going near it.
+
+`pnpm fetch:mainnet-wasm` (`src/fetch-mainnet-wasm.ts`) is the one other script that talks to
+mainnet (`MAINNET_RPC`, default `wss://rpc.vara.network`), and only reads: no key, no signature,
+no transaction. It checks the genesis, the code ids of wVARA and the RivrDEX factory and of every
+pair the factory created, downloads that original code, checks each blob hashes to its code id
+and writes `contracts/launchpad/tests-wasm/mainnet_{wvara,rivr_factory,rivr_pair}.wasm` for
+`TOKENATOR_MAINNET_WASM=1 cargo test --release` (see `contracts/launchpad/tests-wasm/README.md`).
