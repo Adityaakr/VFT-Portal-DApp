@@ -61,10 +61,6 @@ impl CallError {
         }
     }
 
-    pub fn is_retryable(&self) -> bool {
-        true
-    }
-
     /// Failures a caller causes with its own message, which say nothing about the launch's
     /// dependencies: the step's messages could not be sent (too little gas) or the lock was lost.
     /// They neither mark the launch failed nor start the unwind clock (audit 2026-12-03, H-01).

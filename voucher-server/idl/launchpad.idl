@@ -18,7 +18,8 @@ type Config = struct {
   min_trade_vara: u128,
   /// Free balance (above all liabilities) the program must keep to spawn a token.
   min_free_balance: u128,
-  /// Blocks a launch may sit in `Ready` or `Failed` before anyone may `Unwind` it.
+  /// Blocks after a graduation first fails (`Failed` before the deposit, or `Stuck`) before
+  /// anyone may `Unwind` it. A launch waiting in `Ready` is never unwound by time.
   graduation_timeout_blocks: u32,
   /// Blocks a creator must wait between launches. Each launch costs the operating reserve the
   /// new token's existential deposit, so this bounds how fast one wallet can drain it.

@@ -37,7 +37,8 @@ export interface Config {
   */
   min_free_balance: number | string | bigint;
   /**
-   * Blocks a launch may sit in `Ready` or `Failed` before anyone may `Unwind` it.
+   * Blocks after a graduation first fails (`Failed` before the deposit, or `Stuck`) before
+   * anyone may `Unwind` it. A launch waiting in `Ready` is never unwound by time.
   */
   graduation_timeout_blocks: number;
   /**

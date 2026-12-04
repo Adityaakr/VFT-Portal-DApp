@@ -474,7 +474,8 @@ fn gas_needed(g: &GasConfig, calls: &[u64]) -> u64 {
 /// Launches one program will hold. Each costs about 1.4 KB of the 32 MiB a Gear program may
 /// use (state, map overhead, name and order entries); past the memory limit every allocating
 /// message would trap, sells and claims included. The cap keeps well clear of that; later
-/// launches go to a successor launchpad.
+/// launches go to a successor launchpad. Growing the tables also costs gas at each doubling
+/// (about 302 Ggas at launch #7 169); `launch` pays it before its spawn await (P2C-09, P2C-19).
 pub const MAX_LAUNCHES: usize = 10_000;
 pub const MAX_PAGE: u32 = 100;
 /// Blocks in a day at 3 s blocks; the window of `Config::max_launches_per_day`.
@@ -1267,7 +1268,9 @@ impl<'a> LaunchpadService<'a> {
             }
             Err(err) => {
                 let reason = fail_reason(&err);
-                let retryable = err.is_retryable();
+                // Every failure here leaves the step to be run again; the one that cannot be
+                // retried, a pair that kept the pool, is `PoolStuck` above (P2C-15).
+                let retryable = true;
                 self.with_state_mut(|st| {
                     let launch = st.launch_mut(&token);
                     launch.state = LaunchState::Failed;
