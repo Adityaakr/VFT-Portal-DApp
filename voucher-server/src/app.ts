@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { decodeAddress } from '@polkadot/util-crypto'
 
 import { ReplayGuard, SIGNATURE_WINDOW_MS, verifySponsorSignature } from './auth.ts'
-import { IssueLimiter, SlidingCap, clientIp, ipBucket, normaliseAddress } from './rate-limit.ts'
+import { IssueLimiter, SlidingCap, clientIp, ipBucket, normaliseAddress, proxyWarning } from './rate-limit.ts'
 
 /** Requests allowed to wait for the issuer at once; each can take a block or more. */
 export const MAX_QUEUED = 20
@@ -87,6 +87,7 @@ export type AppDeps = {
 
 /** The HTTP handler of the service: `GET /health` and `POST /voucher`. */
 export function createHandler(deps: AppDeps) {
+	const warned = new Set<string>()
 	return async (req: IncomingMessage, res: ServerResponse) => {
 		const origin = req.headers.origin && deps.origins.includes(req.headers.origin) ? req.headers.origin : undefined
 		const path = req.url?.split('?')[0]
@@ -114,7 +115,13 @@ export function createHandler(deps: AppDeps) {
 		try {
 			if (!v.storeOk()) throw new HttpError(503, 'sponsorship is paused')
 			// Cheapest checks first; the signature, the only costly step, comes last (M-19).
-			const ip = clientIp(req.headers['x-forwarded-for'], req.socket.remoteAddress, v.proxyHops)
+			const forwarded = req.headers['x-forwarded-for']
+			const proxy = proxyWarning(forwarded, v.proxyHops)
+			if (proxy && !warned.has(proxy.kind)) {
+				warned.add(proxy.kind)
+				v.log(`[voucher] WARNING ${proxy.message}`)
+			}
+			const ip = clientIp(forwarded, req.socket.remoteAddress, v.proxyHops)
 			if (!ip) throw new HttpError(400, 'cannot determine the client address')
 			const bucket = ipBucket(ip)
 			if (!v.attempts.allow(bucket)) throw new HttpError(429, 'too many requests from this network, slow down')

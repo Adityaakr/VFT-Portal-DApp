@@ -206,14 +206,57 @@ export function clientIp(
 	socketAddress: string | undefined,
 	hops: number
 ): string | undefined {
-	const chain = [forwardedFor ?? []]
+	const chain = forwardedChain(forwardedFor)
+	const ip = stripPort(((hops > 0 && chain.at(-hops)) || socketAddress)?.replace(/%.*$/, ''))
+	return ip && isIP(ip) ? ip : undefined
+}
+
+function forwardedChain(forwardedFor: string | string[] | undefined): string[] {
+	return [forwardedFor ?? []]
 		.flat()
 		.join(',')
 		.split(',')
 		.map((x) => x.trim())
 		.filter(Boolean)
-	const ip = ((hops > 0 && chain.at(-hops)) || socketAddress)?.replace(/%.*$/, '')
-	return ip && isIP(ip) ? ip : undefined
+}
+
+/** Some proxies append `ip:port` or `[ipv6]:port`; the port is not part of the client's identity. */
+function stripPort(entry: string | undefined): string | undefined {
+	if (!entry) return entry
+	const v6 = /^\[([0-9a-fA-F:.]+)\](?::\d+)?$/.exec(entry)
+	if (v6) return v6[1]
+	const v4 = /^(\d+\.\d+\.\d+\.\d+):\d+$/.exec(entry)
+	return v4 ? v4[1] : entry
+}
+
+/**
+ * Signs that TRUST_PROXY_HOPS does not match the proxies really in front of the service
+ * (P4A-04), for a one-time log line. With too few hops every client behind the proxy shares one
+ * per-IP bucket; with too many, the client chooses its own "IP". Only the count of entries is
+ * reported, never an address.
+ */
+export function proxyWarning(
+	forwardedFor: string | string[] | undefined,
+	hops: number
+): { kind: 'unexpected-header' | 'short-header'; message: string } | undefined {
+	const n = forwardedChain(forwardedFor).length
+	if (hops === 0 && n > 0) {
+		return {
+			kind: 'unexpected-header',
+			message:
+				`requests carry X-Forwarded-For (${n} entr${n === 1 ? 'y' : 'ies'}) but TRUST_PROXY_HOPS=0: every client ` +
+				'behind that proxy shares one per-IP bucket. Set TRUST_PROXY_HOPS to the number of proxies that append to it.',
+		}
+	}
+	if (hops > 0 && n < hops) {
+		return {
+			kind: 'short-header',
+			message:
+				`X-Forwarded-For has ${n} entr${n === 1 ? 'y' : 'ies'}, fewer than TRUST_PROXY_HOPS=${hops}: the socket address ` +
+				'is used instead. Either a proxy does not append, or TRUST_PROXY_HOPS is too high (then clients could pick their own IP).',
+		}
+	}
+	return undefined
 }
 
 /**

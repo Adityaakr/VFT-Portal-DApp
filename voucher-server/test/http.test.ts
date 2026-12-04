@@ -146,3 +146,16 @@ test('requests signed for another deployment are refused (P4A-03)', async () => 
 		await app.close()
 	}
 })
+
+test('the service warns once when requests arrive through an undeclared proxy (P4A-04)', async () => {
+	const logs: string[] = []
+	const app = await serve({ origins: [ALLOWED], health, voucher: voucherRoute({ proxyHops: 0, log: (m) => logs.push(m) }) })
+	try {
+		for (let i = 0; i < 3; i++) await post(app.url, (await signedRequest()).body, `198.51.100.${50 + i}`)
+		const warnings = logs.filter((l) => l.includes('WARNING'))
+		assert.equal(warnings.length, 1, 'once, not per request')
+		assert.match(warnings[0], /TRUST_PROXY_HOPS=0/)
+	} finally {
+		await app.close()
+	}
+})

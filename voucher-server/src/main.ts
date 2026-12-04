@@ -197,7 +197,14 @@ async function main() {
 		(e: unknown) => console.error(`[voucher] cannot watch Launched events: ${describeError(e)}`)
 	)
 
-	server.listen(cfg.port, () => console.log(`[voucher] listening on :${cfg.port} for launchpad ${cfg.launchpad}`))
+	server.listen(cfg.port, () => {
+		console.log(`[voucher] listening on :${cfg.port} for launchpad ${cfg.launchpad}`)
+		console.log(
+			cfg.proxyHops === 0
+				? '[voucher] TRUST_PROXY_HOPS=0: per-IP limits use the socket address (no proxy in front)'
+				: `[voucher] TRUST_PROXY_HOPS=${cfg.proxyHops}: per-IP limits use the ${cfg.proxyHops}. X-Forwarded-For entry from the right`
+		)
+	})
 	setInterval(() => {
 		keeper.tick().catch((e) => console.error('[keeper] tick failed', e))
 	}, cfg.keeperMs)

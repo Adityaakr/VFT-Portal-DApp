@@ -9,7 +9,7 @@ import { stringToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util'
 import { cryptoWaitReady } from '@polkadot/util-crypto'
 import { ReplayGuard, sponsorMessage, verifySponsorSignature } from '../src/auth.ts'
 import { VARA_MAINNET_GENESIS, isDevChain, isDevSeed, loadConfig, seedProblem } from '../src/config.ts'
-import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress } from '../src/rate-limit.ts'
+import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress, proxyWarning } from '../src/rate-limit.ts'
 import { Backoff, decide, isSettled, withTimeout } from '../src/keeper.ts'
 
 const HOUR = 3600_000
@@ -280,6 +280,21 @@ test('client ip is taken from the right of X-Forwarded-For by hop count', () => 
 	assert.equal(clientIp(undefined, undefined, 0), undefined)
 	assert.equal(clientIp(undefined, 'fe80::1%eth0', 0), 'fe80::1', 'zone id dropped')
 	assert.equal(clientIp('2001:db8::1', socket, 1), '2001:db8::1')
+	// Ports appended by some proxies no longer turn every request into a 400 (P4A-04).
+	assert.equal(clientIp('6.6.6.6, 198.51.100.7:51234', socket, 1), '198.51.100.7')
+	assert.equal(clientIp('[2001:db8::7]:443', socket, 1), '2001:db8::7')
+	assert.equal(clientIp(undefined, '198.51.100.7:80', 0), '198.51.100.7')
+})
+
+test('a TRUST_PROXY_HOPS that does not match the proxies is reported (P4A-04)', () => {
+	assert.equal(proxyWarning(undefined, 0), undefined, 'no proxy, no header')
+	assert.equal(proxyWarning('1.2.3.4', 1), undefined, 'one proxy, one entry')
+	assert.equal(proxyWarning('6.6.6.6, 1.2.3.4', 1), undefined, 'a client-sent entry on the left is expected')
+	assert.equal(proxyWarning('1.2.3.4', 0)?.kind, 'unexpected-header')
+	assert.match(proxyWarning('1.2.3.4', 0)!.message, /shares one per-IP bucket/)
+	assert.equal(proxyWarning(undefined, 1)?.kind, 'short-header')
+	assert.equal(proxyWarning('1.2.3.4', 2)?.kind, 'short-header')
+	assert.ok(!proxyWarning('203.0.113.9', 0)!.message.includes('203.0.113.9'), 'no address is logged')
 })
 
 test('ipv6 is bucketed by /56, ipv4 by address (M-20)', () => {
