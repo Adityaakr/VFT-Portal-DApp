@@ -508,7 +508,7 @@ impl<'a> LaunchpadService<'a> {
             return true;
         }
         if let Some(id) = wire::send_value(to, amount, self.gas().gas_for_reply_deposit) {
-            self.with_state_mut(|st| st.payouts_in_flight.insert(id, (token, to, amount)));
+            self.with_state_mut(|st| st.track_payout_sent(id, token, to, amount));
             return true;
         }
         self.with_state_mut(|st| st.credit_payout(token, to, amount));
@@ -1254,7 +1254,13 @@ impl<'a> LaunchpadService<'a> {
             if amount < wire::existential_deposit() {
                 return Err(LaunchpadError::BelowExistentialDeposit);
             }
-            st.pending_payouts.remove(&(token, caller));
+            // A send to the caller still awaiting its reply keeps the key, so its bounce never
+            // grows the table inside `handle_reply` (M-04).
+            if st.payout_in_flight(token, caller) {
+                st.pending_payouts.insert((token, caller), 0);
+            } else {
+                st.pending_payouts.remove(&(token, caller));
+            }
             st.settle(amount);
             Ok(amount)
         });

@@ -383,6 +383,20 @@ impl State {
         self.wvara_in_flight.insert(id, (token, op, amount));
     }
 
+    /// Records a value send that was just made. Its `pending_payouts` key is created here, in
+    /// the message that sends (and pays for it), so a bounce re-credited in `handle_reply` only
+    /// updates an existing entry and never has to grow the table out of the reply deposit
+    /// (audit 2026-12-03, M-04).
+    pub fn track_payout_sent(&mut self, id: MessageId, token: ActorId, to: ActorId, amount: u128) {
+        self.pending_payouts.entry((token, to)).or_default();
+        self.payouts_in_flight.insert(id, (token, to, amount));
+    }
+
+    /// Whether a value send to `to` for `token` still awaits its reply.
+    pub fn payout_in_flight(&self, token: ActorId, to: ActorId) -> bool {
+        self.payouts_in_flight.values().any(|(t, w, _)| (*t, *w) == (token, to))
+    }
+
     /// Books `amount` (held by the program, no longer owed elsewhere) as claimable by `to`.
     /// `token` is the launch it came from, or zero for a refund before any launch existed.
     pub fn credit_payout(&mut self, token: ActorId, to: ActorId, amount: u128) {
@@ -397,7 +411,11 @@ impl State {
     pub fn on_reply(&mut self, reply_to: MessageId, is_error: bool, value: u128) {
         if let Some((token, to, amount)) = self.payouts_in_flight.remove(&reply_to) {
             if is_error {
+                // The key exists (see `track_payout_sent`): no allocation here.
                 self.credit_payout(token, to, amount);
+            } else if self.pending_payouts.get(&(token, to)) == Some(&0) && !self.payout_in_flight(token, to) {
+                // Delivered: drop the empty key created for it (removal never allocates).
+                self.pending_payouts.remove(&(token, to));
             }
         }
         if let Some((token, op, amount)) = self.wvara_in_flight.remove(&reply_to) {
@@ -616,6 +634,41 @@ mod tests {
         st.on_reply(burn, true, 0);
         assert_eq!(st.wvara_expected, 900);
         assert!(st.launch(&token).wrapped);
+    }
+
+    /// M-04: a bounce re-credited in `handle_reply` must not grow `pending_payouts` (the reply
+    /// deposit cannot pay for a resize, and a failed handler drops the credit for good).
+    #[test]
+    fn m04_a_bounced_payout_never_grows_the_payout_table_in_handle_reply() {
+        let token = ActorId::from(7u64);
+        let mut st = State::new(zeroed(), ActorId::zero());
+        // Fill the table to its capacity: the next new key would resize it.
+        let mut i = 1_000u64;
+        while st.pending_payouts.len() < st.pending_payouts.capacity() || st.pending_payouts.is_empty() {
+            st.credit_payout(token, ActorId::from(i), 1);
+            i += 1;
+        }
+        let to = ActorId::from(1u64);
+        let send = MessageId::from(5u64);
+        st.track_payout_sent(send, token, to, 700); // the paying message may resize
+        // Fill again up to capacity, so any new key from here on would resize.
+        while st.pending_payouts.len() < st.pending_payouts.capacity() {
+            st.credit_payout(token, ActorId::from(i), 1);
+            i += 1;
+        }
+        let (len, cap, owed) = (st.pending_payouts.len(), st.pending_payouts.capacity(), st.total_liabilities);
+        st.on_reply(send, true, 0);
+        assert_eq!(st.pending_payouts.capacity(), cap, "handle_reply grew the table");
+        assert_eq!(st.pending_payouts.len(), len);
+        assert_eq!(st.pending_payouts[&(token, to)], 700, "the bounce is claimable");
+        assert_eq!(st.total_liabilities, owed + 700);
+
+        // A delivered payout leaves no empty key behind.
+        let other = ActorId::from(2u64);
+        let send2 = MessageId::from(6u64);
+        st.track_payout_sent(send2, token, other, 900);
+        st.on_reply(send2, false, 0);
+        assert!(!st.pending_payouts.contains_key(&(token, other)));
     }
 
     #[test]
