@@ -27,13 +27,13 @@ Third party, used as-is and not reviewed by the team: RivrDEX Factory/Pair (`gea
 # third-party wasm used by the tests (commits pinned in the script)
 cd contracts/launchpad && ./scripts/build-vendor-wasm.sh
 
-cd contracts/launchpad && cargo test --release           # 17 unit tests + 75 gtests
+cd contracts/launchpad && cargo test --release           # counts: docs/audit-2026-12-03-fixes.md §5
 cd contracts/launchpad && ./scripts/wasm-hashes.sh --check  # deployable wasm matches wasm-hashes.txt
 cd indexer && npm test
 cd voucher-server && pnpm test && pnpm typecheck
-cd pinata-proxy && npm test
+cd pinata-proxy && npm run build && npm test
 
-# live local node (these scripts last passed in October 2026, before the December changes)
+# live local node: Gear 2.1.1 dev node, see AGENTS.md "Full local run" (results: docs/audit-2026-12-03-fixes.md §5)
 gear --dev --tmp --rpc-port 9944 --rpc-cors all
 cd devnet && pnpm install && pnpm run deploy:local && pnpm smoke   # SMOKE OK
 pnpm gasless   # needs voucher-server running; GASLESS OK
