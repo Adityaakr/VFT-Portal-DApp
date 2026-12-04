@@ -24,6 +24,11 @@ VOLUME /data
 ENV NODE_ENV=production
 ENV PORT=4010
 ENV STATE_FILE=/data/voucher-state.json
+ENV KEEPER_STATE_FILE=/data/keeper-state.json
+# MODE=both runs the API and the keeper in one container. For production run two containers
+# from this image, one with MODE=api (ISSUER_SEED only) and one with MODE=keeper (KEEPER_SEED
+# only), each with its own /data volume.
+ENV MODE=both
 EXPOSE 4010
 
 USER node

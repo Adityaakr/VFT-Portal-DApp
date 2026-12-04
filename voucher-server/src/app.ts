@@ -48,6 +48,20 @@ export async function readJson(req: IncomingMessage, limit = 4096): Promise<Reco
 	}
 }
 
+/**
+ * Whether the parts this process runs are working: the node connection, and for a process that
+ * runs the keeper, a keeper pass within the last `max(5 min, 10 intervals)`. An API-only process
+ * does not depend on a keeper it does not run (M-19).
+ */
+export function healthy(
+	mode: 'api' | 'keeper' | 'both',
+	s: { connected: boolean; keeperTickAgeMs: number | null; keeperMs: number }
+): boolean {
+	if (!s.connected) return false
+	if (mode === 'api') return true
+	return s.keeperTickAgeMs !== null && s.keeperTickAgeMs < Math.max(300_000, 10 * s.keeperMs)
+}
+
 /** What the voucher route needs; absent when this process only runs the keeper. */
 export type VoucherRoute = {
 	/** Genesis hash of the connected chain and the launchpad: both are part of the signed text. */

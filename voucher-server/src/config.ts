@@ -79,15 +79,39 @@ function seed(env: Env, key: string): string {
 	return v
 }
 
+/**
+ * What this process runs (M-19): `api` the voucher API and its sweeper (holds ISSUER_SEED only),
+ * `keeper` the keeper (holds KEEPER_SEED only), `both` everything in one process (the default,
+ * as before). Run `api` and `keeper` as two processes so a flood of HTTP requests cannot slow
+ * the keeper and a compromise of the public API does not expose the keeper's key.
+ */
+export type Mode = 'api' | 'keeper' | 'both'
+const MODES: Mode[] = ['api', 'keeper', 'both']
+
+function mode(env: Env): Mode {
+	const v = str(env, 'MODE', 'both')
+	if (!MODES.includes(v as Mode)) throw new Error(`MODE must be one of ${MODES.join(', ')}, got "${v}"`)
+	return v as Mode
+}
+
 /** Every setting, validated. Throws on the first bad value so the service never starts on a guess. */
 export function loadConfig(env: Env) {
 	const launchpad = str(env, 'LAUNCHPAD_ADDRESS')
 	if (!/^0x[0-9a-f]{64}$/.test(launchpad)) throw new Error('LAUNCHPAD_ADDRESS must be 0x + 64 lowercase hex characters')
+	const m = mode(env)
+	const stateFile = env.STATE_FILE?.trim() || undefined
+	const keeperStateFile = env.KEEPER_STATE_FILE?.trim() || undefined
+	// Two processes writing one file would overwrite each other's limits and budgets.
+	if (stateFile && keeperStateFile && stateFile === keeperStateFile) {
+		throw new Error('STATE_FILE and KEEPER_STATE_FILE must be different files')
+	}
 	return {
+		mode: m,
 		node: str(env, 'NODE_ADDRESS', 'ws://127.0.0.1:9944'),
 		launchpad: launchpad as HexString,
-		issuerSeed: seed(env, 'ISSUER_SEED'),
-		keeperSeed: seed(env, 'KEEPER_SEED'),
+		// Each process holds only the key it uses.
+		issuerSeed: m === 'keeper' ? undefined : seed(env, 'ISSUER_SEED'),
+		keeperSeed: m === 'api' ? undefined : seed(env, 'KEEPER_SEED'),
 		// Gas a sponsored Launch may use; the voucher is sized from the chain's own gas price.
 		// Gear vouchers can be limited to programs, never to one method: a voucher pays for any
 		// launchpad message until it is spent or expires, so its size and lifetime are the only
@@ -115,7 +139,9 @@ export function loadConfig(env: Env) {
 		proxyHops: proxyHops(env),
 		origins: origins(env),
 		port: num(env, 'PORT', '4010', 1, 65535),
-		stateFile: env.STATE_FILE?.trim() || undefined,
+		stateFile,
+		// MODE=keeper keeps its daily gas budget here, apart from the API's state file.
+		keeperStateFile,
 		// In production a missing state file disables issuing, except on the first start (P4A-05).
 		production: env.NODE_ENV?.trim() === 'production',
 		stateFileInit: yesNo(env, 'STATE_FILE_INIT'),

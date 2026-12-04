@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { Keyring } from '@polkadot/keyring'
 import { stringToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util'
 import { cryptoWaitReady } from '@polkadot/util-crypto'
+import { healthy } from '../src/app.ts'
 import { ReplayGuard, sponsorMessage, verifySponsorSignature } from '../src/auth.ts'
 import { VARA_MAINNET_GENESIS, isDevChain, isDevSeed, loadConfig, seedProblem } from '../src/config.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress, proxyWarning } from '../src/rate-limit.ts'
@@ -539,4 +540,39 @@ test('contested attempts never grow the backoff; own failures get fast retries f
 	assert.equal(b.ready('t:graduate'), true)
 	b.reset('t:graduate')
 	assert.equal(b.failures('t:graduate'), 0)
+})
+
+test('MODE splits the API and the keeper into processes that each hold one key (M-19)', () => {
+	const lp = { LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}` }
+	// Default: both, as before, and both seeds are required.
+	const both = loadConfig({ ...lp, ISSUER_SEED: ISSUER_WORDS, KEEPER_SEED: KEEPER_WORDS })
+	assert.equal(both.mode, 'both')
+	assert.throws(() => loadConfig({ ...lp, ISSUER_SEED: ISSUER_WORDS }), /KEEPER_SEED is required/)
+	// The API process needs no keeper key, and does not read one even if it is set.
+	const apiOnly = loadConfig({ ...lp, MODE: 'api', ISSUER_SEED: ISSUER_WORDS, KEEPER_SEED: KEEPER_WORDS })
+	assert.equal(apiOnly.mode, 'api')
+	assert.equal(apiOnly.keeperSeed, undefined)
+	assert.equal(loadConfig({ ...lp, MODE: 'api', ISSUER_SEED: ISSUER_WORDS }).issuerSeed, ISSUER_WORDS)
+	// The keeper process needs no issuer key.
+	const keeperOnly = loadConfig({ ...lp, MODE: 'keeper', KEEPER_SEED: KEEPER_WORDS, KEEPER_STATE_FILE: '/data/keeper.json' })
+	assert.equal(keeperOnly.issuerSeed, undefined)
+	assert.equal(keeperOnly.keeperStateFile, '/data/keeper.json')
+	assert.throws(() => loadConfig({ ...lp, MODE: 'keeper', ISSUER_SEED: ISSUER_WORDS }), /KEEPER_SEED is required/)
+	assert.throws(() => loadConfig({ ...lp, MODE: 'all', ISSUER_SEED: ISSUER_WORDS, KEEPER_SEED: KEEPER_WORDS }), /MODE must be/)
+	// Two processes on one state file would overwrite each other.
+	assert.throws(
+		() => loadConfig({ ...lp, MODE: 'keeper', KEEPER_SEED: KEEPER_WORDS, STATE_FILE: '/data/s.json', KEEPER_STATE_FILE: '/data/s.json' }),
+		/must be different/
+	)
+})
+
+test('/health ok depends only on the parts the process runs (M-19)', () => {
+	const fresh = { connected: true, keeperTickAgeMs: 1000, keeperMs: 6000 }
+	const stale = { connected: true, keeperTickAgeMs: null, keeperMs: 6000 }
+	assert.equal(healthy('api', stale), true, 'an API process does not wait for a keeper it does not run')
+	assert.equal(healthy('keeper', stale), false)
+	assert.equal(healthy('both', stale), false)
+	assert.equal(healthy('keeper', fresh), true)
+	assert.equal(healthy('both', { ...fresh, keeperTickAgeMs: 300_001 }), false)
+	assert.equal(healthy('api', { ...fresh, connected: false }), false)
 })

@@ -3,7 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "tsx src/main.ts",
+    "start": "node --env-file-if-exists=.env --import tsx src/main.ts",
+    "start:api": "MODE=api node --env-file-if-exists=.env --import tsx src/main.ts",
+    "start:keeper": "MODE=keeper node --env-file-if-exists=.env --import tsx src/main.ts",
     "test": "node --import tsx --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
