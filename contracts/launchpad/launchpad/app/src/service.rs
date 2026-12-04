@@ -603,6 +603,15 @@ fn change_name(change: &AdminChange) -> &'static str {
 
 /// First block at which a message making `calls` awaited calls can no longer be running: each
 /// await resolves (reply or timeout) within `reply_timeout` blocks.
+///
+/// This is also what keeps a late continuation from acting on a lock it lost: gstd answers
+/// `Timeout` to an await whose continuation runs at or after its deadline, even when the reply did
+/// arrive. Until a message's first `Timeout`, every continuation that resumes with a real result
+/// therefore runs before the lock it took can expire. That holds only while a message makes at
+/// most `calls` awaits: every `step_calls` entry and every `lock_deadline(_, n, _)` must count all
+/// of them (review 2026-12-04, R-01). After a `Timeout` a message can run arbitrarily late and a
+/// later await of it can succeed after the lock expired, so every write after an await still
+/// calls `guard` first (or is behind the `owns_lock` check in `graduate` and `unwind`).
 fn lock_deadline(now: u32, calls: usize, g: &GasConfig) -> u32 {
     let per_call = g.reply_timeout.saturating_add(1);
     now.saturating_add(per_call.saturating_mul(calls as u32))
@@ -1168,7 +1177,7 @@ impl<'a> LaunchpadService<'a> {
         if self.with_state(|st| st.launch(&token).state == LaunchState::Graduated) {
             return Ok(GradStep::Done);
         }
-        let (step, launch) = self.with_state_mut(|st| {
+        let (step, launch, rewrap, failed_step) = self.with_state_mut(|st| {
             let now = exec::block_height();
             // A wrap or unwrap whose reply is still due would be booked after this step ran.
             if st.wvara_op_pending(&token) {
@@ -1193,11 +1202,18 @@ impl<'a> LaunchpadService<'a> {
                 _ => panic!("NotGraduating"),
             };
             // An unwind whose continuation was starved has already unwrapped the pool VARA;
-            // going on without it would spend other launches' wVARA, so wrap again first.
-            let step = if !launch.wrapped && !launch.liquidity_added { GradStep::WrapVara } else { step };
+            // going on without it would spend other launches' wVARA, so wrap again first. That
+            // re-wrap only undoes the half-finished unwind: it is not progress, so it must not
+            // reset the unwind clock (review 2026-12-04, R-05).
+            let rewrap = step != GradStep::WrapVara && !launch.wrapped && !launch.liquidity_added;
+            let failed_step = step;
+            let step = if rewrap { GradStep::WrapVara } else { step };
             let calls = step_calls(step, &gas);
             launch.state = LaunchState::Graduating;
-            launch.step = step;
+            // A re-wrap keeps the failed step on record: whatever becomes of this message (an
+            // error, a timeout, a starved send, a lost lock), the next call re-wraps again and
+            // never mistakes the re-wrap for the step it has to run.
+            launch.step = if rewrap { failed_step } else { step };
             launch.take_lock(msg::id(), lock_deadline(now, calls.len(), &gas));
             let launch = launch.clone();
             if uses_wvara(step) {
@@ -1206,7 +1222,7 @@ impl<'a> LaunchpadService<'a> {
                 }
                 st.wvara_owner = Some(token);
             }
-            (step, launch)
+            (step, launch, rewrap, failed_step)
         });
         let owner = msg::id();
         self.on_trap(move |st| st.release_launch_lock(token, owner));
@@ -1241,7 +1257,17 @@ impl<'a> LaunchpadService<'a> {
         }
         // A continuation that outlived its lock leaves the launch to whoever took it over.
         let outcome = if owned { outcome } else { Err(CallError::LockLost) };
+        // A re-wrap is reported as the step the launch is at, as stored: the indexer and the
+        // keeper show that step.
+        let step = if rewrap { failed_step } else { step };
         match outcome {
+            // The half-finished unwind is undone: the launch is back where it failed, with its
+            // failure, its reason and its unwind clock, and the failed step runs next (R-05).
+            // No `GraduationStep` event: for the indexer that is progress, and there is none.
+            Ok(()) if rewrap => {
+                self.with_state_mut(|st| restore_state_after_no_progress(st.launch_mut(&token)));
+                Ok(failed_step)
+            }
             Ok(()) => {
                 let next = step.next();
                 self.with_state_mut(|st| {
@@ -1938,6 +1964,13 @@ impl<'a> LaunchpadService<'a> {
         if self.with_state(|st| st.wvara_op_pending(&launch.token)) {
             return Err(CallError::Timeout);
         }
+        // The mint's value comes out of this launch's escrow. After an unwind that a broken
+        // wVARA underpaid, the escrow can hold less than the pool: wrapping the pool then would
+        // spend other launches' VARA, and booking it would underflow in `handle_reply`
+        // (review 2026-12-04, R-04).
+        if self.with_state(|st| st.launch(&launch.token).escrow) < launch.pool_vara {
+            return Err(CallError::Arithmetic);
+        }
         let track = self.track_wvara(launch.token, WvaraOp::Wrap, launch.pool_vara);
         wire::wvara_mint(launch.addrs.wvara, launch.pool_vara, gas, track).await
     }
@@ -2227,6 +2260,9 @@ impl<'a> LaunchpadService<'a> {
         if !moved {
             return Err(CallError::Reply);
         }
+        // Like every write after an await (R-06). If the lock was lost, the next call finds no
+        // LP left and records what reached the dead address, above.
+        self.guard(&launch.token)?;
         self.with_state_mut(|st| st.launch_mut(&launch.token).lp_burned += lp);
         Ok(())
     }
@@ -2294,7 +2330,10 @@ impl<'a> LaunchpadService<'a> {
         if self.with_state(|st| st.wvara_op_pending(&launch.token)) {
             return Err(CallError::Timeout);
         }
-        if launch.state == LaunchState::Stuck {
+        // A `Stuck` launch whose returned pool was already booked back (an earlier unwind whose
+        // burn then failed) is simply wrapped: booking it again would count it twice, write the
+        // pool off and strand its wVARA (review 2026-12-04, R-02).
+        if launch.state == LaunchState::Stuck && !launch.wrapped {
             // Did RivrDEX give the pool's wVARA back? Under the wVARA lock the balance is exact:
             // anything above the books is ours to take back (a donation can only add to it). If
             // not, the pool is written off and the exit opens with the escrow that is left.
@@ -2316,6 +2355,10 @@ impl<'a> LaunchpadService<'a> {
         // expect, this launch's wVARA may be gone (a deposit that landed unnoticed), and
         // burning would spend another launch's.
         let held = wire::vft_balance_of(launch.addrs.wvara, exec::program_id(), gas).await?;
+        // A continuation that got this balance still holds its lock (see `lock_deadline`); the
+        // check keeps that true if an await is ever added here without updating the budget, as
+        // a burn sent by a message that lost its lock could burn the pool twice (R-01).
+        self.guard(&launch.token)?;
         if held < U256::from(self.with_state(|st| st.wvara_expected)) {
             return Err(CallError::WvaraShortfall);
         }

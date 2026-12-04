@@ -508,10 +508,16 @@ impl State {
         match op {
             WvaraOp::Wrap => {
                 self.wvara_expected += amount;
-                self.settle(amount);
                 let l = self.launch_mut(&token);
                 l.wrapped = true;
-                l.escrow -= amount;
+                // `step_wrap` sends a mint only when the escrow covers it, and nothing else
+                // moves the escrow while the lock is held. Never more than the escrow anyway, and
+                // the liabilities lose what the escrow lost: a panic here would leave the mint in
+                // `wvara_in_flight` for good and stop every launch's wVARA steps (review
+                // 2026-12-04, R-04).
+                let taken = l.escrow.min(amount);
+                l.escrow -= taken;
+                self.settle(taken);
             }
             WvaraOp::Unwrap => {
                 // `wvara_expected` was lowered when the burn was sent.
@@ -706,6 +712,28 @@ mod tests {
         st.on_reply(burn, true, 0);
         assert_eq!(st.wvara_expected, 900);
         assert!(st.launch(&token).wrapped);
+    }
+
+    /// R-04 (review 2026-12-04): booking a wrap in `handle_reply` must never trap. A trap there
+    /// leaves the mint in `wvara_in_flight` for good, and every launch's wVARA steps wait on it.
+    /// `step_wrap` refuses a mint the escrow does not cover; this is the backstop behind it.
+    #[test]
+    fn r04_booking_a_wrap_never_traps_on_a_short_escrow() {
+        let token = ActorId::from(7u64);
+        let mut st = State::new(zeroed(), ActorId::zero());
+        let mut launch: Launch = zeroed();
+        launch.escrow = 5;
+        st.launches.insert(token, launch);
+        // Only this escrow is owed: the liabilities cannot cover more than it.
+        st.total_liabilities = 5;
+        let mint = MessageId::from(9u64);
+        st.track_wvara_sent(mint, token, WvaraOp::Wrap, 10);
+        st.on_reply(mint, false, 0);
+        assert!(st.wvara_in_flight.is_empty(), "the mint is settled");
+        assert_eq!(st.launch(&token).escrow, 0);
+        assert_eq!(st.total_liabilities, 0, "the liabilities lose what the escrow lost");
+        assert!(st.launch(&token).wrapped);
+        assert_eq!(st.wvara_expected, 10);
     }
 
     /// M-04: a bounce re-credited in `handle_reply` must not grow `pending_payouts` (the reply
