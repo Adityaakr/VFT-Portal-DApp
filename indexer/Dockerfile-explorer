@@ -1,10 +1,12 @@
-FROM node:20-alpine AS node
+# Node 20 reached end of life in April 2026.
+FROM node:22-alpine AS node
 FROM node AS node-with-gyp
 RUN apk add g++ make python3
 FROM node-with-gyp AS builder
 WORKDIR /squid
 ADD package.json .
 ADD package-lock.json .
+ADD .npmrc .
 # remove if needed
 ADD assets assets
 # remove if needed
@@ -20,10 +22,13 @@ FROM node-with-gyp AS deps
 WORKDIR /squid
 ADD package.json .
 ADD package-lock.json .
-RUN npm ci --production
+ADD .npmrc .
+# Runtime dependencies only, exactly as locked.
+RUN npm ci --omit=dev
 
 FROM node AS squid
-RUN npm i -g @subsquid/cli@latest
+# No global @subsquid/cli: `npm run serve:prod` starts the server from node_modules, so the
+# image holds only what package-lock.json pins (an unpinned CLI changed it on every build).
 WORKDIR /squid
 COPY --from=deps /squid/package.json .
 COPY --from=deps /squid/package-lock.json .
