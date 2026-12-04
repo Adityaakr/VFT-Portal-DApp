@@ -18,11 +18,21 @@ export const ADDRESS = {
 	),
 }
 
+/** A program id from the environment: the fallback when unset, and never a malformed value (P4C-14). */
+export function programIdFromEnv(name: string, value: string | undefined, fallback: HexString): HexString {
+	const v = (value ?? '').trim()
+	if (!v) return fallback
+	if (!/^0x[0-9a-fA-F]{64}$/.test(v)) throw new Error(`${name} must be 0x followed by 64 hex digits`)
+	return v.toLowerCase() as HexString
+}
+
 export const CONTRACT_ADDRESS = {
-	ADDRESS: publicEnv(
+	/** The Classic factory; next.config.mjs (env-check.mjs) refuses to build with a malformed one. */
+	ADDRESS: programIdFromEnv(
+		'NEXT_PUBLIC_CONTRACT_ADDRESS',
 		process.env.NEXT_PUBLIC_CONTRACT_ADDRESS,
 		'0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3',
-	) as HexString,
+	),
 }
 
 export const EXPLORER = {
@@ -45,7 +55,6 @@ export const LAUNCHPAD = {
 		process.env.NEXT_PUBLIC_RIVRDEX_APP,
 		'https://app.rivrdex.io',
 	),
-	/** Version string hashed into `terms_hash` on every launch. Bump when the terms change. */
 }
 
 /** Cloudflare Turnstile site key for image uploads. Empty means the widget is never loaded. */

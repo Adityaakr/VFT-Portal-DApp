@@ -3,6 +3,10 @@ import BundleAnalyzer from '@next/bundle-analyzer'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
+import { checkPublicEnv } from './env-check.mjs'
+
+for (const warning of checkPublicEnv(process.env)) console.warn(`warning: ${warning}`)
+
 const withBundleAnalyzer = BundleAnalyzer({
 	enabled: process.env.ANALYZE === 'true',
 })
