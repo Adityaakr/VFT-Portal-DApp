@@ -1,4 +1,11 @@
-import { allowedOrigins, ConfigError, intEnv, trustProxyHops } from './config';
+import {
+  allowedOrigins,
+  ConfigError,
+  describeProxyTrust,
+  intEnv,
+  MAX_TRUST_PROXY_HOPS,
+  trustProxyHops,
+} from './config';
 
 describe('trustProxyHops', () => {
   it('is mandatory in production', () => {
@@ -18,10 +25,27 @@ describe('trustProxyHops', () => {
 
   it('defaults to 0 elsewhere and refuses junk everywhere', () => {
     expect(trustProxyHops({})).toBe(0);
-    for (const bad of ['true', '-1', '1.5', 'one'])
+    for (const bad of ['true', '-1', '1.5', 'one', '6', '99', '1e3'])
       expect(() => trustProxyHops({ TRUST_PROXY_HOPS: bad })).toThrow(
         ConfigError,
       );
+  });
+});
+
+describe('TRUST_PROXY_HOPS bounds and startup line (P4B-14)', () => {
+  it('accepts 0 to MAX_TRUST_PROXY_HOPS only', () => {
+    expect(MAX_TRUST_PROXY_HOPS).toBe(5);
+    expect(trustProxyHops({ TRUST_PROXY_HOPS: '5' })).toBe(5);
+    expect(() => trustProxyHops({ TRUST_PROXY_HOPS: '6' })).toThrow(
+      /TRUST_PROXY_HOPS must be a whole number from 0 to 5/,
+    );
+  });
+
+  it('says how the client address is chosen', () => {
+    expect(describeProxyTrust(0)).toMatch(/X-Forwarded-For is ignored/);
+    expect(describeProxyTrust(1)).toMatch(
+      /entry 1 from the right of X-Forwarded-For.*must equal the number of proxies/,
+    );
   });
 });
 
@@ -45,5 +69,7 @@ describe('intEnv', () => {
     expect(intEnv({}, 'X', 7)).toBe(7);
     expect(intEnv({ X: '3' }, 'X', 7, 1)).toBe(3);
     expect(() => intEnv({ X: '0' }, 'X', 7, 1)).toThrow(ConfigError);
+    expect(intEnv({ X: '9' }, 'X', 7, 1, 9)).toBe(9);
+    expect(() => intEnv({ X: '10' }, 'X', 7, 1, 9)).toThrow(ConfigError);
   });
 });

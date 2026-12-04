@@ -3,17 +3,26 @@ export class ConfigError extends Error {}
 
 type Env = Record<string, string | undefined>;
 
-/** A whole number >= min from the environment, or the default when unset or empty. */
-export function intEnv(env: Env, name: string, def: number, min = 0): number {
+/** A whole number in [min, max] from the environment, or the default when unset or empty. */
+export function intEnv(
+  env: Env,
+  name: string,
+  def: number,
+  min = 0,
+  max = Number.MAX_SAFE_INTEGER,
+): number {
   const raw = env[name]?.trim();
   if (raw === undefined || raw === '') return def;
   if (
     !/^\d+$/.test(raw) ||
     Number(raw) < min ||
+    Number(raw) > max ||
     !Number.isSafeInteger(Number(raw))
   ) {
+    const range =
+      max === Number.MAX_SAFE_INTEGER ? `>= ${min}` : `from ${min} to ${max}`;
     throw new ConfigError(
-      `${name} must be a whole number >= ${min}, got "${raw}"`,
+      `${name} must be a whole number ${range}, got "${raw}"`,
     );
   }
   return Number(raw);
@@ -22,6 +31,9 @@ export function intEnv(env: Env, name: string, def: number, min = 0): number {
 export function isProduction(env: Env): boolean {
   return env.NODE_ENV === 'production';
 }
+
+// No deployment has more proxies than this in front of it; a larger number is a typo.
+export const MAX_TRUST_PROXY_HOPS = 5;
 
 /**
  * Number of reverse proxies in front of this service. With the wrong value every client shares the
@@ -40,7 +52,19 @@ export function trustProxyHops(env: Env): number {
     }
     return 0;
   }
-  return intEnv(env, 'TRUST_PROXY_HOPS', 0);
+  return intEnv(env, 'TRUST_PROXY_HOPS', 0, 0, MAX_TRUST_PROXY_HOPS);
+}
+
+/** The startup line that says how the client address is taken (the per-IP limits depend on it). */
+export function describeProxyTrust(hops: number): string {
+  if (hops === 0) {
+    return 'TRUST_PROXY_HOPS=0: the client is the socket address; X-Forwarded-For is ignored';
+  }
+  return (
+    `TRUST_PROXY_HOPS=${hops}: the client is entry ${hops} from the right of X-Forwarded-For. ` +
+    `This must equal the number of proxies that append to that header, and the port must not be ` +
+    `reachable around them, or clients choose their own rate-limit bucket`
+  );
 }
 
 /** Browser origins allowed to upload. The localhost default exists only outside production. */

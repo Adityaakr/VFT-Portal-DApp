@@ -1,8 +1,14 @@
+import { Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import { Server } from 'http';
 import { AppModule } from './app.module';
-import { allowedOrigins, ConfigError, trustProxyHops } from './config';
+import {
+  allowedOrigins,
+  ConfigError,
+  describeProxyTrust,
+  trustProxyHops,
+} from './config';
 
 // Time limits for a 5 MB upload: headers, then the whole request, then an idle socket (the last
 // one also covers the wait for Pinata, including its short 429 retries).
@@ -19,6 +25,7 @@ async function bootstrap() {
   const allowed = allowedOrigins(process.env);
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.set('trust proxy', hops);
+  new Logger('Bootstrap').log(describeProxyTrust(hops));
   app.enableCors({ origin: allowed });
   const server: Server = await app.listen(Number(process.env.PORT ?? 3000));
   server.headersTimeout = HEADERS_TIMEOUT_MS;
