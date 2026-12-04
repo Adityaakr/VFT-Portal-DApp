@@ -180,13 +180,13 @@ async fn a_half_finished_unwind_is_rewrapped_before_graduating() {
 
     let token = h.launch("Half Unwound", "HU").await;
     h.buy(token, BUYER, vara(1_000)).await;
-    let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
-    assert_eq!(step.unwrap().unwrap(), GradStep::FindOrCreatePair);
-    let mut gas = gas_config();
-    gas.gas_for_create_pair = 1_000_000;
-    h.set_gas(gas).await;
+    for expected in [GradStep::FindOrCreatePair, GradStep::ApproveToken, GradStep::ApproveWvara] {
+        let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
+        assert_eq!(step.unwrap().unwrap(), expected);
+    }
+    h.set_wvara_paused(true);
     assert!(h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().is_err());
-    h.set_gas(gas_config()).await;
+    h.set_wvara_paused(false);
     let since = h.info(token).await.failed_since.unwrap();
     h.system().run_to_block(since + 1_000);
 

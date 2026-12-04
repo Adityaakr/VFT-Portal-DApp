@@ -176,6 +176,12 @@ pub fn meta(name: &str, symbol: &str) -> TokenMeta {
     }
 }
 
+/// keccak256("PAUSER_ROLE"): the role awesome-sails' `VftAdmin` requires for `Pause`/`Resume`.
+const WVARA_PAUSER_ROLE: [u8; 32] = [
+    0x65, 0xd7, 0xa2, 0x8e, 0x32, 0x65, 0xb3, 0x7a, 0x64, 0x74, 0x92, 0x9f, 0x33, 0x65, 0x21, 0xb3, 0x32, 0xc1, 0x68,
+    0x1b, 0x93, 0x3f, 0x6c, 0xb9, 0xf3, 0x37, 0x66, 0x73, 0x44, 0x0d, 0x86, 0x2a,
+];
+
 pub async fn setup() -> Harness {
     setup_with(|_| {}).await
 }
@@ -222,6 +228,10 @@ pub async fn setup_with(edit: impl FnOnce(&mut Config)) -> Harness {
         let res = system.run_next_block();
         assert!(res.succeed.contains(&mid), "wvara {method} failed");
     }
+    // Let ADMIN pause wVARA (see `Harness::set_wvara_paused`).
+    let mid = wvara.send_bytes(ADMIN, encode_call("AccessControl", "GrantRole", (WVARA_PAUSER_ROLE, actor(ADMIN))));
+    let res = system.run_next_block();
+    assert!(res.succeed.contains(&mid), "wvara GrantRole failed");
     wvara.id()
     };
 
@@ -260,6 +270,15 @@ pub async fn setup_with(edit: impl FnOnce(&mut Config)) -> Harness {
 impl Harness {
     pub fn system(&self) -> &System {
         self.env.system()
+    }
+
+    /// Pauses or resumes wVARA. While it is paused every wVARA mint, burn, transfer and approval
+    /// fails, as on mainnet when the bridge pauser pauses wVARA (audit 2026-12-03, H-04). Tests use
+    /// it to make a graduation step fail for real: gas budgets below the measured floors are
+    /// refused (H-03) and a starved `Graduate` records no failure (H-01).
+    pub fn set_wvara_paused(&self, paused: bool) {
+        let method = if paused { "Pause" } else { "Resume" };
+        call_raw(self.system(), self.wvara, ADMIN, encode_call("VftAdmin", method, ()), 0);
     }
 
     pub fn svc(&self) -> Service<launchpad_client::launchpad::LaunchpadImpl, GtestEnv> {

@@ -3,7 +3,7 @@ mod common;
 
 use common::*;
 use launchpad_app::{curve, wire::encode_call};
-use launchpad_client::{launchpad::Launchpad as _, Addrs, GradStep, LaunchState, LaunchpadError};
+use launchpad_client::{launchpad::Launchpad as _, GradStep, LaunchState, LaunchpadError};
 use sails_rs::{gtest::System, prelude::*};
 
 // ------------------------------------------------------------------------------- helpers
@@ -146,11 +146,10 @@ async fn fb_unwind_after_pair_created_strands_last_sellers() {
     h.buy(token, BUYER2, vara(1_000)).await;
     assert_eq!(grad(&h, token).await.unwrap(), GradStep::FindOrCreatePair);
     assert_eq!(grad(&h, token).await.unwrap(), GradStep::ApproveToken); // pair created, fee spent
-    let mut gas = gas_config();
-    gas.gas_for_token_ops = 1_000_000;
-    h.set_gas(gas).await;
+    assert_eq!(grad(&h, token).await.unwrap(), GradStep::ApproveWvara);
+    h.set_wvara_paused(true);
     assert!(grad(&h, token).await.is_err());
-    h.set_gas(gas_config()).await;
+    h.set_wvara_paused(false);
     h.system().run_to_block(h.system().block_height() + 1_001);
     h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap().unwrap();
     assert_eq!(h.info(token).await.state, LaunchState::Aborted);
@@ -204,13 +203,13 @@ async fn fb_concurrency_locks_hold() {
     assert!(fees_paid <= vara(2_000) / 200 + vara(1), "paid once: {fees_paid}");
     assert_eq!(h.info(token).await.creator_fees, 0);
     inv(&h, &[token], &[BUYER, BUYER2], "claims").await;
-    // fail at FindOrCreatePair, then retry-graduate + unwind in one block
+    // fail at ApproveWvara (wVARA paused), then retry-graduate + unwind in one block
     assert_eq!(grad(&h, token).await.unwrap(), GradStep::FindOrCreatePair);
-    let mut gas = gas_config();
-    gas.gas_for_create_pair = 1_000_000;
-    h.set_gas(gas).await;
+    assert_eq!(grad(&h, token).await.unwrap(), GradStep::ApproveToken);
+    assert_eq!(grad(&h, token).await.unwrap(), GradStep::ApproveWvara);
+    h.set_wvara_paused(true);
     assert!(grad(&h, token).await.is_err());
-    h.set_gas(gas_config()).await;
+    h.set_wvara_paused(false);
     h.system().run_to_block(h.system().block_height() + 1_001); // past the unwind delay
     let g = queue_launchpad_call(&h, KEEPER, "Graduate", (token,), 0);
     let u = queue_launchpad_call(&h, BUYER, "Unwind", (token,), 0);
@@ -392,17 +391,22 @@ async fn fb_fail_every_step_then_resume() {
         if h.info(token).await.state == LaunchState::Graduated {
             break;
         }
-        let mut gas = gas_config();
-        match step.clone() {
-            GradStep::AddLiquidity => gas.gas_for_add_liquidity = 105_000_000_000, // just above pair full_tx
-            GradStep::FindOrCreatePair => gas.gas_for_create_pair = 1_000_000,
-            _ => gas.gas_for_token_ops = 1_000_000,
-        }
         if !failures.iter().any(|(s, _): &(GradStep, String)| *s == step) {
-            h.set_gas(gas).await;
-            let r = grad(&h, token).await;
-            failures.push((step.clone(), format!("{r:?}")));
-            h.set_gas(gas_config()).await;
+            // A message with too little gas for the step (anyone can send one).
+            let program = h.system().get_program(h.launchpad_id).unwrap();
+            program.send_bytes_with_gas(BUYER, encode_call("Launchpad", "Graduate", (token,)), 30_000_000_000, 0);
+            h.system().run_to_block(h.system().block_height() + 3);
+            inv(&h, &[token], &[BUYER, BUYER2], &format!("starved {step:?}")).await;
+            // A real failure of the dependency where the step needs wVARA (paused wVARA).
+            let r = if matches!(step, GradStep::WrapVara | GradStep::ApproveWvara | GradStep::AddLiquidity) {
+                h.set_wvara_paused(true);
+                let r = grad(&h, token).await;
+                h.set_wvara_paused(false);
+                format!("{r:?}")
+            } else {
+                String::from("starved only")
+            };
+            failures.push((step.clone(), r));
             inv(&h, &[token], &[BUYER, BUYER2], &format!("failed {step:?}")).await;
         }
         let r = grad(&h, token).await;

@@ -189,21 +189,43 @@ async fn interleaved_trade_is_rejected_while_one_is_in_flight() {
     assert_eq!(vft_balance(h.system(), token, actor(BUYER2)), U256::zero());
 }
 
+/// A buy whose token transfer cannot be sent reverts the curve and refunds the buyer in the same
+/// message. Gas budgets below the measured floors are refused (audit 2026-12-03, H-03), so the
+/// transfer is starved through the buyer's own gas instead: with token operations dearer than
+/// the reply deposit, some gas limits pay for the refund but not for the transfer.
 #[tokio::test]
 async fn failed_transfer_reverts_curve_and_refunds_buyer() {
+    const GIGA: u64 = 1_000_000_000;
     let h = setup().await;
     let token = h.launch("Trade Eight", "T8").await;
     let mut gas = gas_config();
-    gas.gas_for_token_ops = 1; // VFT transfer runs out of gas -> error reply
+    gas.gas_for_token_ops = 25 * GIGA;
+    gas.gas_for_reply_deposit = 10 * GIGA;
     h.set_gas(gas).await;
-    let before = h.balance(BUYER);
-    let res = h
-        .svc()
-        .buy(token, U256::zero(), u32::MAX)
-        .with_params(|p| p.with_actor_id(actor(BUYER)).with_value(vara(40)))
-        .await
-        .unwrap();
-    assert_eq!(res, Err(launchpad_client::LaunchpadError::TransferFailed));
+    let program = h.system().get_program(h.launchpad_id).unwrap();
+    let payload = launchpad_app::wire::encode_call("Launchpad", "Buy", (token, U256::zero(), u32::MAX));
+    let mut found = None;
+    for limit in (12..45).map(|g| g * GIGA) {
+        let before = h.balance(BUYER);
+        let mid = program.send_bytes_with_gas(BUYER, payload.clone(), limit, vara(40));
+        let res = h.system().run_next_block();
+        let reply = res.log().iter().find(|log| log.reply_to() == Some(mid)).map(|log| log.payload().to_vec());
+        let decoded = reply.and_then(|r| {
+            launchpad_app::wire::decode_reply::<Result<launchpad_client::TradeReceipt, launchpad_client::LaunchpadError>>(
+                "Launchpad", "Buy", &r,
+            )
+            .ok()
+        });
+        match decoded {
+            Some(Err(launchpad_client::LaunchpadError::TransferFailed)) => {
+                found = Some(before);
+                break;
+            }
+            Some(other) => core::panic!("the transfer went out at {} Ggas before any refund window: {other:?}", limit / GIGA),
+            None => assert!(h.info(token).await.busy.is_none(), "a trapped buy leaves nothing behind"),
+        }
+    }
+    let before = found.expect("no gas limit paid for the refund but not for the transfer");
     let info = h.info(token).await;
     assert!(info.busy.is_none());
     assert_eq!(info.escrow, 0);

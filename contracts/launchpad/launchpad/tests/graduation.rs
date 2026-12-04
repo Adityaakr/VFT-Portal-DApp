@@ -177,21 +177,21 @@ async fn failed_step_is_resumable_and_charges_the_pair_fee_once() {
     let pool_vara = h.info(token).await.pool_vara;
 
     assert_eq!(graduate_step(&h, token).await.unwrap(), GradStep::FindOrCreatePair);
-    let mut gas = gas_config();
-    gas.gas_for_create_pair = 1_000_000; // factory runs out of gas -> error reply
-    h.set_gas(gas).await;
+    assert_eq!(graduate_step(&h, token).await.unwrap(), GradStep::ApproveToken);
+    assert_eq!(graduate_step(&h, token).await.unwrap(), GradStep::ApproveWvara);
+    h.set_wvara_paused(true); // the wVARA approval is refused -> error reply
     let failed = graduate_step(&h, token).await;
     assert!(
-        matches!(failed, Err(launchpad_client::LaunchpadError::GraduationFailed { step: GradStep::FindOrCreatePair, retryable: true, .. })),
+        matches!(failed, Err(launchpad_client::LaunchpadError::GraduationFailed { step: GradStep::ApproveWvara, retryable: true, .. })),
         "{failed:?}"
     );
     let info = h.info(token).await;
     assert_eq!(info.state, LaunchState::Failed);
     assert!(!info.lock);
-    assert!(!info.pair_created_by_us, "a failed CreatePair must not be booked");
+    assert!(info.pair_created_by_us, "the pair fee was fronted by the reserve");
     assert_eq!(h.liabilities().await, liabilities_ready - pool_vara);
 
-    h.set_gas(gas_config()).await;
+    h.set_wvara_paused(false);
     loop {
         if graduate_step(&h, token).await.unwrap() == GradStep::Done {
             break;
@@ -212,15 +212,16 @@ async fn unwind_after_wrap_recovers_the_pool_vara_for_sellers() {
     sell_out(&h, token).await;
     let escrow_ready = h.info(token).await.escrow;
     assert_eq!(graduate_step(&h, token).await.unwrap(), GradStep::FindOrCreatePair);
-    let mut gas = gas_config();
-    gas.gas_for_create_pair = 1_000_000;
-    h.set_gas(gas).await;
+    assert_eq!(graduate_step(&h, token).await.unwrap(), GradStep::ApproveToken);
+    assert_eq!(graduate_step(&h, token).await.unwrap(), GradStep::ApproveWvara);
+    h.set_wvara_paused(true);
     assert!(graduate_step(&h, token).await.is_err());
     assert_eq!(h.info(token).await.state, LaunchState::Failed);
 
     let early = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
     assert!(err_text(&early).contains("NotUnwindable"), "{}", err_text(&early));
     h.system().run_to_block(h.system().block_height() + 1_001);
+    h.set_wvara_paused(false);
     h.svc()
         .unwind(token)
         .with_params(|p| p.with_actor_id(actor(KEEPER)))

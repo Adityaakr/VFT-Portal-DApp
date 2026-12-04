@@ -208,3 +208,50 @@ async fn c03_dependencies_are_immutable_and_changes_are_announced() {
         assert!(announced, "{method} emits an event");
     }
 }
+
+// ------------------------------------------------------------------------------- H-03
+
+/// H-03 / M-03: no gas budget below the measured floor is accepted, by the constructor or by
+/// `SetGas`, so the admin cannot make every token call fail; a value at the floor still runs the
+/// whole flow.
+#[tokio::test]
+async fn h03_gas_budgets_have_floors_and_the_floors_work() {
+    use launchpad_app::service::{
+        MIN_GAS_FOR_ADD_LIQUIDITY, MIN_GAS_FOR_CREATE_PAIR, MIN_GAS_FOR_TOKEN_OPS, MIN_GAS_FOR_VFT_INIT, MIN_REPLY_DEPOSIT,
+    };
+    let floors = launchpad_client::GasConfig {
+        gas_for_vft_init: MIN_GAS_FOR_VFT_INIT,
+        gas_for_token_ops: MIN_GAS_FOR_TOKEN_OPS,
+        gas_for_reply_deposit: MIN_REPLY_DEPOSIT,
+        reply_timeout: 100,
+        gas_for_create_pair: MIN_GAS_FOR_CREATE_PAIR,
+        gas_for_add_liquidity: MIN_GAS_FOR_ADD_LIQUIDITY,
+    };
+    let h = setup().await;
+    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    let below = [
+        launchpad_client::GasConfig { gas_for_vft_init: MIN_GAS_FOR_VFT_INIT - 1, ..floors.clone() },
+        launchpad_client::GasConfig { gas_for_token_ops: 0, ..floors.clone() },
+        launchpad_client::GasConfig { gas_for_token_ops: MIN_GAS_FOR_TOKEN_OPS - 1, ..floors.clone() },
+        launchpad_client::GasConfig { gas_for_reply_deposit: MIN_REPLY_DEPOSIT - 1, ..floors.clone() },
+        launchpad_client::GasConfig { gas_for_create_pair: MIN_GAS_FOR_CREATE_PAIR - 1, ..floors.clone() },
+        launchpad_client::GasConfig { gas_for_add_liquidity: MIN_GAS_FOR_ADD_LIQUIDITY - 1, ..floors.clone() },
+    ];
+    for gas in below {
+        let res = h.svc().set_gas(gas.clone()).with_params(admin).await;
+        assert!(err_text(&res).contains("BadConfig"), "{gas:?} accepted: {}", err_text(&res));
+    }
+    assert_eq!(h.svc().config().await.unwrap().gas.gas_for_token_ops, gas_config().gas_for_token_ops);
+
+    // Everything works at the floors: trade, sell, graduate, claim.
+    h.svc().set_gas(floors).with_params(admin).await.unwrap();
+    let token = h.launch("Floor Gas", "FG").await;
+    h.buy(token, BUYER2, vara(300)).await;
+    let held = vft_balance(h.system(), token, actor(BUYER2));
+    h.sell(token, BUYER2, held / 2).await;
+    h.buy(token, BUYER, vara(1_000)).await;
+    grad_to_done(&h, token).await;
+    let paid = h.svc().claim_creator_fees(token).with_params(|p| p.with_actor_id(actor(CREATOR))).await.unwrap();
+    assert!(paid.unwrap() > 0);
+    assert_solvent(&h).await;
+}

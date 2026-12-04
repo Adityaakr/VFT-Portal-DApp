@@ -60,18 +60,18 @@ async fn starved_buy_at_any_gas_is_recoverable() {
     core::panic!("buy never ran");
 }
 
-/// Starves `FindOrCreatePair` of gas, which anyone can do by front-running the keeper with a
-/// low-gas `graduate`, so the launch is `Failed` at an unwindable step.
+/// Makes `ApproveWvara` fail for real (wVARA paused, as the bridge pauser can do), so the launch
+/// is `Failed` at an unwindable step. wVARA stays paused; the caller resumes it.
 async fn force_early_failure(h: &Harness, token: ActorId) {
-    let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
-    assert_eq!(step.unwrap().unwrap(), GradStep::FindOrCreatePair);
-    let mut gas = gas_config();
-    gas.gas_for_create_pair = 1_000_000;
-    h.set_gas(gas).await;
+    for expected in [GradStep::FindOrCreatePair, GradStep::ApproveToken, GradStep::ApproveWvara] {
+        let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
+        assert_eq!(step.unwrap().unwrap(), expected);
+    }
+    h.set_wvara_paused(true);
     let failed = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
     assert!(failed.unwrap().is_err());
-    h.set_gas(gas_config()).await;
-    assert_eq!(h.info(token).await.state, LaunchState::Failed);
+    let info = h.info(token).await;
+    assert_eq!((info.state, info.step), (LaunchState::Failed, GradStep::ApproveWvara));
 }
 
 async fn unwind_text(h: &Harness, token: ActorId) -> String {
@@ -88,8 +88,9 @@ async fn forced_early_failure_is_retried_not_unwound() {
     force_early_failure(&h, token).await;
     assert!(unwind_text(&h, token).await.contains("NotUnwindable"));
 
+    h.set_wvara_paused(false);
     let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
-    assert_eq!(step.unwrap().unwrap(), GradStep::ApproveToken);
+    assert_eq!(step.unwrap().unwrap(), GradStep::AddLiquidity);
     assert_eq!(h.info(token).await.failed_since, None, "a completed step clears the failure");
     for _ in 0..20 {
         let step = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
@@ -111,16 +112,13 @@ async fn persistent_early_failure_unwinds_after_the_timeout() {
     let since = h.info(token).await.failed_since.expect("failure recorded");
 
     h.system().run_to_block(since + 600);
-    let mut gas = gas_config();
-    gas.gas_for_create_pair = 1_000_000;
-    h.set_gas(gas).await;
     let retry = h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await;
     assert!(retry.unwrap().is_err());
-    h.set_gas(gas_config()).await;
     assert_eq!(h.info(token).await.failed_since, Some(since), "a failed retry keeps the first failure");
     assert!(unwind_text(&h, token).await.contains("NotUnwindable"));
 
     h.system().run_to_block(since + 1_000);
+    h.set_wvara_paused(false);
     h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
     assert_eq!(h.info(token).await.state, LaunchState::Aborted);
 }
@@ -196,6 +194,7 @@ async fn admin_setters_are_bounded_and_live_launches_keep_their_timeout() {
     h.system().run_to_block(since + 700);
     assert!(unwind_text(&h, token).await.contains("NotUnwindable"), "the launch keeps its 1000 blocks");
     h.system().run_to_block(since + 1_000);
+    h.set_wvara_paused(false);
     h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
 }
 

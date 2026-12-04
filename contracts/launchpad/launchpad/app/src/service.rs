@@ -318,8 +318,20 @@ pub const DAY_BLOCKS: u32 = 28_800;
 
 /// Most gas one message may carry on Vara (the per-block limit).
 pub const MAX_MESSAGE_GAS: u64 = 750_000_000_000;
-/// Enough for `handle_reply` to re-credit a bounced payout.
-pub const MIN_REPLY_DEPOSIT: u64 = 1_000_000_000;
+/// Lowest accepted gas budgets (audit 2026-12-03, H-03 and M-03). With less, every sell, buy,
+/// graduation step and unwind would fail at once, so not even the admin may set less. Measured
+/// in gtest 1.10 against the RivrDEX, wVARA and token programs this repository tests with
+/// (`docs/audit-2026-12-03-fixes.md`): a token operation needs 3 Ggas, a token constructor less
+/// than 5 Ggas, `handle_reply` 2 Ggas to book a wVARA mint or re-credit a bounced payout. The
+/// floors keep at least twice that. The two RivrDEX calls are bounded by what the factory and the
+/// pair themselves demand (200 Ggas to spawn a pair and a 100 Ggas `gas_for_full_tx` in the
+/// shipped factory config; measured 220 and 120 Ggas): re-check them against the factory a
+/// deployment uses.
+pub const MIN_GAS_FOR_TOKEN_OPS: u64 = 10_000_000_000;
+pub const MIN_GAS_FOR_VFT_INIT: u64 = 10_000_000_000;
+pub const MIN_REPLY_DEPOSIT: u64 = 10_000_000_000;
+pub const MIN_GAS_FOR_CREATE_PAIR: u64 = 240_000_000_000;
+pub const MIN_GAS_FOR_ADD_LIQUIDITY: u64 = 140_000_000_000;
 pub const REPLY_TIMEOUT_BLOCKS: core::ops::RangeInclusive<u32> = 10..=1_000;
 /// Gives the keeper time to retry a forced failure before anyone may unwind (about 30 minutes
 /// to 30 days at 3 s blocks).
@@ -366,6 +378,10 @@ pub fn validate_config(c: &Config) {
     let g = &c.gas;
     check(REPLY_TIMEOUT_BLOCKS.contains(&g.reply_timeout), "reply timeout");
     check(g.gas_for_reply_deposit >= MIN_REPLY_DEPOSIT, "reply deposit");
+    check(g.gas_for_token_ops >= MIN_GAS_FOR_TOKEN_OPS, "token ops gas");
+    check(g.gas_for_vft_init >= MIN_GAS_FOR_VFT_INIT, "token init gas");
+    check(g.gas_for_create_pair >= MIN_GAS_FOR_CREATE_PAIR, "create pair gas");
+    check(g.gas_for_add_liquidity >= MIN_GAS_FOR_ADD_LIQUIDITY, "add liquidity gas");
     let launch = [g.gas_for_vft_init, g.gas_for_token_ops, VALUE_SEND, VALUE_SEND];
     let costliest = ALL_STEPS
         .iter()
