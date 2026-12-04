@@ -938,3 +938,60 @@ async fn p2a08_p2c16_config_and_admin_edges() {
     let accept = h.svc().accept_admin().with_params(|p| p.with_actor_id(actor(BUYER))).await;
     assert!(err_text(&accept).contains("NotPendingAdmin"), "{}", err_text(&accept));
 }
+
+/// P2B-03b: a third party's dust `AddLiquidity` sent just before a stall longer than the pair's
+/// reply timeout leaves the RivrDEX pair `Busy` for good, before the launch even sells out.
+/// Listing then needs RivrDEX to clear its pair, but the launch must not be frozen for ever:
+/// its graduation fails, the unwind clock starts, and holders redeem after the timeout.
+#[tokio::test]
+async fn p2b03b_a_pair_left_busy_before_graduation_ends_unwindable() {
+    let h = setup().await;
+    let system = h.system();
+    let mut token = ActorId::zero();
+    for c in "cdfghjkpqxyz".chars() {
+        let t = h.launch(&format!("Busy Pair {c}"), &format!("BP{}", c.to_ascii_uppercase())).await;
+        if h.wvara < t {
+            token = t;
+            break;
+        }
+    }
+    assert!(!token.is_zero(), "no token sorted after wVARA");
+    h.buy(token, BUYER, vara(100)).await;
+
+    call_raw(system, h.factory, BUYER2, encode_call("Factory", "CreatePair", (h.wvara, token)), vara(1));
+    let pair = factory_get_pair(system, h.factory, h.wvara, token);
+    call_raw(system, h.wvara, BUYER2, encode_call("VftNativeExchange", "Mint", ()), vara(1));
+    vft_approve(system, h.wvara, BUYER2, pair, U256::from(1_000u32));
+    system.get_program(pair).unwrap().send_bytes_with_gas(
+        BUYER2,
+        encode_call("Pair", "AddLiquidity", (U256::from(1_000u32), U256::one(), U256::zero(), U256::zero(), u64::MAX)),
+        300 * GIGA,
+        0,
+    );
+    assert!(step_one(system), "the pair took its lock and asked wVARA for the dust");
+    for _ in 0..101 {
+        system.run_next_block_with_allowance(1);
+    }
+    system.run_to_block(system.block_height() + 6);
+    let lock: u8 = query(system, pair, "Pair", "Lock", ());
+    assert_ne!(lock, 0, "the stall left the pair Busy (the precondition of P2B-03b)");
+
+    h.buy(token, BUYER, vara(1_000)).await;
+    assert_eq!(h.info(token).await.state, LaunchState::Ready);
+    for _ in 0..12 {
+        if grad(&h, token).await == Ok(GradStep::Done) {
+            break;
+        }
+    }
+    let info = h.info(token).await;
+    assert_ne!(info.state, LaunchState::Graduated, "a Busy pair cannot take the deposit");
+    let since = info.failed_since.expect("the failed deposit starts the unwind clock");
+    system.run_to_block((since + 1_001).max(system.block_height() + 1));
+    h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER2))).await.unwrap().unwrap();
+    assert_eq!(h.info(token).await.state, LaunchState::Aborted);
+    let held = vft_balance(system, token, actor(BUYER));
+    let before = h.balance(BUYER);
+    h.sell(token, BUYER, held).await;
+    assert!(h.balance(BUYER) > before, "the holder redeems");
+    assert_solvent(&h).await;
+}
