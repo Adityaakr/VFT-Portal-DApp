@@ -6,7 +6,9 @@ const VARA = BigInt(10) ** BigInt(12)
 
 /** A launch as the shipped config creates it (1e9 supply, 800M on the curve, raise 1,414,000 VARA). */
 export function makeLaunch(overrides: Partial<Launch> = {}): Launch {
-	return {
+	// Untyped, then cast: it also carries the fields the next generated client adds
+	// (`lock_owner`, `deposit_sent_at`), so it compiles before and after the regeneration.
+	const base = {
 		token: `0x${'1'.repeat(64)}`,
 		creator: `0x${'2'.repeat(64)}`,
 		name: 'Test Token',
@@ -49,6 +51,8 @@ export function makeLaunch(overrides: Partial<Launch> = {}): Launch {
 		fee_bps: 100,
 		creator_fee_bps: 50,
 		graduation_creator_share_bps: 5000,
-		...overrides,
+		lock_owner: null,
+		deposit_sent_at: 0,
 	}
+	return { ...base, ...overrides } as Launch
 }
