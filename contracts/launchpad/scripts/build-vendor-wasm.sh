@@ -10,6 +10,11 @@ VARA_AMM_REV=262a01ae3f91edfda54706e10b9ab6bd3a42f917
 AWESOME_SAILS_REV=1ec79913e969b75d016c63c4d78d8eb913eb13b9 # full hash: a short one is not a pin (audit 2026-12-03, L0-04)
 AWESOME_SAILS_URL=https://github.com/gear-tech/awesome-sails
 TOOLCHAIN=1.91.0
+# The wVARA stand-in's sails-rs. awesome-sails' own Cargo.lock holds 0.10.2, whose generated service
+# code drops the value of a reply whose result is `()` (sails-macros-core 0.10.4 sends it), so its
+# VftNativeExchange would not pay VARA back and the launchpad's unwind tests fail. The tests have
+# always run against a 0.10.4 build.
+WVARA_SAILS_RS=0.10.4
 vendor="${VENDOR_DIR:-../../vendor}"
 out="${TESTS_WASM_DIR:-tests-wasm}"
 mkdir -p "$vendor" "$out"
@@ -69,6 +74,7 @@ check_generated() { # workspace dir, cargo package: its one generated lockfile u
 check_awesome_sails "$amm/Cargo.lock"
 seed_lock "$amm" factory
 seed_lock "$amm" pair
+(cd "$sails" && cargo "+$TOOLCHAIN" update --quiet -p sails-rs --precise "$WVARA_SAILS_RS")
 seed_lock "$sails" tests/awesome-sails-test/app
 
 # Clean builds of the programs, so each has exactly one generated project to check.
@@ -83,7 +89,9 @@ for program in factory pair; do
     check_awesome_sails "$generated"
 done
 generated=$(check_generated "$sails" awesome-sails-test-app)
-echo "awesome-sails is $AWESOME_SAILS_REV in vara-amm and in the factory and pair builds; every program used its workspace's Cargo.lock"
+used=$(lock_entries "$generated" | awk '$1 == "sails-rs" { print $2 }')
+[[ "$used" == "$WVARA_SAILS_RS" ]] || die "the wVARA build used sails-rs ${used:-none}, not $WVARA_SAILS_RS"
+echo "awesome-sails is $AWESOME_SAILS_REV in vara-amm and in the factory and pair builds; every program used its workspace's Cargo.lock; wVARA used sails-rs $WVARA_SAILS_RS"
 
 cp "$amm/target/wasm32-gear/release/factory.opt.wasm" "$out/rivr_factory.opt.wasm"
 cp "$amm/target/wasm32-gear/release/pair.opt.wasm" "$out/rivr_pair.opt.wasm"
