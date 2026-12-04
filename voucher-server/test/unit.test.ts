@@ -218,15 +218,22 @@ test('ECDSA signatures are refused, so junk cannot trigger public-key recovery (
 	assert.ok(performance.now() - started < 200, '200 junk 65-byte signatures are cheap to refuse')
 })
 
-test('a signed request is accepted once', () => {
+test('a signed request is accepted once, and a full guard forgets its oldest entry (P4A-01)', () => {
 	let now = 1_000_000
 	const guard = new ReplayGuard(300_000, () => now, 2)
+	assert.equal(guard.seen('0xa', now), false)
 	assert.equal(guard.claim('0xa', now), true)
+	assert.equal(guard.seen('0xa', now), true)
 	assert.equal(guard.claim('0xa', now), false, 'replayed')
 	assert.equal(guard.claim('0xa', now + 1), true, 'a new timestamp is a new request')
-	assert.equal(guard.claim('0xb', now), false, 'full: refuse rather than forget')
+	// Full: the next caller is still served (the old guard refused everyone from here on).
+	assert.equal(guard.claim('0xb', now), true, 'full: forget the oldest rather than refuse')
+	assert.equal(guard.size, 2)
+	assert.equal(guard.seen('0xa', now), false, 'the oldest entry went')
+	assert.equal(guard.seen('0xa', now + 1), true)
 	now += 300_002
-	assert.equal(guard.claim('0xb', now), true, 'expired entries make room')
+	assert.equal(guard.seen('0xb', now - 300_002), false, 'expired entries no longer count')
+	assert.equal(guard.claim('0xc', now), true)
 })
 
 test('client ip is taken from the right of X-Forwarded-For by hop count', () => {

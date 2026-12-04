@@ -77,6 +77,8 @@ async function main() {
 	const replays = new ReplayGuard()
 	const perIp = new SlidingCap(3600_000, cfg.perIpPerHour)
 	const global = new SlidingCap(3600_000, cfg.globalPerHour)
+	const attempts = new SlidingCap(60_000, cfg.requestsPerIpPerMinute)
+	const verifications = new SlidingCap(1000, cfg.signatureChecksPerSecond)
 	// IPs are logged only as a short hash, salted per process so it cannot be reversed by listing.
 	const logSalt = randomBytes(16)
 	const ipTag = (ip: string) => createHash('sha256').update(logSalt).update(ip).digest('hex').slice(0, 8)
@@ -230,6 +232,8 @@ async function main() {
 				replays,
 				perIp,
 				global,
+				attempts,
+				verifications,
 				queued: () => queued,
 				issue: (spender) =>
 					serial(async () => {

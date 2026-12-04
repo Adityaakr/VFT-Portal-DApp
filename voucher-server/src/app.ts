@@ -57,8 +57,14 @@ export type VoucherRoute = {
 	storeOk: () => boolean
 	limiter: IssueLimiter
 	replays: ReplayGuard
+	/** Vouchers per client network per hour. */
 	perIp: SlidingCap
+	/** Vouchers per hour, all clients together. */
 	global: SlidingCap
+	/** Every request per client network, counted before the body is even read. */
+	attempts: SlidingCap
+	/** Signature checks, all clients together: bounds the CPU a flood of forged requests takes. */
+	verifications: SlidingCap
 	/** Requests waiting for the issuer right now. */
 	queued: () => number
 	/** Issues one voucher to `spender` (re-checks the wallet limit inside the issuer's queue). */
@@ -104,6 +110,15 @@ export function createHandler(deps: AppDeps) {
 
 		try {
 			if (!v.storeOk()) throw new HttpError(503, 'sponsorship is paused')
+			// Cheapest checks first; the signature, the only costly step, comes last (M-19).
+			const ip = clientIp(req.headers['x-forwarded-for'], req.socket.remoteAddress, v.proxyHops)
+			if (!ip) throw new HttpError(400, 'cannot determine the client address')
+			const bucket = ipBucket(ip)
+			if (!v.attempts.allow(bucket)) throw new HttpError(429, 'too many requests from this network, slow down')
+			// Peeks only: these are recorded once the request has passed every check.
+			if (v.queued() >= MAX_QUEUED || !v.global.hasRoom('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
+			if (!v.perIp.hasRoom(bucket)) throw new HttpError(429, 'too many sponsored launches from this network')
+
 			const body = await readJson(req)
 			const spender = normaliseAddress(body.address, (a) => decodeAddress(a))
 			if (!spender) throw new HttpError(400, 'invalid address')
@@ -112,22 +127,24 @@ export function createHandler(deps: AppDeps) {
 			if (!Number.isSafeInteger(timestamp) || Math.abs(now - (timestamp as number)) > SIGNATURE_WINDOW_MS) {
 				throw new HttpError(400, 'timestamp must be unix milliseconds within 5 minutes of server time', { serverTime: now })
 			}
+			// A replayed request is 409 whatever happened to the original; a new request from a
+			// wallet that already has its voucher is 429 (P4A-15).
+			if (v.replays.seen(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
+			const wait = v.limiter.retryAfterMs(spender)
+			if (wait > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day', { retryAfterMs: wait })
+			if (!v.verifications.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
 			if (!verifySponsorSignature(spender, timestamp as number, body.signature)) {
 				throw new HttpError(401, 'invalid signature')
 			}
 
-			const wait = v.limiter.retryAfterMs(spender)
-			if (wait > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day', { retryAfterMs: wait })
+			// Only a request that passed everything is counted and remembered (the peeks above were
+			// before an await, so the caps are checked again as they are taken).
+			if (!v.perIp.allow(bucket)) throw new HttpError(429, 'too many sponsored launches from this network')
+			if (!v.global.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
 			if (!v.replays.claim(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
-			// The global cap comes first, so a flood that is refused anyway never grows the per-IP map.
-			if (v.queued() >= MAX_QUEUED || !v.global.hasRoom('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
-			const ip = clientIp(req.headers['x-forwarded-for'], req.socket.remoteAddress, v.proxyHops)
-			if (!ip) throw new HttpError(400, 'cannot determine the client address')
-			if (!v.perIp.allow(ipBucket(ip))) throw new HttpError(429, 'too many sponsored launches from this network')
-			v.global.allow('all')
 
 			const voucherId = await v.issue(spender)
-			v.log(`[voucher] issued ${voucherId} to ${spender} from ip#${v.ipTag(ipBucket(ip))}`)
+			v.log(`[voucher] issued ${voucherId} to ${spender} from ip#${v.ipTag(bucket)}`)
 			return json(res, 200, { voucherId, durationBlocks: v.durationBlocks, gasLimit: v.launchGas.toString() }, origin)
 		} catch (e) {
 			if (e instanceof HttpError) return json(res, e.status, { error: e.message, ...e.extra }, origin)

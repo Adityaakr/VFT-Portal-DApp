@@ -59,6 +59,10 @@ export function loadConfig(env: Env) {
 		windowMs: num(env, 'RATE_LIMIT_HOURS', '24', 1, 8760, false) * 3600_000,
 		perIpPerHour: num(env, 'PER_IP_PER_HOUR', '3', 1, 1000),
 		globalPerHour: num(env, 'GLOBAL_PER_HOUR', '120', 1, 100_000),
+		// Every POST /voucher per client network, counted before the body is read (M-19).
+		requestsPerIpPerMinute: num(env, 'REQUESTS_PER_IP_PER_MINUTE', '10', 1, 10_000),
+		// Signature checks per second for all clients together; beyond it requests get 503.
+		signatureChecksPerSecond: num(env, 'SIGNATURE_CHECKS_PER_SECOND', '50', 1, 10_000),
 		// Stop issuing below this issuer balance, so a drained wallet is noticed before it is empty.
 		issuerFloorPlanck: vara(env, 'ISSUER_FLOOR_VARA', '200', 0, 1e9),
 		// The most one voucher may be worth and the most all vouchers of one UTC day may be worth.

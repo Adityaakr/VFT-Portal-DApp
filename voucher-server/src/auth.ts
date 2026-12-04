@@ -46,9 +46,16 @@ export function verifySponsorSignature(address: `0x${string}`, timestamp: number
 	return false
 }
 
-/** Remembers each (address, timestamp) for as long as its timestamp stays acceptable. */
+/**
+ * Remembers each accepted (address, timestamp) for as long as its timestamp stays acceptable.
+ *
+ * It is a courtesy check (a replay gets a clear 409), not the abuse control: the persisted
+ * one-voucher-per-wallet limiter is what stops a second voucher. So when it is full it forgets
+ * its oldest entry instead of refusing everyone (P4A-01), and the caller only stores requests
+ * that passed every limit and the signature check, which bounds how fast it can fill.
+ */
 export class ReplayGuard {
-	private seen = new Map<string, number>()
+	private entries = new Map<string, number>()
 
 	constructor(
 		private readonly windowMs = SIGNATURE_WINDOW_MS,
@@ -56,16 +63,31 @@ export class ReplayGuard {
 		private readonly maxKeys = 50_000
 	) {}
 
-	/** False when this pair was already used, or when the guard is full (fail closed). */
+	/** Whether this pair was already accepted (and has not expired); records nothing. */
+	seen(address: string, timestamp: number): boolean {
+		const until = this.entries.get(`${address}:${timestamp}`)
+		return until !== undefined && until >= this.now()
+	}
+
+	/** Records the pair; false when it was already recorded. Never refuses because it is full. */
 	claim(address: string, timestamp: number): boolean {
-		const t = this.now()
 		const key = `${address}:${timestamp}`
-		if (this.seen.has(key)) return false
-		if (this.seen.size >= this.maxKeys) {
-			for (const [k, until] of this.seen) if (until < t) this.seen.delete(k)
-			if (this.seen.size >= this.maxKeys) return false
+		if (this.seen(address, timestamp)) return false
+		if (this.entries.size >= this.maxKeys) {
+			const t = this.now()
+			for (const [k, until] of this.entries) if (until < t) this.entries.delete(k)
+			// Still full: drop the oldest entries (the map keeps insertion order).
+			for (const k of this.entries.keys()) {
+				if (this.entries.size < this.maxKeys) break
+				this.entries.delete(k)
+			}
 		}
-		this.seen.set(key, timestamp + this.windowMs)
+		this.entries.delete(key)
+		this.entries.set(key, timestamp + this.windowMs)
 		return true
+	}
+
+	get size() {
+		return this.entries.size
 	}
 }

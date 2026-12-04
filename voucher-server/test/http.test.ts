@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { ALLOWED, serve, voucherRoute } from './helpers.ts'
+import { ReplayGuard } from '../src/auth.ts'
+import { SlidingCap } from '../src/rate-limit.ts'
+import { ALLOWED, CountingCap, post, serve, signedRequest, voucherRoute } from './helpers.ts'
 
 const health = () => ({ status: 200, body: { ok: true, issuer: `0x${'22'.repeat(32)}` } })
 
@@ -45,6 +47,84 @@ test('without the voucher route only /health is served', async () => {
 		assert.equal((await fetch(`${app.url}/health`)).status, 200)
 		const r = await fetch(`${app.url}/voucher`, { method: 'POST', body: '{}', headers: { Origin: ALLOWED } })
 		assert.equal(r.status, 404)
+	} finally {
+		await app.close()
+	}
+})
+
+test('a network over its voucher cap is refused before any signature check or replay record (M-19, P4A-01)', async () => {
+	const verifications = new CountingCap(1000, 1000)
+	const replays = new ReplayGuard(300_000, Date.now, 5)
+	const route = voucherRoute({ proxyHops: 1, verifications, replays })
+	const app = await serve({ origins: [ALLOWED], health, voucher: route })
+	try {
+		// The attacker's network takes its 3 vouchers, then floods with fresh signed requests.
+		for (let i = 0; i < 3; i++) assert.equal((await post(app.url, (await signedRequest()).body, '203.0.113.9')).status, 200)
+		const checksBefore = verifications.calls
+		const statuses = new Set<number>()
+		for (let i = 0; i < 40; i++) statuses.add((await post(app.url, (await signedRequest()).body, '203.0.113.9')).status)
+		assert.deepEqual([...statuses], [429], 'refused by the per-network cap')
+		assert.equal(verifications.calls, checksBefore, 'no signature was checked for them')
+		assert.equal(replays.size, 3, 'nothing was stored for them')
+
+		// Honest wallets from other networks are served, even with the guard at its size limit.
+		for (let i = 0; i < 4; i++) {
+			const r = await post(app.url, (await signedRequest()).body, `198.51.100.${10 + i}`)
+			assert.equal(r.status, 200, `honest wallet ${i}`)
+		}
+		assert.equal(replays.size, 5, 'the guard stays bounded')
+	} finally {
+		await app.close()
+	}
+})
+
+test('forged requests are throttled per network before their signatures are checked (M-19, P4A-07)', async () => {
+	const verifications = new CountingCap(1000, 1000)
+	const route = voucherRoute({ proxyHops: 1, verifications, attempts: new SlidingCap(60_000, 5) })
+	const app = await serve({ origins: [ALLOWED], health, voucher: route })
+	try {
+		const { address } = await signedRequest()
+		const forged = { address, timestamp: Date.now(), signature: `0x${'ab'.repeat(64)}` }
+		const statuses: number[] = []
+		for (let i = 0; i < 30; i++) statuses.push((await post(app.url, forged, '203.0.113.7')).status)
+		assert.deepEqual(statuses.slice(0, 5), [401, 401, 401, 401, 401])
+		assert.ok(statuses.slice(5).every((s) => s === 429), 'then refused without any work')
+		assert.equal(verifications.calls, 5, 'only the first five were verified')
+		// Junk that is not even JSON costs a slot too, and nothing more.
+		const junk = await fetch(`${app.url}/voucher`, { method: 'POST', headers: { 'X-Forwarded-For': '203.0.113.7' }, body: 'x' })
+		assert.equal(junk.status, 429)
+		// Another network is unaffected.
+		assert.equal((await post(app.url, (await signedRequest()).body, '198.51.100.20')).status, 200)
+	} finally {
+		await app.close()
+	}
+})
+
+test('a global signature-check budget bounds the CPU a distributed flood can take (M-19, P4A-07)', async () => {
+	const route = voucherRoute({ proxyHops: 1, verifications: new CountingCap(1000, 3) })
+	const app = await serve({ origins: [ALLOWED], health, voucher: route })
+	try {
+		const { address } = await signedRequest()
+		const forged = (i: number) => ({ address, timestamp: Date.now() + i, signature: `0x${'cd'.repeat(64)}` })
+		const statuses: number[] = []
+		for (let i = 0; i < 6; i++) statuses.push((await post(app.url, forged(i), `203.0.113.${i + 1}`)).status)
+		assert.deepEqual(statuses, [401, 401, 401, 503, 503, 503])
+	} finally {
+		await app.close()
+	}
+})
+
+test('a replayed request is 409 and a second request from the same wallet is 429 (P4A-15)', async () => {
+	const app = await serve({ origins: [ALLOWED], health, voucher: voucherRoute({ proxyHops: 1 }) })
+	try {
+		const w = await signedRequest()
+		assert.equal((await post(app.url, w.body, '198.51.100.30')).status, 200)
+		const replay = await post(app.url, w.body, '198.51.100.31')
+		assert.equal(replay.status, 409)
+		assert.match(((await replay.json()) as { error: string }).error, /already used/)
+		const again = await post(app.url, w.sign(Date.now() + 1), '198.51.100.32')
+		assert.equal(again.status, 429)
+		assert.match(((await again.json()) as { error: string }).error, /per wallet/)
 	} finally {
 		await app.close()
 	}
