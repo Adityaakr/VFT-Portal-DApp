@@ -315,6 +315,11 @@ export class SlidingCap {
 		return true
 	}
 
+	/** Gives back the newest slot of `key`: the request it was taken for issued nothing. */
+	release(key: string) {
+		this.events.get(key)?.pop()
+	}
+
 	get size() {
 		return this.events.size
 	}

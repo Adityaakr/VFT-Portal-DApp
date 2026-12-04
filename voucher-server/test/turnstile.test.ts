@@ -69,6 +69,29 @@ test('Cloudflare down, slow, non-200 or refusing our secret fails closed, withou
 	for (const e of errors) assert.ok(!e.includes(SECRET), e)
 })
 
+test('a token solved on another site is refused; test secrets skip the hostname check (R-09)', async () => {
+	const log = { info: () => {}, error: () => {} }
+	const origins = ['https://tokenator.club', 'https://www.tokenator.club']
+	const gate = (hostname: unknown, secret = SECRET) =>
+		turnstileGate({ turnstileSecret: secret, production: true, allowWithoutTurnstile: false, origins }, log, stubFetch({ body: { success: true, hostname } }).fetchImpl)
+	const outcome = async (g: ReturnType<typeof turnstileGate>) => (g.mode === 'on' ? g.verify('tok', '198.51.100.1') : g.mode)
+	assert.equal(await outcome(gate('tokenator.club')), 'ok')
+	assert.equal(await outcome(gate('www.tokenator.club')), 'ok')
+	assert.equal(await outcome(gate('evil.example')), 'invalid', 'solved on a page that copied the site key')
+	assert.equal(await outcome(gate(undefined)), 'invalid', 'no hostname')
+	// Cloudflare's always-pass test secret answers hostname example.com for every site; it checks
+	// nothing, so production refuses it (issuing off) and only development uses it.
+	assert.equal(await outcome(gate('example.com', '1x0000000000000000000000000000000AA')), 'missing')
+	const dev = turnstileGate(
+		{ turnstileSecret: '1x0000000000000000000000000000000AA', production: false, allowWithoutTurnstile: false, origins },
+		log,
+		stubFetch({ body: { success: true, hostname: 'example.com' } }).fetchImpl
+	)
+	assert.equal(await outcome(dev), 'ok')
+	// Without origins (direct callers of verifyTurnstile) nothing changes.
+	assert.equal(await verifyTurnstile(SECRET, 'tok', undefined, stubFetch({ body: { success: true, hostname: 'x' } }).fetchImpl), 'ok')
+})
+
 test('the gate: a secret turns it on; production without one turns issuing off unless overridden (M-20)', async () => {
 	const lines: string[] = []
 	const log = { info: (m: string) => lines.push(`info ${m}`), error: (m: string) => lines.push(`error ${m}`) }

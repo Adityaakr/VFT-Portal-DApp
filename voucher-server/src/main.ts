@@ -12,9 +12,9 @@ import { SailsIdlParser } from 'sails-js-parser'
 
 import { HttpError, type VoucherRoute, createHandler, healthy } from './app.ts'
 import { ReplayGuard } from './auth.ts'
-import { isDevChain, isDevSeed, loadConfig } from './config.ts'
+import { isDevChain, isDevSeed, isProduction, loadConfig } from './config.ts'
 import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
-import { Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
+import { KEEPER_ERA_BLOCKS, Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
 import { LaunchFeeGate, launchFeeFromConfig } from './launch-fee.ts'
 import { TimelockWatch } from './timelock.ts'
@@ -50,6 +50,11 @@ async function main() {
 	if (seeds.some(isDevSeed) && !isDevChain(chainType, genesis)) {
 		throw new Error(`ISSUER_SEED / KEEPER_SEED is a public dev seed; refusing to use it on "${chain}" (${chainType}, genesis ${genesis})`)
 	}
+	// Fail closed: on a public chain the production safeguards apply whatever NODE_ENV says (R-08).
+	const production = isProduction(cfg.production, chainType, genesis)
+	if (production && !cfg.production) {
+		console.log(`[voucher] NODE_ENV is not production, but "${chain}" is a public chain: production safeguards are on`)
+	}
 	const runApi = cfg.mode !== 'keeper'
 	const runKeeper = cfg.mode !== 'api'
 	const issuer = cfg.issuerSeed === undefined ? undefined : await GearKeyring.fromSuri(cfg.issuerSeed)
@@ -79,7 +84,7 @@ async function main() {
 		cfg.mode === 'keeper'
 			? new StateFile(cfg.keeperStateFile ?? join(ROOT, 'keeper-state.json'), console.error)
 			: new StateFile(cfg.stateFile ?? join(ROOT, 'voucher-state.json'), console.error, {
-					requireExisting: cfg.production && !cfg.stateFileInit,
+					requireExisting: production && !cfg.stateFileInit,
 				})
 	const saveQuietly = () => {
 		try {
@@ -134,6 +139,26 @@ async function main() {
 			{
 				head: async () => (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber(),
 				balance: async () => (await read(api.balance.findOut(keeperSigner.address), 'keeper balance')).toBigInt(),
+				nextNonce: async () => (await read(api.rpc.system.accountNextIndex(keeperSigner.address), 'keeper nonce')).toNumber(),
+				// The era of each keeper transaction starts at this block, chosen before signing,
+				// so the keeper knows when it can no longer be included (R-07).
+				// The finalized block, unless finality lags so far that an era from it would be nearly
+				// over; then the best block (the hold is released by the finalized number anyway).
+				checkpoint: async () => {
+					const best = await read(api.rpc.chain.getHeader(), 'checkpoint')
+					const finalized = await read(api.rpc.chain.getHeader(await read(api.rpc.chain.getFinalizedHead(), 'finalized head')), 'checkpoint')
+					const lagging = best.number.toNumber() - finalized.number.toNumber() > KEEPER_ERA_BLOCKS / 2
+					const anchor = lagging ? best : finalized
+					const number = anchor.number.toNumber()
+					return {
+						number,
+						finalized: finalized.number.toNumber(),
+						signing: {
+							blockHash: anchor.hash.toHex(),
+							era: api.registry.createType('ExtrinsicEra', { current: number, period: KEEPER_ERA_BLOCKS }),
+						},
+					}
+				},
 			},
 			sails.services.Launchpad as unknown as LaunchpadPort,
 			keeperSigner,
@@ -238,7 +263,7 @@ async function main() {
 		}, SWEEP_MS)
 
 		// Production without TURNSTILE_SECRET: issuing off and an ERROR now; the keeper is unaffected.
-		const turnstile = turnstileGate(cfg)
+		const turnstile = turnstileGate({ ...cfg, production })
 		// The wallet itself pays the launch fee; the voucher only pays gas (M-05).
 		const launchFee = new LaunchFeeGate({
 			readFee: async () => launchFeeFromConfig(await read(launchpad.Config().call(), 'Config')),

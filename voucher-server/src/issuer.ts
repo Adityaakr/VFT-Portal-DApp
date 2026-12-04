@@ -1,5 +1,5 @@
 import { HttpError } from './app.ts'
-import { describeError, withTimeout } from './util.ts'
+import { describeError, isPoolRefusal, withTimeout } from './util.ts'
 import type { DailyBudget, IssueLimiter, StateFile, VoucherRecord } from './rate-limit.ts'
 
 type Hex = `0x${string}`
@@ -298,7 +298,10 @@ export function submitTx<E, Ev>(
 		.signAndSend(signer, { nonce: -1 }, ({ status, dispatchError, events }) => {
 			if (dispatchError) finish(() => settle.reject(new Rejected(decode.errorName(dispatchError))))
 			else if (status.isInBlock) finish(() => settle.resolve(decode.issuedId(events)))
-			else if (status.isDropped || status.isInvalid || status.isUsurped) finish(() => settle.reject(new Rejected(status.type)))
+			else if (status.isInvalid || status.isUsurped) finish(() => settle.reject(new Rejected(status.type)))
+			// Dropped from this node's pool only: it may have reached other nodes and still be
+			// included, so its fate is unknown, not a refusal (review 2026-12-04, R-10).
+			else if (status.isDropped) finish(() => settle.reject(new Error(`voucher transaction ${status.type}`)))
 		})
 		.then((u) => {
 			unsub = u
@@ -306,7 +309,9 @@ export function submitTx<E, Ev>(
 			return { included }
 		})
 		.catch((e) => {
-			// The pool refused it (bad nonce, priority, balance): nothing was sent.
-			throw new Rejected(describeError(e))
+			const message = describeError(e)
+			// The pool refused it (bad nonce, priority, balance): nothing was sent. Any other
+			// failure (the connection dropped while submitting) may have sent it (R-10).
+			throw isPoolRefusal(message) ? new Rejected(message) : new Error(`voucher submit failed: ${message}`)
 		})
 }

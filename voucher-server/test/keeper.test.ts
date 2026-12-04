@@ -1,7 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { SpendMeter, decide, isTerminal } from '../src/keeper.ts'
+import { KEEPER_ERA_BLOCKS, NonceSource, SpendMeter, decide, isTerminal } from '../src/keeper.ts'
+import { isPoolRefusal } from '../src/util.ts'
 import { MockLaunchpad, VARA, base, keeperFor, tok } from './keeper-mock.ts'
 
 test('a pass reads a bounded set of launches, and finished ones never again (M-21, P4A-08)', async () => {
@@ -75,7 +76,118 @@ test('keeper messages use the pool-aware nonce and carry a tip (M-21, H-01)', as
 	const { keeper } = keeperFor(lp)
 	await keeper.tick(1000)
 	await keeper.idle()
-	assert.deepEqual(lp.calls[0].options, { nonce: -1, tip: 10n })
+	assert.deepEqual(lp.calls[0].options, { nonce: 7, tip: 10n, era: KEEPER_ERA_BLOCKS, eraFrom: 1000 })
+})
+
+test('nonces: from the node count up, skipping held ones; an unknown fate holds until its era ends (R-07)', async () => {
+	let chain = 7
+	let head = 1000
+	let finalityLag = 0
+	const source = () =>
+		new NonceSource(async () => chain, async () => ({ number: head, finalized: head - finalityLag, signing: { at: head } }), 64)
+	const n = async (s: NonceSource) => (await s.take()).nonce
+	const nonces = source()
+	// Signed at once: all distinct, though the node answers 7 to each.
+	assert.deepEqual(await Promise.all([n(nonces), n(nonces), n(nonces)]), [7, 8, 9])
+	nonces.settled(8) // refused by the pool
+	assert.equal(await n(nonces), 8, 'a refused nonce is free at once')
+	// The era options come from the checkpoint the nonce was taken at.
+	assert.deepEqual((await nonces.take()).signing, { at: 1000 })
+
+	// Re-review, case 1: a transaction ready in the pool times out (fate unknown), is counted by
+	// the node, then leaves the pool unincluded. Its nonce must come back once its era is over.
+	const ns = source()
+	const a = await n(ns) // era from block 1000
+	ns.unknown(a)
+	chain = 8 // a is ready in the pool
+	assert.equal(await n(ns), 8)
+	chain = 7 // a left the pool: the node counts 7 again
+	head = 1000 + 64
+	assert.equal(await n(ns), 9, 'a can still be included up to the end of its era: not reused')
+	ns.settled(9)
+	head = 1000 + 64 + 2 // a's era is over
+	assert.equal(await n(ns), 7, 'the gap closes: nothing stays stuck behind it')
+	// However late the signing or the failure, the era is the checkpoint's: a hold taken at
+	// block 1100 ends at 1166 even if the failure is seen at 1150.
+	head = 1100
+	chain = 10
+	const late = await n(ns)
+	head = 1150
+	ns.unknown(late)
+	head = 1165
+	assert.notEqual(await n(ns), late)
+	// Released by the finalized number: a reorganisation cannot take that back.
+	head = 1166
+	finalityLag = 3
+	assert.notEqual(await n(ns), late, 'not while the end of its era is not final')
+	finalityLag = 0
+	assert.equal(await n(ns), late)
+
+	// Re-review, case 2: A refused, B parked behind the gap and timed out. A new transaction
+	// fills the gap; the next one must not reuse B's nonce while B may still be included.
+	head = 2000
+	chain = 20
+	const ms = source()
+	const [A, B] = await Promise.all([n(ms), n(ms)])
+	ms.settled(A) // refused
+	ms.unknown(B) // parked in the future queue, then timed out
+	assert.equal(await n(ms), 20, 'the gap is filled')
+	assert.equal(await n(ms), 22, "B's nonce is not reused while B may land")
+})
+
+test('messages signed at once never share a nonce; a refused one leaves no gap (R-07)', async () => {
+	const lp = new MockLaunchpad()
+	const tokens = [1, 2, 3, 4].map((n) => lp.add(n, { state: 'Ready' }))
+	// The second launch's message is refused by the pool (it never enters it).
+	lp.outcome = (t) => (t === tokens[1] ? { chainError: new Error('1010: Invalid Transaction: Inability to pay some fees') } : { ok: 'WrapVara' })
+	const { keeper, logs } = keeperFor(lp, { submitTimeoutMs: 50 })
+	// All four are signed before any reaches the pool.
+	assert.equal((await keeper.tick(1000)).length, 4)
+	await keeper.idle()
+	lp.outcome = () => ({ ok: 'WrapVara' })
+	await keeper.tick(1001)
+	await keeper.idle()
+	assert.ok(!logs.some((l) => l.includes('Priority is too low')), 'no nonce used twice')
+	assert.equal(lp.node.pool.size, 0, 'nothing waits behind a gap')
+	const all = lp.node.included
+	assert.deepEqual(all, all.map((_, i) => 7 + i))
+	assert.ok(all.length >= 7, `${all}`)
+})
+
+test('a transaction that left the pool unincluded does not stop the keeper for good (R-07, re-review)', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Ready' })
+	const { keeper } = keeperFor(lp, { submitTimeoutMs: 30 })
+	// Congested: the message is ready in the pool but not included before the keeper gives up.
+	lp.node.congested = true
+	await keeper.tick(1000)
+	await keeper.idle()
+	assert.deepEqual([...lp.node.pool.keys()], [7])
+	// It then leaves the pool without being included.
+	lp.node.drop(7)
+	lp.node.congested = false
+	// Until its era is over the keeper does not reuse 7: its messages wait behind the gap.
+	await keeper.tick(1001)
+	await keeper.idle()
+	assert.deepEqual(lp.node.included, [])
+	// After the era, 7 is handed out again and the keeper moves on.
+	lp.node.advance(64 + 6)
+	for (let i = 0; i < 3; i++) {
+		await keeper.tick(lp.node.head + i)
+		await keeper.idle()
+	}
+	assert.ok(lp.node.included.length >= 2, `included ${lp.node.included}`)
+	assert.deepEqual(lp.node.included, lp.node.included.map((_, i) => 7 + i))
+})
+
+test('keeper transactions carry the era of the checkpoint their nonce was taken at (R-07)', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Ready' })
+	const { keeper } = keeperFor(lp)
+	await keeper.tick(1000)
+	await keeper.idle()
+	assert.equal(lp.calls[0].options?.era, KEEPER_ERA_BLOCKS)
+	assert.equal(lp.calls[0].options?.eraFrom, 1000)
 })
 
 test('a Graduate blocked by someone else is retried in the next block, with a rising tip and an ALERT (H-01, V1-04)', async () => {
@@ -305,4 +417,22 @@ test('the spend meter charges drops, credits gas refunds, and ignores top-ups', 
 	assert.equal(m.observe(5000n), -10n, 'a top-up is credited only up to the recent charges')
 	assert.equal(m.observe(6000n), 0n)
 	assert.equal(m.observe(5990n), 10n)
+})
+
+test('only a pool refusal frees a nonce or a wallet: a closed connection is no refusal (R-07, R-10)', () => {
+	for (const refused of [
+		'1010: Invalid Transaction: Transaction is outdated',
+		'1012: Transaction is temporarily banned',
+		'1014: Priority is too low: (10 vs 10)',
+		'1011: Unknown Transaction: Could not lookup information required to validate the transaction',
+		'Invalid Transaction: Inability to pay some fees',
+	])
+		assert.equal(isPoolRefusal(refused), true, refused)
+	for (const unknown of [
+		'disconnected from wss://rpc.vara.network: 1012:: Service Restart',
+		'disconnected from ws://127.0.0.1:9944: 1011:: Internal Error',
+		'disconnected from ws://127.0.0.1:9944: 1006:: Abnormal Closure',
+		'Graduate submit timed out after 60000 ms',
+	])
+		assert.equal(isPoolRefusal(unknown), false, unknown)
 })

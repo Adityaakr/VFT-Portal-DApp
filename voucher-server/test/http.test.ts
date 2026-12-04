@@ -159,3 +159,30 @@ test('the service warns once when requests arrive through an undeclared proxy (P
 		await app.close()
 	}
 })
+
+test('a failed issue that sent nothing gives back the network and hourly slots; a timed-out one keeps them (R-10)', async () => {
+	const global = new SlidingCap(3600_000, 30)
+	let failure: 'before-send' | 'unknown' = 'before-send'
+	const route = voucherRoute({
+		proxyHops: 1,
+		global,
+		issue: async (spender) => {
+			// Like the issuer: a failure before sending leaves the wallet free; after a timeout
+			// the voucher may exist and the wallet stays held.
+			if (failure === 'unknown') route.limiter.record(spender, 'pending')
+			throw new Error(failure === 'before-send' ? 'issuer balance below its floor' : 'voucher issue timed out')
+		},
+	})
+	const app = await serve({ origins: [ALLOWED], health, voucher: route })
+	try {
+		// An outage: far more failed attempts than the network's 3 vouchers an hour.
+		for (let i = 0; i < 6; i++) assert.equal((await post(app.url, (await signedRequest()).body, '203.0.113.9')).status, 500)
+		assert.ok(route.perIp.hasRoom('203.0.113.9'), 'the network can still get a voucher once the issuer is back')
+		assert.ok(global.hasRoom('all'))
+		failure = 'unknown'
+		for (let i = 0; i < 3; i++) assert.equal((await post(app.url, (await signedRequest()).body, '203.0.113.9')).status, 500)
+		assert.equal(route.perIp.hasRoom('203.0.113.9'), false, 'vouchers that may exist still count')
+	} finally {
+		await app.close()
+	}
+})

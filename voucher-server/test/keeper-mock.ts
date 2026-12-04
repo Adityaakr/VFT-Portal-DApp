@@ -1,7 +1,7 @@
 import type { HexString } from '@gear-js/api'
 import type { KeyringPair } from '@polkadot/keyring/types'
 
-import { Keeper, type KeeperOptions, type KeeperTx, type LaunchView } from '../src/keeper.ts'
+import { KEEPER_ERA_BLOCKS, Keeper, type KeeperOptions, type KeeperTx, type LaunchView } from '../src/keeper.ts'
 import { DailyBudget } from '../src/rate-limit.ts'
 
 export const tok = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as HexString
@@ -22,8 +22,70 @@ export const base: LaunchView = {
 	pre_add_balances: null,
 }
 
-type Call = { token: HexString; fn: string; options?: { nonce?: number; tip?: bigint }; gas?: bigint; sent: boolean }
-/** What a call does: a reply (`{ ok }` / `{ err }`), a thrown panic, or a transaction that never lands. */
+type Call = { token: HexString; fn: string; options?: { nonce?: number; tip?: bigint; era?: number; eraFrom?: number }; gas?: bigint; sent: boolean }
+
+/**
+ * The keeper account as its node sees it (R-07): the nonce on chain and the transactions in the
+ * pool. A transaction whose nonce is next (after the chain and the ready ones) is ready; one
+ * above a gap waits in the future queue. Ready ones are included at once unless `congested`.
+ * The node's next nonce (`accountNextIndex`) counts the chain and the ready ones, not the
+ * future ones. A transaction leaves the pool when it is included, dropped, or its era ends; the
+ * sender hears only of an inclusion or of a refusal when it submits.
+ */
+export class MockNode {
+	head = 1000
+	onChain = 7
+	congested = false
+	pool = new Map<number, { until: number; include: () => void }>()
+	/** Nonces included, in order. */
+	included: number[] = []
+
+	nextIndex(): number {
+		let n = this.onChain
+		while (this.pool.has(n)) n++
+		return n
+	}
+
+	/**
+	 * Submits a transaction mortal for `era` blocks from block `from` (default: now); resolves
+	 * when it is included (never, if it leaves the pool otherwise).
+	 */
+	submit(nonce: number, era = 128, from = this.head): Promise<void> {
+		if (nonce < this.onChain) throw new Error('1010: Invalid Transaction: Transaction is outdated')
+		if (this.pool.has(nonce)) throw new Error('1014: Priority is too low: (1 vs 1)')
+		return new Promise<void>((include) => {
+			this.pool.set(nonce, { until: from + era, include })
+			this.process()
+		})
+	}
+
+	/** The transaction leaves the pool without being included (another node's pool, a restart). */
+	drop(nonce: number) {
+		this.pool.delete(nonce)
+	}
+
+	advance(blocks: number) {
+		this.head += blocks
+		this.process()
+	}
+
+	process() {
+		for (const [n, t] of this.pool) if (t.until < this.head) this.pool.delete(n)
+		while (!this.congested && this.pool.has(this.onChain)) {
+			const t = this.pool.get(this.onChain)!
+			this.pool.delete(this.onChain)
+			this.included.push(this.onChain)
+			this.onChain++
+			t.include()
+		}
+	}
+}
+
+/**
+ * What a call does: a reply (`{ ok }` / `{ err }`), a thrown panic, a transaction the pool refuses
+ * (`chainError`), or one whose inclusion the keeper never hears of (`stall`: it is included, but
+ * the status subscription is lost).
+ */
 type Outcome = { ok?: unknown; err?: unknown } | { panic: string } | 'stall' | { estimatePanic: string } | { chainError: unknown }
 
 /** A launchpad with launches in memory; every read and every message is recorded. */
@@ -35,6 +97,7 @@ export class MockLaunchpad {
 	/** Decides each call's outcome; default: `{ ok: 'WrapVara' }`. */
 	outcome: (token: HexString, fn: string, n: number) => Outcome = () => ({ ok: 'WrapVara' })
 	estimate = 50_000_000_000n
+	node = new MockNode()
 
 	add(n: number, launch: Partial<LaunchView> = {}) {
 		const t = tok(n)
@@ -69,8 +132,14 @@ export class MockLaunchpad {
 			},
 			signAndSend: async () => {
 				call.sent = true
-				if (outcome === 'stall') return new Promise<never>(() => {})
 				if (typeof outcome === 'object' && 'chainError' in outcome) throw outcome.chainError
+				// -1 is the node's next nonce when the transaction is signed.
+				const nonce = call.options?.nonce === -1 || call.options?.nonce === undefined ? this.node.nextIndex() : call.options.nonce
+				await new Promise((r) => setTimeout(r, 1)) // signing and submitting take a moment
+				const included = this.node.submit(nonce, call.options?.era, call.options?.eraFrom)
+				// Like sails-js: resolves once the transaction is in a block.
+				await included
+				if (outcome === 'stall') return new Promise<never>(() => {})
 				return {
 					response: async () => {
 						if (typeof outcome === 'object' && 'panic' in outcome) throw new Error(`panicked with '${outcome.panic}'`)
@@ -105,7 +174,13 @@ export class MockLaunchpad {
 
 export function keeperFor(lp: MockLaunchpad, over: Partial<KeeperOptions> = {}, balance = 10_000n * VARA) {
 	const logs: string[] = []
-	const chain = { head: async () => 1000, balance: async () => balance }
+	const chain = {
+		head: async () => lp.node.head,
+		balance: async () => balance,
+		nextNonce: async () => lp.node.nextIndex(),
+		// The mock node reads the era from these options as the real signer would.
+		checkpoint: async () => ({ number: lp.node.head, finalized: lp.node.head, signing: { era: KEEPER_ERA_BLOCKS, eraFrom: lp.node.head } }),
+	}
 	const signer = { address: 'kKeeper' } as unknown as KeyringPair
 	const keeper = new Keeper(
 		chain,

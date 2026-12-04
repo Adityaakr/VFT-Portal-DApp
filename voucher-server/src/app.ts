@@ -242,7 +242,20 @@ export function createHandler(deps: AppDeps) {
 			if (!v.global.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
 			if (!v.replays.claim(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
 
-			const voucherId = await v.issue(spender)
+			let voucherId: string
+			try {
+				voucherId = await v.issue(spender)
+			} catch (e) {
+				// The issuer leaves the wallet free only when no voucher can exist: it failed before
+				// sending, or the chain refused. Then the network's and the hour's slots go back, so
+				// an outage does not use up a network's vouchers (review 2026-12-04, R-10). After a
+				// timeout the voucher may exist: the wallet stays held and the slots stay taken.
+				if (v.limiter.retryAfterMs(spender) === 0) {
+					v.perIp.release(bucket)
+					v.global.release('all')
+				}
+				throw e
+			}
 			v.log(`[voucher] issued ${voucherId} to ${spender} from ip#${v.ipTag(bucket)}`)
 			return json(res, 200, { voucherId, durationBlocks: v.durationBlocks, gasLimit: v.launchGas.toString() }, origin)
 		} catch (e) {

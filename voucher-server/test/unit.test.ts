@@ -9,7 +9,7 @@ import { stringToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util'
 import { cryptoWaitReady } from '@polkadot/util-crypto'
 import { healthy } from '../src/app.ts'
 import { ReplayGuard, sponsorMessage, verifySponsorSignature } from '../src/auth.ts'
-import { VARA_MAINNET_GENESIS, isDevChain, isDevSeed, loadConfig, seedProblem } from '../src/config.ts'
+import { VARA_MAINNET_GENESIS, isDevChain, isDevSeed, isProduction, loadConfig, seedProblem } from '../src/config.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress, proxyWarning } from '../src/rate-limit.ts'
 import { Backoff, decide, isSettled, withTimeout } from '../src/keeper.ts'
 
@@ -579,4 +579,13 @@ test('/health ok depends only on the parts the process runs (M-19)', () => {
 	assert.equal(healthy('keeper', { ...fresh, keeperCanSend: false }), false)
 	assert.equal(healthy('both', { ...fresh, keeperCanSend: true }), true)
 	assert.equal(healthy('api', { ...fresh, keeperCanSend: false }), true)
+})
+
+test('production safeguards: NODE_ENV=production, or any chain that is not a dev chain (R-08)', () => {
+	const devGenesis = `0x${'11'.repeat(32)}`
+	assert.equal(isProduction(false, 'Development', devGenesis), false, 'gear --dev')
+	assert.equal(isProduction(false, 'Local', devGenesis), false)
+	assert.equal(isProduction(true, 'Development', devGenesis), true, 'asked for')
+	assert.equal(isProduction(false, 'Live', devGenesis), true, 'a public chain without NODE_ENV')
+	assert.equal(isProduction(false, 'Development', VARA_MAINNET_GENESIS), true, 'mainnet that calls itself a dev chain')
 })

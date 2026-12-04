@@ -145,6 +145,7 @@ export function loadConfig(env: Env) {
 		// MODE=keeper keeps its daily gas budget here, apart from the API's state file.
 		keeperStateFile,
 		// In production a missing state file disables issuing, except on the first start (P4A-05).
+		// NODE_ENV=production asks for it; main.ts also applies it on any public chain (R-08).
 		production: env.NODE_ENV?.trim() === 'production',
 		stateFileInit: yesNo(env, 'STATE_FILE_INIT'),
 		keeperMs: num(env, 'KEEPER_INTERVAL_MS', '6000', 1000, 600_000),
@@ -173,6 +174,16 @@ export type Config = ReturnType<typeof loadConfig>
 /** `//Alice`-style derivations and the well-known dev phrase: keys everybody has. */
 export function isDevSeed(seed: string): boolean {
 	return seed.startsWith('//') || seed.startsWith(DEV_PHRASE)
+}
+
+/**
+ * Whether the production safeguards apply: a missing state file or a missing Turnstile secret
+ * turns issuing off. NODE_ENV=production is one way to ask for them; any chain that is not a
+ * throwaway dev chain is another, so a service started on a public chain without NODE_ENV (a
+ * plain `pnpm start`, another image) does not quietly lose them (review 2026-12-04, R-08).
+ */
+export function isProduction(nodeEnvProduction: boolean, chainType: string, genesis: string): boolean {
+	return nodeEnvProduction || !isDevChain(chainType, genesis)
 }
 
 /** Genesis hash of Vara mainnet: never a dev chain, whatever its node reports. */

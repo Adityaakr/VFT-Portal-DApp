@@ -26,3 +26,14 @@ export function describeError(e: unknown): string {
 	}
 	return String(e)
 }
+
+/**
+ * A node's answer that means the transaction is not in its pool and was not sent on: refused as
+ * invalid (bad nonce, fees, stale), unknown, banned, or outpriced by one with the same nonce. Any
+ * other failure to submit (a dropped connection, a timeout) leaves its fate unknown (R-07, R-10).
+ */
+export function isPoolRefusal(message: string): boolean {
+	// The code must open the message: a WebSocket close reads "disconnected from <url>: 1012::
+	// Service Restart" (1011 and 1012 are close codes too), and that is no refusal.
+	return /^\s*(1010|1011|1012|1014):\s|^\s*(Invalid Transaction|Priority is too low|Transaction is temporarily banned)\b/i.test(message)
+}

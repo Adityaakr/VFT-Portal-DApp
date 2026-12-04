@@ -244,6 +244,21 @@ test('issuer transactions are signed with the next free nonce, counting the pool
 	const { included: dropped } = await submitTx(tx, 'signer', { errorName: () => 'X', issuedId: () => undefined })
 	cb({ status: { ...status({ isDropped: true }), type: 'Dropped' }, events: [] })
 	await assert.rejects(dropped, /Dropped/)
+	// Dropped from one pool may still land: not a refusal, so the wallet is not freed (R-10).
+	await assert.rejects(dropped, (e) => !(e instanceof Rejected))
+
+	const { included: invalid } = await submitTx(tx, 'signer', { errorName: () => 'X', issuedId: () => undefined })
+	cb({ status: { ...status({ isInvalid: true }), type: 'Invalid' }, events: [] })
+	await assert.rejects(invalid, Rejected)
+
+	// A connection lost while submitting: the transaction may be out. Not a refusal (R-10).
+	const lost = {
+		signAndSend: async () => {
+			// 1012 is also a pool error code; here it is the WebSocket close code of a node restart.
+			throw new Error('disconnected from wss://rpc.vara.network: 1012:: Service Restart')
+		},
+	}
+	await assert.rejects(submitTx(lost, 'signer', { errorName: () => 'X', issuedId: () => undefined }), (e) => !(e instanceof Rejected))
 })
 
 test('a voucher whose wallet launched is marked and revoked first once it expires (M-20)', async () => {

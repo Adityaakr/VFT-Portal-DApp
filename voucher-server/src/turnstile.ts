@@ -31,7 +31,8 @@ export async function verifyTurnstile(
 	remoteIp: string | undefined,
 	fetchImpl: FetchLike = fetch,
 	onError: (message: string) => void = () => {},
-	timeoutMs = TURNSTILE_TIMEOUT_MS
+	timeoutMs = TURNSTILE_TIMEOUT_MS,
+	hostnames: readonly string[] = []
 ): Promise<TurnstileOutcome> {
 	const form = new URLSearchParams({ secret, response: token })
 	if (remoteIp) form.set('remoteip', remoteIp)
@@ -52,8 +53,17 @@ export async function verifyTurnstile(
 			onError('siteverify answer too large')
 			return 'unavailable'
 		}
-		const answer = JSON.parse(text) as { success?: unknown; 'error-codes'?: unknown }
-		if (answer?.success === true) return 'ok'
+		const answer = JSON.parse(text) as { success?: unknown; hostname?: unknown; 'error-codes'?: unknown }
+		if (answer?.success === true) {
+			// A token is good for any site that shows the widget with our site key; only one solved
+			// on our own pages counts (review 2026-12-04, R-09).
+			const hostname = typeof answer.hostname === 'string' ? answer.hostname.toLowerCase() : ''
+			if (hostnames.length && !hostnames.includes(hostname)) {
+				onError(`siteverify token solved on hostname "${hostname.slice(0, 100)}", not one of ALLOWED_ORIGINS`)
+				return 'invalid'
+			}
+			return 'ok'
+		}
 		const codes = Array.isArray(answer?.['error-codes']) ? answer['error-codes'].map(String) : []
 		// A bad secret or a Cloudflare fault is our problem, not the client's.
 		if (codes.some((c) => c === 'invalid-input-secret' || c === 'missing-input-secret' || c === 'internal-error')) {
@@ -79,23 +89,41 @@ export type TurnstileGate =
 	| { mode: 'off' }
 	| { mode: 'missing' }
 
+/** Cloudflare's test secrets answer for every site with hostname example.com: no check with them. */
+function isTestSecret(secret: string): boolean {
+	return /^[123]x0{31}AA$/.test(secret)
+}
+
 export function turnstileGate(
-	cfg: { turnstileSecret?: string; production: boolean; allowWithoutTurnstile: boolean },
+	cfg: { turnstileSecret?: string; production: boolean; allowWithoutTurnstile: boolean; origins?: readonly string[] },
 	log: { info: (m: string) => void; error: (m: string) => void } = { info: console.log, error: console.error },
 	fetchImpl: FetchLike = fetch
 ): TurnstileGate {
 	const secret = cfg.turnstileSecret
+	// Cloudflare's always-pass test secret checks nothing: in production it counts as no secret.
+	if (secret && isTestSecret(secret) && cfg.production) {
+		log.error(
+			"[voucher] ERROR TURNSTILE_SECRET is one of Cloudflare's test secrets, which check nothing; in production " +
+				'voucher issuing is OFF (every POST /voucher gets 503) until a real secret is set. The keeper is not affected.'
+		)
+		return { mode: 'missing' }
+	}
 	if (secret) {
-		log.info('[voucher] Turnstile is on: POST /voucher needs a turnstileToken that Cloudflare accepts')
+		// The widget runs on the frontend's pages: ALLOWED_ORIGINS names them.
+		const hostnames = isTestSecret(secret) ? [] : (cfg.origins ?? []).map((o) => new URL(o).hostname)
+		log.info(
+			`[voucher] Turnstile is on: POST /voucher needs a turnstileToken that Cloudflare accepts` +
+				(hostnames.length ? `, solved on ${hostnames.join(', ')}` : '')
+		)
 		return {
 			mode: 'on',
 			verify: (token, remoteIp) =>
-				verifyTurnstile(secret, token, remoteIp, fetchImpl, (m) => log.error(`[voucher] Turnstile ${m}`)),
+				verifyTurnstile(secret, token, remoteIp, fetchImpl, (m) => log.error(`[voucher] Turnstile ${m}`), TURNSTILE_TIMEOUT_MS, hostnames),
 		}
 	}
 	if (cfg.production && !cfg.allowWithoutTurnstile) {
 		log.error(
-			'[voucher] ERROR TURNSTILE_SECRET is not set and NODE_ENV=production: voucher issuing is OFF (every POST /voucher ' +
+			'[voucher] ERROR TURNSTILE_SECRET is not set in production (NODE_ENV=production or a public chain): voucher issuing is OFF (every POST /voucher ' +
 				'gets 503). Set TURNSTILE_SECRET (and NEXT_PUBLIC_TURNSTILE_SITE_KEY in the frontend), or set ' +
 				'ALLOW_VOUCHERS_WITHOUT_TURNSTILE=yes to issue without the check. The keeper is not affected.'
 		)

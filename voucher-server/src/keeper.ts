@@ -2,7 +2,7 @@ import type { HexString } from '@gear-js/api'
 import type { KeyringPair } from '@polkadot/keyring/types'
 
 import type { DailyBudget } from './rate-limit.ts'
-import { describeError, withTimeout } from './util.ts'
+import { describeError, isPoolRefusal, withTimeout } from './util.ts'
 
 export { withTimeout }
 
@@ -215,7 +215,7 @@ const toJson = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === 'bigint
 
 /** One keeper message as sails-js builds it (the subset the keeper uses). */
 export type KeeperTx = {
-	withAccount(account: KeyringPair, options?: { nonce?: number; tip?: bigint }): unknown
+	withAccount(account: KeyringPair, options?: { nonce?: number; tip?: bigint } & Record<string, unknown>): unknown
 	withGas(gas: bigint): unknown
 	calculateGas(): Promise<unknown>
 	readonly gasInfo: { min_limit: { toString(): string } } | undefined
@@ -237,6 +237,83 @@ export type KeeperChain = {
 	head(): Promise<number>
 	/** The keeper account's free balance, in planck. */
 	balance(): Promise<bigint>
+	/** The keeper account's next nonce, counting its transactions in the pool. */
+	nextNonce(): Promise<number>
+	/**
+	 * A recent block to anchor a transaction's era on: its number, the signer options that make a
+	 * transaction mortal from it for `KEEPER_ERA_BLOCKS` (`era` and `blockHash`), and the
+	 * finalized block number now.
+	 */
+	checkpoint(): Promise<Checkpoint>
+}
+
+export type Checkpoint = { number: number; finalized: number; signing: Record<string, unknown> }
+
+/**
+ * Blocks a keeper transaction stays valid (its mortal era, from a checkpoint the keeper chose).
+ * Past them it can never be included, so a nonce whose fate is unknown is free again (R-07).
+ */
+export const KEEPER_ERA_BLOCKS = 64
+
+/**
+ * Nonces for the keeper's transactions (review 2026-12-04, R-07). Up to `maxInFlight` messages
+ * are signed at once. With `nonce: -1` each asked the node for the next nonce, and two that asked
+ * before either reached the pool got the same one: the second was refused or replaced the first.
+ *
+ * Each nonce is the lowest one, from the node's count up (the node counts the transactions in a
+ * block and those ready in the pool), that no transaction of ours may still hold:
+ * - a transaction being sent holds its nonce;
+ * - one the pool refused frees it at once;
+ * - one that was neither refused nor seen in a block (a timeout, a dropped connection) may sit
+ *   in the pool, ready or waiting behind a gap, or be gone. It holds its nonce until its era
+ *   has ended, when it can no longer be included; then the nonce is free, so a gap it left
+ *   closes. The era is anchored on a checkpoint read here, before signing, so its end is known
+ *   exactly, whenever the signing itself happens.
+ * Nothing is counted ahead of the node: a nonce the node no longer counts (a transaction dropped
+ * from the pool) is handed out again once nothing of ours holds it.
+ */
+export class NonceSource {
+	/** Held nonces: the checkpoint their transaction's era starts from, and their fate. */
+	private held = new Map<number, { fate: 'sending' | 'unknown'; from: number }>()
+	private queue: Promise<unknown> = Promise.resolve()
+
+	constructor(
+		private readonly readNonce: () => Promise<number>,
+		private readonly readCheckpoint: () => Promise<Checkpoint>,
+		private readonly eraBlocks = KEEPER_ERA_BLOCKS
+	) {}
+
+	/** A nonce and the era options for a transaction to be signed with them. */
+	take(): Promise<{ nonce: number; signing: Record<string, unknown> }> {
+		const run = this.queue.then(async () => {
+			const checkpoint = await this.readCheckpoint()
+			const chain = await this.readNonce()
+			for (const [n, h] of this.held) {
+				// Only the end of its era frees a nonce of unknown fate: the node also counts a
+				// transaction merely ready in its pool, and that one can still drop out. An era
+				// from block B ends at B + period; compared with the finalized number, which no
+				// reorganisation takes back, with one more block of margin.
+				if (h.fate === 'unknown' && h.from + this.eraBlocks + 1 < checkpoint.finalized) this.held.delete(n)
+			}
+			let n = chain
+			while (this.held.has(n)) n++
+			this.held.set(n, { fate: 'sending', from: checkpoint.number })
+			return { nonce: n, signing: checkpoint.signing }
+		})
+		this.queue = run.catch(() => undefined)
+		return run
+	}
+
+	/** The transaction is in a block, or the pool refused it: the node's count says the rest. */
+	settled(nonce: number) {
+		this.held.delete(nonce)
+	}
+
+	/** Its fate is unknown (a timeout, a lost connection): held until its era has ended. */
+	unknown(nonce: number) {
+		const h = this.held.get(nonce)
+		if (h) h.fate = 'unknown'
+	}
 }
 
 export type KeeperOptions = {
@@ -388,6 +465,7 @@ export class Keeper {
 	/** Whether the last attempt to send could be paid for; false means the account needs a top-up. */
 	private canSend = true
 	private readonly meter = new SpendMeter()
+	private readonly nonces: NonceSource
 	private readonly o: Required<Omit<KeeperOptions, 'budget'>> & { budget: DailyBudget }
 
 	constructor(
@@ -411,6 +489,10 @@ export class Keeper {
 			...opts,
 		}
 		this.backoff = new Backoff(6_000, 3_600_000, 12, this.o.now, this.o.fastRetries)
+		this.nonces = new NonceSource(
+			() => this.read(this.chain.nextNonce(), 'keeper nonce'),
+			() => this.read(this.chain.checkpoint(), 'checkpoint')
+		)
 	}
 
 	private read<T>(p: Promise<T>, what: string): Promise<T> {
@@ -690,7 +772,7 @@ export class Keeper {
 		const { valuePerGas, keepAlivePlanck, budget } = this.o
 		const tip = this.tipFor(token)
 		const tx = this.svc.functions[name](token)
-		// nonce -1: the next nonce counting our transactions still in the pool, never a reused one.
+		// The nonce is taken right before signing (R-07); this one only serves the gas estimate.
 		tx.withAccount(this.signer, { nonce: -1, tip })
 		let gas: bigint
 		try {
@@ -719,9 +801,16 @@ export class Keeper {
 		this.canSend = true
 		this.reserved += cost
 		const sentAt = this.lastHead
+		let nonce: number | undefined
 		try {
 			tx.withGas(gas)
+			const taken = await this.nonces.take()
+			nonce = taken.nonce
+			// The era is anchored on the checkpoint the nonce was taken at (see NonceSource).
+			tx.withAccount(this.signer, { nonce, tip, ...taken.signing })
 			const { response } = await withTimeout(tx.signAndSend(), this.o.submitTimeoutMs, `${name} submit`)
+			this.nonces.settled(nonce)
+			nonce = undefined // in a block: used
 			const result = (await withTimeout(response(), this.o.replyTimeoutMs, `${name} reply`)) as
 				| { ok?: unknown; err?: unknown }
 				| undefined
@@ -732,6 +821,12 @@ export class Keeper {
 			// Read it again next pass: the launch is finished once its LP is burned.
 			if (action === 'burnlp') this.wake(token)
 		} catch (e) {
+			if (nonce !== undefined) {
+				// Refused by the pool: free now. Anything else (a timeout, a dropped connection)
+				// may still be in the pool: held until its era ends.
+				if (isPoolRefusal(describeError(e))) this.nonces.settled(nonce)
+				else this.nonces.unknown(nonce)
+			}
 			// Chain errors arrive as objects; log their name and docs, not "[object Object]" (P4A-09).
 			const message = describeError(e)
 			if (isWait(message)) return this.waiting(token, key, action, message)
