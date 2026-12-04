@@ -16,6 +16,9 @@ import { DnsService } from "../dns/dns.service";
 import { config } from "../config";
 import { toRawJson } from "../sanitize";
 
+// A refused DNS answer is reported once per process, not once per batch.
+const dnsChangeReported = new Set<string>();
+
 export class EntitiesService {
   constructor(
     private readonly storage: IStorage,
@@ -24,30 +27,24 @@ export class EntitiesService {
   ) {}
 
   async init() {
+    // FACTORY_PROGRAM: the listed factories are checked against the database at startup
+    // (LocalStorage.checkFactoryPrograms); DNS is not asked.
+    if (config.factoryProgram || !this.dnsService.enabled) return;
     const factory = this.storage.getFactory();
-    if (config.factoryProgram) {
-      // FACTORY_PROGRAM is authoritative: DNS is not asked, and an address that an earlier
-      // version took from DNS is put back.
-      if (factory.address !== config.factoryProgram) {
-        console.warn(
-          `[entities] factory address ${factory.address} replaced by FACTORY_PROGRAM ${config.factoryProgram}`
-        );
-        factory.address = config.factoryProgram;
-        this.setFactory(factory);
-      }
-      return;
-    }
-    if (!this.dnsService.enabled) return;
     try {
       const dnsAddress = await this.dnsService.getAddressByName(
         config.dnsProgramName
       );
-      if (dnsAddress && factory.address !== dnsAddress) {
-        console.warn(
-          `[entities] factory address ${factory.address} replaced by DNS: ${dnsAddress}`
+      // DNS mode: the factory learnt on the first run is pinned. A different answer later is
+      // never applied (a compromised or spoofed DNS service would otherwise choose which
+      // program may create coins); switching factories takes FACTORY_PROGRAM.
+      if (dnsAddress && !this.isFactory(dnsAddress) && !dnsChangeReported.has(dnsAddress)) {
+        dnsChangeReported.add(dnsAddress);
+        console.error(
+          `[entities] DNS names factory ${dnsAddress}, but this database is pinned to ` +
+            `${factory.address}; the DNS answer is ignored. To index another factory, set ` +
+            `FACTORY_PROGRAM=${[...new Set([factory.id, factory.address, dnsAddress])].join(",")}`
         );
-        factory.address = dnsAddress;
-        this.setFactory(factory);
       }
     } catch (e) {
       // An unreachable DNS API must not stop indexing; keep the known address.
@@ -55,10 +52,10 @@ export class EntitiesService {
     }
   }
 
-  /** Whether `source` is the factory this indexer accepts events from. */
+  /** Whether `source` is a factory this indexer accepts events from. */
   isFactory(source: string): boolean {
     if (config.factoryProgram) {
-      return source === config.factoryProgram;
+      return config.factoryPrograms.includes(source);
     }
     const factory = this.storage.getFactory();
     return factory.address === source || factory.id === source;

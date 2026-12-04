@@ -357,18 +357,75 @@ test('launchpad id: recorded on first run, kept, and a change refuses to start',
   } finally { config.launchpadProgram = saved }
 })
 
-test('FACTORY_PROGRAM is authoritative: DNS is never asked and a DNS-written address is put back', async () => {
-  const store = new FakeStore()
-  const STAGING = '0x' + 'ee'.repeat(32)
-  await store.save(new Factory({ id: FACTORY, address: STAGING, meta: '', coinMeta: '' }))
-  const dns = { enabled: true, getAddressByName: async () => { throw new Error('DNS must not be asked') } }
+// Runs fn with config fields replaced, as a process started with that environment would see them.
+async function withConfig(patch, fn) {
+  const saved = Object.fromEntries(Object.keys(patch).map((k) => [k, config[k]]))
+  Object.assign(config, patch)
+  try { return await fn() } finally { Object.assign(config, saved) }
+}
+const OLD = '0x' + '0d'.repeat(32), LIVE = '0x' + '72'.repeat(32), EVIL = '0x' + 'ee'.repeat(32)
+const factoryRow = (id, address) => { const store = new FakeStore(); store.save(new Factory({ id, address, meta: '', coinMeta: '' })); return store }
+const started = async (store, dns = { enabled: false }) => {
   const storage = new LocalStorage(store)
   await storage.waitInit()
   const svc = new EntitiesService(storage, new BatchService(store), dns)
-  await silent(async () => { await svc.init(); await svc.saveAll() })
-  assert.equal((await store.findOne(Factory, { where: {} })).address, FACTORY)
-  assert.equal(svc.isFactory(FACTORY), true)
-  assert.equal(svc.isFactory(STAGING), false)
+  await svc.init()
+  await svc.saveAll()
+  return svc
+}
+
+test('FACTORY_PROGRAM: DNS is never asked; a recorded factory it does not list refuses to start (P4B-04)', async () => {
+  const dns = { enabled: true, getAddressByName: async () => { throw new Error('DNS must not be asked') } }
+  // Production today: id = the first FACTORY_PROGRAM, address = the live factory an older version took from DNS.
+  await silent(async (lines) => {
+    await withConfig({ factoryProgram: OLD, factoryPrograms: [OLD], retiredFactoryPrograms: [] }, async () => {
+      await assert.rejects(started(factoryRow(OLD, LIVE), dns), new RegExp(`indexed factory ${LIVE}, which FACTORY_PROGRAM \\(${OLD}\\) does not list.*FACTORY_PROGRAM=${OLD},${LIVE}.*FACTORY_PROGRAM_RETIRED=${LIVE}`))
+      assert.match(lines.error.join('\n'), /would no\s+longer be indexed/)
+    })
+    await withConfig({ factoryProgram: LIVE, factoryPrograms: [LIVE], retiredFactoryPrograms: [] }, async () => {
+      await assert.rejects(started(factoryRow(OLD, LIVE), dns), new RegExp(`indexed factory ${OLD}, which`))
+    })
+    // Both listed: both are indexed and the row is left alone.
+    await withConfig({ factoryProgram: OLD, factoryPrograms: [OLD, LIVE], retiredFactoryPrograms: [] }, async () => {
+      const store = factoryRow(OLD, LIVE)
+      const svc = await started(store, dns)
+      assert.deepEqual([svc.isFactory(OLD), svc.isFactory(LIVE), svc.isFactory(EVIL)], [true, true, false])
+      assert.equal((await store.findOne(Factory, { where: {} })).address, LIVE)
+    })
+    // Dropped on purpose: the address is put back to the listed factory.
+    await withConfig({ factoryProgram: OLD, factoryPrograms: [OLD], retiredFactoryPrograms: [LIVE] }, async () => {
+      const store = factoryRow(OLD, LIVE)
+      const svc = await started(store, dns)
+      assert.deepEqual([svc.isFactory(OLD), svc.isFactory(LIVE)], [true, false])
+      assert.equal((await store.findOne(Factory, { where: {} })).address, OLD)
+    })
+  })
+})
+
+test('DNS mode: the first factory is pinned; a later, different DNS answer is refused (P4B-03)', async () => {
+  let answer = LIVE
+  const dns = { enabled: true, getAddressByName: async () => answer }
+  await withConfig({ factoryProgram: undefined, factoryPrograms: [], retiredFactoryPrograms: [], dnsApiUrl: 'https://dns.example' }, async () => {
+    const lines = await silent(async () => {
+      // a new database learns the factory once
+      const store = new FakeStore()
+      const storage = new LocalStorage(store, async () => answer)
+      await storage.waitInit()
+      assert.equal((await store.findOne(Factory, { where: {} })).address, LIVE)
+      // then DNS answers something else, on every batch
+      answer = EVIL
+      for (let i = 0; i < 3; i++) {
+        storage.setStore(store)
+        const svc = new EntitiesService(storage, new BatchService(store), dns)
+        await svc.init()
+        await svc.saveAll()
+        assert.deepEqual([svc.isFactory(LIVE), svc.isFactory(EVIL)], [true, false])
+      }
+      assert.equal((await store.findOne(Factory, { where: {} })).address, LIVE)
+    })
+    const refused = lines.error.filter((l) => l.includes(`DNS names factory ${EVIL}`))
+    assert.equal(refused.length, 1) // reported once, not per batch
+  })
 })
 
 test('DNS: disabled without a URL; an outage neither throws out of the refresh nor is retried per batch', async () => {

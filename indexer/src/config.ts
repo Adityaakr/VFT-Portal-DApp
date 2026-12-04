@@ -35,26 +35,33 @@ export function parseProgramId(
   return id;
 }
 
-function parsePositiveInt(envName: string, value: string): number {
-  const parsed = Number(value);
-  if (!Number.isInteger(parsed) || parsed <= 0) {
-    throw new ConfigError(`${envName} must be a positive integer, got "${value}"`);
-  }
-  return parsed;
+/** A comma-separated list of program ids; lower-cased, validated and de-duplicated. */
+export function parseProgramIds(envName: string, value: string | undefined): string[] {
+  const ids = (value ?? "")
+    .split(",")
+    .map((part) => parseProgramId(envName, part))
+    .filter((id): id is string => id !== undefined);
+  return [...new Set(ids)];
 }
 
-/** DNS lookup is opt-in: unset, empty and the legacy value `off` all mean disabled. */
+/**
+ * DNS lookup is opt-in: unset, empty and the legacy value `off` all mean disabled. Its answer
+ * decides which program may create coins, so it is only accepted over TLS.
+ */
 function parseDnsApiUrl(value: string | undefined): string | undefined {
   const url = (value ?? "").trim();
   if (!url || url.toLowerCase() === "off") return undefined;
-  if (!/^https?:\/\//i.test(url)) {
-    throw new ConfigError(`DNS_API_URL must be an http(s) URL, got "${value}"`);
+  if (!/^https:\/\/[^\s/]+/i.test(url)) {
+    throw new ConfigError(`DNS_API_URL must be an https:// URL, got "${value}"`);
   }
   return url.replace(/\/+$/, "");
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
-  const factoryProgram = parseProgramId("FACTORY_PROGRAM", env.FACTORY_PROGRAM);
+  // Every factory whose events are indexed (the live one and any earlier one that may still
+  // emit); the first is the id of the factory row of a new database.
+  const factoryPrograms = parseProgramIds("FACTORY_PROGRAM", env.FACTORY_PROGRAM);
+  const factoryProgram = factoryPrograms[0];
   const dnsApiUrl = parseDnsApiUrl(env.DNS_API_URL);
   if (!factoryProgram && !dnsApiUrl) {
     throw new ConfigError(
@@ -63,8 +70,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
   }
   return {
     rpcEndpoint: checkEnv("RPC_ENDPOINT", undefined, env),
-    // When set it is the only accepted factory and DNS is never consulted.
+    // When set these are the only accepted factories and DNS is never consulted.
     factoryProgram,
+    factoryPrograms,
+    // Factories a database may have recorded that are dropped on purpose (they are neither
+    // indexed nor a reason to refuse to start); see LocalStorage.checkFactoryPrograms.
+    retiredFactoryPrograms: parseProgramIds(
+      "FACTORY_PROGRAM_RETIRED",
+      env.FACTORY_PROGRAM_RETIRED
+    ),
     // Curve Launch program; undefined disables launchpad indexing.
     launchpadProgram: parseProgramId("LAUNCHPAD_PROGRAM", env.LAUNCHPAD_PROGRAM),
     rateLimit: Number.parseInt(checkEnv("RATE_LIMIT", "100", env)),
@@ -85,8 +99,8 @@ export type Config = ReturnType<typeof loadConfig>;
 /** One line for the startup log: which programs this indexer trusts. */
 export function describeConfig(c: Config): string {
   const factory = c.factoryProgram
-    ? `${c.factoryProgram} (FACTORY_PROGRAM, DNS not used)`
-    : `resolved by DNS name "${c.dnsProgramName}" at ${c.dnsApiUrl}`;
+    ? `${c.factoryPrograms.join(", ")} (FACTORY_PROGRAM, DNS not used)`
+    : `resolved by DNS name "${c.dnsProgramName}" at ${c.dnsApiUrl}, pinned after the first answer`;
   const ignored = c.ignoredTransferRecipientCap
     ? "; MAX_TRANSFER_RECIPIENTS is ignored, every recipient is indexed"
     : "";

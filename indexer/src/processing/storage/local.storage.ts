@@ -193,8 +193,42 @@ export class LocalStorage implements IStorage {
       await this.store.save(factory);
     }
 
+    await this.checkFactoryPrograms(factory);
     await this.checkLaunchpadProgram(factory, existed);
     this.factory = factory;
+  }
+
+  /**
+   * With FACTORY_PROGRAM set, only the factories it lists are indexed. A database also records
+   * the factory it was first indexed with (`id`) and the last address an earlier version took
+   * from DNS (`address`); dropping either one silently would stop indexing the Classic tokens
+   * that factory still creates. So every recorded factory must be listed in FACTORY_PROGRAM, or
+   * in FACTORY_PROGRAM_RETIRED when it is dropped on purpose; otherwise refuse to start.
+   */
+  private async checkFactoryPrograms(factory: Factory) {
+    const listed = config.factoryPrograms;
+    if (listed.length === 0) return; // DNS mode: the first answer is pinned (EntitiesService)
+    const retired = config.retiredFactoryPrograms;
+    const recorded = [...new Set([factory.id, factory.address])];
+    const missing = recorded.filter((id) => !listed.includes(id) && !retired.includes(id));
+    if (missing.length > 0) {
+      const message =
+        `[storage] this database has indexed factory ${missing.join(" and ")}, which ` +
+        `FACTORY_PROGRAM (${listed.join(",")}) does not list: its new Classic tokens would no ` +
+        `longer be indexed. If it is still live, add it: ` +
+        `FACTORY_PROGRAM=${[...listed, ...missing].join(",")}. If it is retired on purpose, ` +
+        `set FACTORY_PROGRAM_RETIRED=${[...retired, ...missing].join(",")}.`;
+      console.error(message);
+      throw new Error(message);
+    }
+    if (!listed.includes(factory.address)) {
+      console.warn(
+        `[storage] factory address ${factory.address} is retired (FACTORY_PROGRAM_RETIRED); ` +
+          `the factory row now names ${listed[0]}`
+      );
+      factory.address = listed[0];
+      await this.store.save(factory);
+    }
   }
 
   /**

@@ -28,11 +28,29 @@ test('launchpad is optional; DNS is off unless DNS_API_URL is set', () => {
   assert.throws(() => loadConfig({ ...base, DNS_API_URL: 'ftp://x' }), ConfigError)
 })
 
+test('DNS_API_URL must be https (P4B-03)', () => {
+  for (const bad of ['http://dns.example', 'HTTP://dns.example', 'https://', 'dns.example'])
+    assert.throws(() => loadConfig({ RPC_ENDPOINT: 'ws://x', DNS_API_URL: bad }), (e) => e instanceof ConfigError && /https:\/\//.test(e.message), bad)
+  assert.equal(loadConfig({ RPC_ENDPOINT: 'ws://x', DNS_API_URL: 'HTTPS://dns.example' }).dnsApiUrl, 'HTTPS://dns.example')
+})
+
+test('FACTORY_PROGRAM takes a list of live factories; FACTORY_PROGRAM_RETIRED the dropped ones (P4B-04)', () => {
+  const OTHER = '0x' + '72'.repeat(32)
+  const c = loadConfig({ ...base, FACTORY_PROGRAM: ` ${FACTORY}, ${OTHER.toUpperCase().replace('0X', '0x')},${FACTORY} `, FACTORY_PROGRAM_RETIRED: LP })
+  assert.equal(c.factoryProgram, FACTORY)
+  assert.deepEqual(c.factoryPrograms, [FACTORY, OTHER])
+  assert.deepEqual(c.retiredFactoryPrograms, [LP])
+  assert.match(describeConfig(c), new RegExp(`factory: ${FACTORY}, ${OTHER} \\(FACTORY_PROGRAM`))
+  assert.deepEqual(loadConfig(base).retiredFactoryPrograms, [])
+  assert.throws(() => loadConfig({ ...base, FACTORY_PROGRAM: `${FACTORY},0x01` }), ConfigError)
+  assert.throws(() => loadConfig({ ...base, FACTORY_PROGRAM_RETIRED: 'x' }), ConfigError)
+})
+
 test('a factory needs FACTORY_PROGRAM or an explicit DNS_API_URL', () => {
   assert.throws(() => loadConfig({ RPC_ENDPOINT: 'ws://x' }), (e) => e instanceof ConfigError && /FACTORY_PROGRAM/.test(e.message))
   const c = loadConfig({ RPC_ENDPOINT: 'ws://x', DNS_API_URL: 'https://dns.example' })
   assert.equal(c.factoryProgram, undefined)
-  assert.match(describeConfig(c), /launchpad: disabled; factory: resolved by DNS name "tokenator.club" at https:\/\/dns.example/)
+  assert.match(describeConfig(c), /launchpad: disabled; factory: resolved by DNS name "tokenator.club" at https:\/\/dns.example, pinned after the first answer/)
 })
 
 test('the startup line names the active programs', () => {
