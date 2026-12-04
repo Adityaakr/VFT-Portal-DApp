@@ -16,7 +16,7 @@ export const DEFAULT_SPLIT: RaiseSplit = {
 
 /** What the launchpad admin can still do (contracts/launchpad `set_*`; audit C-03, H-03). */
 export const ADMIN_POWERS =
-	'The launchpad contract has no function that pays a launch’s VARA to its admin. The admin can still pause new buys on every launch (selling stays open), adjust gas budgets within bounds the contract enforces, change the minimum trade and the launch limits, hand the admin role to another account, and set the fees, raise target, graduation fee and treasury for launches created afterwards. A live launch keeps the fees and graduation terms it was created with.'
+	'The launchpad contract has no function that pays a launch’s VARA to its admin. The admin can still pause new buys on every launch (selling stays open), adjust gas budgets within bounds the contract enforces, change the minimum trade and the launch limits, hand the admin role to another account, and set the fees, raise target, graduation fee, the creator’s share of it, the graduation timeout and the treasury for launches created afterwards. A live launch keeps the fees and graduation terms it was created with.'
 
 /** The RivrDEX admin key (audit C-02). */
 export const POOL_RISK =
