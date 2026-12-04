@@ -211,8 +211,9 @@ export function createHandler(deps: AppDeps) {
 			if (!funds.ok) {
 				throw new HttpError(
 					402,
-					`this wallet needs ${formatVara(funds.required)} VARA (the ${formatVara(funds.fee)} VARA launch fee plus the ` +
-						'existential deposit) to launch: a sponsored launch covers gas only',
+					// The frontend shows the first 120 characters: the amounts come first.
+					`this wallet needs ${formatVara(funds.required)} VARA to launch: free gas pays the gas, not the ` +
+						`${formatVara(funds.fee)} VARA launch fee`,
 					{
 						code: 'LAUNCH_FEE_UNFUNDED',
 						launchFee: funds.fee.toString(),

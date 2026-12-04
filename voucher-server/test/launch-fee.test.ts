@@ -81,13 +81,16 @@ test('a wallet that cannot pay the launch fee gets 402 before Turnstile, using u
 		assert.equal(r.status, 402)
 		const body = (await r.json()) as Record<string, string>
 		assert.deepEqual(body, {
-			error: 'this wallet needs 6 VARA (the 5 VARA launch fee plus the existential deposit) to launch: a sponsored launch covers gas only',
+			error: 'this wallet needs 6 VARA to launch: free gas pays the gas, not the 5 VARA launch fee',
 			code: 'LAUNCH_FEE_UNFUNDED',
 			launchFee: (5n * VARA).toString(),
 			required: (6n * VARA).toString(),
 			balance: (2n * VARA).toString(),
 		})
 		assert.deepEqual(checked, [w.address])
+		// The frontend shows at most 120 characters of `error` (sponsorship.ts voucherRefusal).
+		const longest = `this wallet needs ${formatVara(10n ** 30n - 1n)} VARA to launch: free gas pays the gas, not the ${formatVara(10n ** 30n - 2n)} VARA launch fee`
+		assert.ok(body.error.length <= 120 && longest.indexOf(' VARA to launch') < 120)
 		assert.equal(t.calls.length, 0, 'Cloudflare was not asked')
 		assert.equal(route.replays.size, 0, 'the signature is not used up')
 		assert.equal(route.perIp.hasRoom('198.51.100.80'), true)
