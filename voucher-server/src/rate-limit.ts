@@ -1,8 +1,12 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { isIP } from 'node:net'
 
-/** One issued voucher, kept until it has been revoked so its unused balance comes back. */
-export type VoucherRecord = { id: string; spender: string; expiry: number }
+/**
+ * One issued voucher, kept until it has been revoked so its unused balance comes back.
+ * `confirmed` is false while `id` is only the predicted id (the event was not seen yet);
+ * records written before the field existed have it unset and are looked up when in doubt.
+ */
+export type VoucherRecord = { id: string; spender: string; expiry: number; confirmed?: boolean; launched?: boolean }
 
 type State = {
 	issued: Record<string, { at: number; voucherId: string }>
@@ -31,7 +35,15 @@ function parseState(text: string): State {
 		isObject(state.issued) &&
 		Object.values(state.issued).every((x) => isObject(x) && Number.isFinite(x.at) && typeof x.voucherId === 'string') &&
 		Array.isArray(state.vouchers) &&
-		state.vouchers.every((v) => isObject(v) && typeof v.id === 'string' && typeof v.spender === 'string' && Number.isFinite(v.expiry)) &&
+		state.vouchers.every(
+			(v) =>
+				isObject(v) &&
+				typeof v.id === 'string' &&
+				typeof v.spender === 'string' &&
+				Number.isFinite(v.expiry) &&
+				['undefined', 'boolean'].includes(typeof v.confirmed) &&
+				['undefined', 'boolean'].includes(typeof v.launched)
+		) &&
 		[state.budget, state.keeperBudget].every((b) => isObject(b) && typeof b.day === 'string' && /^\d+$/.test(b.spent))
 	if (!ok) throw new Error('unexpected shape')
 	return state

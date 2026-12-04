@@ -13,6 +13,7 @@ import { SailsIdlParser } from 'sails-js-parser'
 import { HttpError, createHandler } from './app.ts'
 import { ReplayGuard } from './auth.ts'
 import { isDevChain, isDevSeed, loadConfig } from './config.ts'
+import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
 import { Keeper, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
 
@@ -20,13 +21,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const READ_MS = 20_000
 /** Blocks added to a voucher's recorded expiry, so a revoke is never sent a block early. */
 const EXPIRY_MARGIN_BLOCKS = 20
-/** A voucher that still cannot be revoked this long after it expired (~7 days) is given up on. */
-const ABANDON_AFTER_BLOCKS = 201_600
 const SWEEP_MS = 10 * 60_000
-const SWEEP_BATCH = 20
-
-/** The chain refused the extrinsic for good; `message` is the error's name. */
-class Rejected extends Error {}
 
 async function main() {
 	const cfg = loadConfig(process.env)
@@ -97,41 +92,25 @@ async function main() {
 		keepAlivePlanck: api.existentialDeposit.toBigInt(),
 	})
 
-	// The issuer signs one extrinsic at a time (issues and revokes alike), so nonces never collide
-	// and two requests for one address cannot both pass the limiter.
-	let queue: Promise<unknown> = Promise.resolve()
-	let queued = 0
-	function serial<T>(job: () => Promise<T>): Promise<T> {
-		queued++
-		const run = queue.then(job).finally(() => queued--)
-		queue = run.catch(() => undefined)
-		return run
-	}
+	const send = (tx: SubmittableExtrinsic<'promise'>) =>
+		submitTx(tx, issuer, {
+			errorName: (e) => (e.isModule ? api.registry.findMetaError(e.asModule).name : e.type),
+			issuedId: (events) => {
+				const issued = events.find(({ event }) => api.events.gearVoucher.VoucherIssued.is(event))
+				return issued ? (issued.event.data[2].toHex() as HexString) : undefined
+			},
+		})
 
-	/**
-	 * Signs and sends as the issuer; resolves once the extrinsic is in a block, with the id from
-	 * its `VoucherIssued` event if it has one.
-	 */
-	function submit(tx: SubmittableExtrinsic<'promise'>, what: string): Promise<HexString | undefined> {
-		return withTimeout(
-			new Promise<HexString | undefined>((resolve, reject) => {
-				tx.signAndSend(issuer, ({ status, dispatchError, events }) => {
-					if (dispatchError) {
-						const name = dispatchError.isModule
-							? api.registry.findMetaError(dispatchError.asModule).name
-							: dispatchError.type
-						reject(new Rejected(name))
-					} else if (status.isInBlock) {
-						for (const { event } of events) {
-							if (api.events.gearVoucher.VoucherIssued.is(event)) return resolve(event.data[2].toHex())
-						}
-						resolve(undefined)
-					} else if (status.isDropped || status.isInvalid || status.isUsurped) reject(new Rejected(status.type))
-				}).catch((e) => reject(new Rejected(String(e))))
-			}),
-			60_000,
-			what
-		)
+	const chainForIssuer: IssuerChain<SubmittableExtrinsic<'promise'>> = {
+		owner: u8aToHex(issuer.publicKey),
+		head: async () => (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber(),
+		issueTx: async (spender, planck, duration, programs) => {
+			const { extrinsic, voucherId } = await read(api.voucher.issue(spender, planck, duration, programs, false), 'voucher issue')
+			return { tx: extrinsic, predictedId: voucherId }
+		},
+		revokeTx: (spender, id) => api.voucher.revoke(spender, id),
+		send,
+		vouchersOf: (spender) => read(api.voucher.getAllForAccount(spender), 'vouchers of spender'),
 	}
 
 	/** Why sponsorship is paused right now, if it is; refreshed by every attempt to issue. */
@@ -156,63 +135,13 @@ async function main() {
 		}
 	}
 
-	const dropVoucher = (record: unknown) => {
-		store.data.vouchers = store.data.vouchers.filter((v) => v !== record)
-		store.save()
-	}
-
-	async function issueVoucher(spender: HexString): Promise<HexString> {
-		await ensureFunded()
-		const head = (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber()
-		const { extrinsic, voucherId: predicted } = await api.voucher.issue(
-			spender,
-			VOUCHER_PLANCK,
-			cfg.durationBlocks,
-			[cfg.launchpad],
-			false
-		)
-		// Record first: a crash or a timeout after sending must not allow a second voucher, and the
-		// sweeper must know about a voucher that may exist.
-		const record = { id: predicted as string, spender, expiry: head + cfg.durationBlocks + EXPIRY_MARGIN_BLOCKS }
-		store.data.vouchers.push(record)
-		budget.spend(VOUCHER_PLANCK)
-		limiter.record(spender, 'pending')
-		try {
-			// The id depends on the issuer's on-chain counter, so only the event is authoritative.
-			const voucherId = await submit(extrinsic, 'voucher issue')
-			if (!voucherId) throw new Error('no VoucherIssued event in the block')
-			record.id = voucherId
-			limiter.record(spender, voucherId)
-			return voucherId
-		} catch (e) {
-			// Only a definite refusal frees the address; after a timeout the voucher may exist.
-			if (e instanceof Rejected) {
-				limiter.forget(spender)
-				budget.refund(VOUCHER_PLANCK)
-				dropVoucher(record)
-			}
-			throw e
-		}
-	}
-
-	/** Revokes expired vouchers so whatever the spender did not use returns to the issuer. */
-	async function sweep() {
-		if (!store.ok) return
-		const head = (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber()
-		for (const v of store.data.vouchers.filter((v) => head > v.expiry).slice(0, SWEEP_BATCH)) {
-			await serial(async () => {
-				try {
-					await submit(api.voucher.revoke(v.spender, v.id), 'voucher revoke')
-					console.log(`[voucher] revoked ${v.id}`)
-					dropVoucher(v)
-				} catch (e) {
-					const gone = e instanceof Rejected && e.message === 'InexistentVoucher'
-					if (gone || head > v.expiry + ABANDON_AFTER_BLOCKS) dropVoucher(v)
-					if (!gone) console.error(`[voucher] revoke ${v.id} failed: ${String(e)}`)
-				}
-			})
-		}
-	}
+	const issuerService = new Issuer(chainForIssuer, store, limiter, budget, {
+		launchpad: cfg.launchpad,
+		voucherPlanck: VOUCHER_PLANCK,
+		durationBlocks: cfg.durationBlocks,
+		ensureFunded,
+		expiryMarginBlocks: EXPIRY_MARGIN_BLOCKS,
+	})
 
 	const server = createServer(
 		createHandler({
@@ -246,12 +175,8 @@ async function main() {
 				global,
 				attempts,
 				verifications,
-				queued: () => queued,
-				issue: (spender) =>
-					serial(async () => {
-						if (limiter.retryAfterMs(spender) > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day')
-						return issueVoucher(spender)
-					}),
+				queued: () => issuerService.queued,
+				issue: (spender) => issuerService.issue(spender),
 				ipTag,
 				log: (m) => console.log(m),
 				error: (m, e) => console.error(m, e),
@@ -268,7 +193,7 @@ async function main() {
 		keeper.tick().catch((e) => console.error('[keeper] tick failed', e))
 	}, cfg.keeperMs)
 	setInterval(() => {
-		sweep().catch((e) => console.error('[voucher] sweep failed', e))
+		issuerService.sweep().catch((e) => console.error(`[voucher] sweep failed: ${describeError(e)}`))
 	}, SWEEP_MS)
 	for (const signal of ['SIGTERM', 'SIGINT'] as const) process.on(signal, () => process.exit(0))
 }
