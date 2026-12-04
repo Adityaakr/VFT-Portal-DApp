@@ -245,6 +245,12 @@ fn check_buy(st: &State, token: &ActorId, gross: u128, min_tokens_out: U256) -> 
     Ok(plan)
 }
 
+/// After an attempt that changed nothing: a launch that had failed before keeps its failure (and
+/// its unwind clock), any other goes on graduating.
+fn restore_state_after_no_progress(launch: &mut Launch) {
+    launch.state = if launch.failed_since.is_some() { LaunchState::Failed } else { LaunchState::Graduating };
+}
+
 fn mark_stuck(st: &mut State, token: ActorId) {
     if let Some(p) = st.launch_mut(&token).busy.as_mut() {
         p.stuck = true;
@@ -440,6 +446,16 @@ impl<'a> LaunchpadService<'a> {
 
     fn with_state_mut<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         f(&mut self.state.borrow_mut())
+    }
+
+    /// `Err(LockLost)` unless this message still holds `token`'s lock. Checked after an await,
+    /// before a step writes anything (audit 2026-12-03, M-01).
+    fn guard(&self, token: &ActorId) -> Result<(), CallError> {
+        if self.with_state(|st| st.launch(token).owns_lock(msg::id())) {
+            Ok(())
+        } else {
+            Err(CallError::LockLost)
+        }
     }
 
     fn gas(&self) -> GasConfig {
@@ -675,6 +691,7 @@ impl<'a> LaunchpadService<'a> {
                 busy: None,
                 lock: false,
                 lock_expires_at: 0,
+                lock_owner: None,
                 pair: ActorId::zero(),
                 pair_created_by_us: false,
                 wvara_is_token0: false,
@@ -831,7 +848,9 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::Reply)
             | Err(CallError::Arithmetic)
             | Err(CallError::PoolNotEmpty)
-            | Err(CallError::WvaraShortfall) => {
+            | Err(CallError::WvaraShortfall)
+            | Err(CallError::Retry)
+            | Err(CallError::LockLost) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 Err(LaunchpadError::TransferFailed)
             }
@@ -861,14 +880,23 @@ impl<'a> LaunchpadService<'a> {
                 Some(p) if p.reconcilable(now) => p.clone(),
                 _ => panic!("NotStuck"),
             };
-            launch.lock = true;
-            launch.lock_expires_at = lock_deadline(now, 1, &gas);
+            launch.take_lock(msg::id(), lock_deadline(now, 1, &gas));
             pending
         });
-        self.on_trap(move |st| st.launch_mut(&token).lock = false);
+        let owner = msg::id();
+        self.on_trap(move |st| st.launch_mut(&token).release_lock(owner));
         let me = exec::program_id();
         let held = wire::vft_balance_of(token, me, &gas).await;
-        self.with_state_mut(|st| st.launch_mut(&token).lock = false);
+        let owned = self.with_state_mut(|st| {
+            let launch = st.launch_mut(&token);
+            let owned = launch.owns_lock(owner);
+            launch.release_lock(owner);
+            owned
+        });
+        // Another call reconciled the trade while this one waited past its lock.
+        if !owned || self.with_state(|st| st.launch(&token).busy.as_ref().map(|p| p.seq)) != Some(pending.seq) {
+            return Err(LaunchpadError::Unreconcilable);
+        }
         let held = held.map_err(|_| LaunchpadError::Unreconcilable)?;
         let (committed_expected, reverted_expected) = self.with_state(|st| {
             let launch = st.launch(&token);
@@ -936,11 +964,11 @@ impl<'a> LaunchpadService<'a> {
             let calls = step_calls(step, &gas);
             launch.state = LaunchState::Graduating;
             launch.step = step;
-            launch.lock = true;
-            launch.lock_expires_at = lock_deadline(now, calls.len(), &gas);
+            launch.take_lock(msg::id(), lock_deadline(now, calls.len(), &gas));
             (step, launch.clone())
         });
-        self.on_trap(move |st| st.launch_mut(&token).lock = false);
+        let owner = msg::id();
+        self.on_trap(move |st| st.launch_mut(&token).release_lock(owner));
         let me = exec::program_id();
         let outcome: Result<(), CallError> = match step {
             GradStep::WrapVara => self.step_wrap(&launch, &gas).await,
@@ -962,10 +990,17 @@ impl<'a> LaunchpadService<'a> {
             GradStep::Settle => self.step_settle(&launch, me, &gas).await,
             GradStep::Done => Ok(()),
         };
-        self.with_state_mut(|st| st.launch_mut(&token).lock = false);
+        let owned = self.with_state_mut(|st| {
+            let launch = st.launch_mut(&token);
+            let owned = launch.owns_lock(owner);
+            launch.release_lock(owner);
+            owned
+        });
         if step == GradStep::Done {
             return Ok(GradStep::Done);
         }
+        // A continuation that outlived its lock leaves the launch to whoever took it over.
+        let outcome = if owned { outcome } else { Err(CallError::LockLost) };
         match outcome {
             Ok(()) => {
                 let next = step.next();
@@ -992,6 +1027,20 @@ impl<'a> LaunchpadService<'a> {
                     .expect("event");
                 }
                 Ok(next)
+            }
+            // Nothing landed and nothing is pending: the same step runs again, no failure.
+            Err(CallError::Retry) => {
+                self.with_state_mut(|st| restore_state_after_no_progress(st.launch_mut(&token)));
+                Ok(step)
+            }
+            // The caller's own message could not do the step (too little gas to send its calls)
+            // or lost its lock. Anyone could cause that at no cost, so it is not a failure of the
+            // launch: no `Failed` state and no unwind clock (audit 2026-12-03, H-01).
+            Err(err) if err.is_caller_side() => {
+                if owned {
+                    self.with_state_mut(|st| restore_state_after_no_progress(st.launch_mut(&token)));
+                }
+                Err(LaunchpadError::GraduationFailed { step, reason: fail_reason(&err), retryable: true })
             }
             Err(err) => {
                 let reason = fail_reason(&err);
@@ -1039,13 +1088,19 @@ impl<'a> LaunchpadService<'a> {
             if launch.lock_held(now) || launch.busy.is_some() {
                 panic!("GraduationInProgress")
             }
-            launch.lock = true;
-            launch.lock_expires_at = lock_deadline(now, calls.len(), &gas);
+            launch.take_lock(msg::id(), lock_deadline(now, calls.len(), &gas));
             launch.clone()
         });
-        self.on_trap(move |st| st.launch_mut(&token).lock = false);
+        let owner = msg::id();
+        self.on_trap(move |st| st.launch_mut(&token).release_lock(owner));
         let result = self.unwind_wrapped(&launch, &gas).await;
-        self.with_state_mut(|st| st.launch_mut(&token).lock = false);
+        let owned = self.with_state_mut(|st| {
+            let launch = st.launch_mut(&token);
+            let owned = launch.owns_lock(owner);
+            launch.release_lock(owner);
+            owned
+        });
+        let result = if owned { result } else { Err(CallError::LockLost) };
         result.map_err(|err| LaunchpadError::GraduationFailed {
             step: launch.step,
             reason: fail_reason(&err),
@@ -1400,7 +1455,9 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::Reply)
             | Err(CallError::Arithmetic)
             | Err(CallError::PoolNotEmpty)
-            | Err(CallError::WvaraShortfall) => {
+            | Err(CallError::WvaraShortfall)
+            | Err(CallError::Retry)
+            | Err(CallError::LockLost) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 self.pay(token, buyer, pending.vara_gross);
                 Err(LaunchpadError::TransferFailed)
@@ -1513,6 +1570,7 @@ impl<'a> LaunchpadService<'a> {
         let factory = launch.addrs.rivr_factory;
         let wvara = launch.addrs.wvara;
         let mut pair = wire::factory_get_pair(factory, wvara, launch.token, gas).await?;
+        self.guard(&launch.token)?;
         if pair.is_zero() {
             // The fee is paid from the operating reserve for now (escrow must keep covering every
             // sell-back in case graduation is unwound); Settle charges it to the graduation fee.
@@ -1522,6 +1580,7 @@ impl<'a> LaunchpadService<'a> {
             let created = wire::factory_create_pair(factory, wvara, launch.token, launch.pair_creation_fee, gas).await;
             if let Err(err) = created {
                 if matches!(err, CallError::Send | CallError::Reply) {
+                    self.guard(&launch.token)?;
                     self.with_state_mut(|st| st.launch_mut(&launch.token).pair_created_by_us = false);
                 }
                 return Err(err);
@@ -1532,6 +1591,7 @@ impl<'a> LaunchpadService<'a> {
             }
         }
         let (token0, _token1) = wire::pair_get_tokens(pair, gas).await?;
+        self.guard(&launch.token)?;
         self.with_state_mut(|st| {
             let l = st.launch_mut(&launch.token);
             l.pair = pair;
@@ -1560,6 +1620,7 @@ impl<'a> LaunchpadService<'a> {
         }
         if registered != launch.pair {
             let (token0, _) = wire::pair_get_tokens(registered, gas).await?;
+            self.guard(&launch.token)?;
             self.with_state_mut(|st| {
                 let l = st.launch_mut(&launch.token);
                 l.pair = registered;
@@ -1571,6 +1632,7 @@ impl<'a> LaunchpadService<'a> {
         if !r0.is_zero() || !r1.is_zero() {
             // While the token is locked only our own deposit can have minted LP to us.
             if !wire::vft_balance_of(launch.pair, me, gas).await?.is_zero() {
+                self.guard(&launch.token)?;
                 self.mark_liquidity_added(launch);
                 return Ok(());
             }
@@ -1590,12 +1652,22 @@ impl<'a> LaunchpadService<'a> {
         wire::vft_approve(launch.addrs.wvara, launch.pair, amount_w, gas).await?;
         let held = wire::vft_balance_of(launch.token, me, gas).await?;
         let lp = wire::vft_balance_of(launch.pair, me, gas).await?;
+        self.guard(&launch.token)?;
         self.set_pre_add_balances(launch, Some((held, lp)));
         let (amount0, amount1) = if launch.wvara_is_token0 { (amount_w, amount_t) } else { (amount_t, amount_w) };
         // An empty pool takes exactly what is offered, so the minimums are the amounts.
         let (min0, min1) = (amount0, amount1);
         let deadline_ms = exec::block_timestamp().saturating_add(10 * 60 * 1000);
-        match wire::pair_add_liquidity(launch.pair, amount0, amount1, min0, min1, deadline_ms, gas).await {
+        let sent = wire::pair_add_liquidity(launch.pair, amount0, amount1, min0, min1, deadline_ms, gas).await;
+        // Not sent at all: nothing can land, so there is nothing for a resume to resolve. A
+        // starved message must not leave a snapshot that turns the next funded attempt into a
+        // failure (audit 2026-12-03, H-01 / V1-02).
+        if sent == Err(CallError::Send) {
+            self.set_pre_add_balances(launch, None);
+            return Err(CallError::Send);
+        }
+        self.guard(&launch.token)?;
+        match sent {
             Ok(()) => {
                 self.mark_liquidity_added(launch);
                 Ok(())
@@ -1624,6 +1696,7 @@ impl<'a> LaunchpadService<'a> {
         wire::vft_approve(launch.token, launch.pair, U256::zero(), gas).await?;
         wire::vft_approve(launch.addrs.wvara, launch.pair, U256::zero(), gas).await?;
         let lp = wire::vft_balance_of(launch.pair, me, gas).await?;
+        self.guard(&launch.token)?;
         // LP alone decides: while the token is locked only our deposit can mint LP to us,
         // whereas the token balance can be raised by anyone donating to the launchpad.
         let _ = held_before;
@@ -1631,8 +1704,10 @@ impl<'a> LaunchpadService<'a> {
             self.mark_liquidity_added(launch);
             return Ok(());
         }
+        // The deposit never landed: the next call deposits afresh. That is not a failure, so a
+        // snapshot left by someone else's message cannot be turned into one (H-01 / V1-02).
         self.set_pre_add_balances(launch, None);
-        Err(CallError::Reply)
+        Err(CallError::Retry)
     }
 
     fn set_pre_add_balances(&mut self, launch: &Launch, balances: Option<(U256, U256)>) {
@@ -1707,6 +1782,7 @@ impl<'a> LaunchpadService<'a> {
                 return Err(CallError::Reply);
             }
         }
+        self.guard(&launch.token)?;
         self.with_state_mut(|st| {
             let l = st.launch_mut(&launch.token);
             l.roles_renounced = renounced;

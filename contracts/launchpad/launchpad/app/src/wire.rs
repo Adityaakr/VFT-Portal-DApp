@@ -27,6 +27,11 @@ pub enum CallError {
     /// The launchpad holds less wVARA than its books expect, so this step would spend wVARA
     /// that belongs to another launch. Never expected; repaired only by returning the wVARA.
     WvaraShortfall,
+    /// Nothing changed and nothing is pending: the step can simply run again (a lost deposit
+    /// reply that turned out to be a deposit that never landed). Not a failure.
+    Retry,
+    /// The message's lock expired and was taken over while it waited; its result is dropped.
+    LockLost,
 }
 
 impl CallError {
@@ -39,11 +44,20 @@ impl CallError {
             CallError::Arithmetic => "arithmetic overflow on callee values",
             CallError::PoolNotEmpty => "the pair already holds liquidity",
             CallError::WvaraShortfall => "the launchpad holds less wVARA than its books expect",
+            CallError::Retry => "nothing landed; run the step again",
+            CallError::LockLost => "the lock expired and another call took over",
         }
     }
 
     pub fn is_retryable(&self) -> bool {
         true
+    }
+
+    /// Failures a caller causes with its own message, which say nothing about the launch's
+    /// dependencies: the step's messages could not be sent (too little gas) or the lock was lost.
+    /// They neither mark the launch failed nor start the unwind clock (audit 2026-12-03, H-01).
+    pub fn is_caller_side(&self) -> bool {
+        matches!(self, CallError::Send | CallError::LockLost)
     }
 }
 

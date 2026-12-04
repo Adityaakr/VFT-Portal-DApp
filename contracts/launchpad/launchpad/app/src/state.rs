@@ -198,6 +198,10 @@ pub struct Launch {
     /// Block after which `lock` is ignored: its holder can no longer be waiting on any reply, so
     /// it trapped or ran out of gas after an await and anyone may resume.
     pub lock_expires_at: u32,
+    /// Message that holds `lock`. Only that message releases it or applies a step's result, so a
+    /// continuation that resumes after its lock expired and was taken over cannot undo the new
+    /// holder's work (audit 2026-12-03, M-01).
+    pub lock_owner: Option<MessageId>,
     pub pair: ActorId,
     pub pair_created_by_us: bool,
     pub wvara_is_token0: bool,
@@ -234,6 +238,26 @@ impl Launch {
 
     pub fn lock_held(&self, now: u32) -> bool {
         self.lock && now < self.lock_expires_at
+    }
+
+    /// Takes the lock for message `owner` until `expires_at`.
+    pub fn take_lock(&mut self, owner: MessageId, expires_at: u32) {
+        self.lock = true;
+        self.lock_owner = Some(owner);
+        self.lock_expires_at = expires_at;
+    }
+
+    /// Whether message `id` still holds the lock it took.
+    pub fn owns_lock(&self, id: MessageId) -> bool {
+        self.lock && self.lock_owner == Some(id)
+    }
+
+    /// Releases the lock if message `id` holds it; a lock taken over by another message stays.
+    pub fn release_lock(&mut self, id: MessageId) {
+        if self.lock_owner == Some(id) {
+            self.lock = false;
+            self.lock_owner = None;
+        }
     }
 
     pub fn sold(&self) -> U256 {

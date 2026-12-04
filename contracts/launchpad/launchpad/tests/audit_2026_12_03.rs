@@ -255,3 +255,162 @@ async fn h03_gas_budgets_have_floors_and_the_floors_work() {
     assert!(paid.unwrap() > 0);
     assert_solvent(&h).await;
 }
+
+// ------------------------------------------------------------------------------- H-01
+
+const GIGA: u64 = 1_000_000_000;
+
+/// H-01: a `Graduate` with too little gas for its step, at any gas value and at any step, neither
+/// marks the launch failed nor starts the unwind clock, so it cannot be used to veto a listing;
+/// scanning the gas upwards still ends in a full graduation.
+#[tokio::test]
+async fn h01_starved_graduate_never_fails_the_launch() {
+    let h = setup().await;
+    let token = ready_launch(&h, "Veto Proof", "VP").await;
+    let system = h.system();
+    let program = system.get_program(h.launchpad_id).unwrap();
+    let mut gas = GIGA;
+    while h.info(token).await.state != LaunchState::Graduated {
+        assert!(gas < 750 * GIGA, "graduation never completed");
+        program.send_bytes_with_gas(BUYER2, encode_call("Launchpad", "Graduate", (token,)), gas, 0);
+        system.run_to_block(system.block_height() + 5);
+        let info = h.info(token).await;
+        assert!(!info.lock, "{:?} at {} Ggas left the lock set", info.step, gas / GIGA);
+        assert_ne!(info.state, LaunchState::Failed, "{:?} at {} Ggas: {}", info.step, gas / GIGA, info.fail_reason);
+        assert_eq!(info.failed_since, None, "{:?} at {} Ggas started the unwind clock", info.step, gas / GIGA);
+        assert_solvent(&h).await;
+        gas += 2 * GIGA;
+    }
+    // Nothing a starved call did can be used to unwind, however long one waits.
+    system.run_to_block(system.block_height() + 1_001);
+    let unwind = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+    assert!(err_text(&unwind).contains("NotUnwindable"), "{}", err_text(&unwind));
+}
+
+/// H-01 (V1-02): at `AddLiquidity` a starved message used to store the pre-deposit snapshot and
+/// fail to send the deposit; the next funded `Graduate` then resolved "nothing landed" as a
+/// failure. Now the snapshot is dropped when the deposit is not sent, and a resolve that finds
+/// nothing landed is a retry: the keeper's next call lists the token.
+#[tokio::test]
+async fn h01_starved_deposit_does_not_turn_the_next_attempt_into_a_failure() {
+    let h = setup().await;
+    let token = ready_launch(&h, "Snapshot Grief", "SG").await;
+    drive_to(&h, token, GradStep::AddLiquidity).await;
+    let system = h.system();
+    let program = system.get_program(h.launchpad_id).unwrap();
+    // Every gas value from "cannot send the first call" to "can send everything but the deposit".
+    for gas in (20..=320).step_by(4) {
+        program.send_bytes_with_gas(BUYER2, encode_call("Launchpad", "Graduate", (token,)), gas * GIGA, 0);
+        system.run_to_block(system.block_height() + 5);
+        let info = h.info(token).await;
+        if info.liquidity_added {
+            break;
+        }
+        assert_eq!(info.failed_since, None, "{gas} Ggas started the unwind clock");
+        assert!(info.pre_add_balances.is_none(), "{gas} Ggas left a snapshot of a deposit that was never sent");
+        assert!(!info.lock);
+    }
+    if !h.info(token).await.liquidity_added {
+        let next = grad(&h, token).await;
+        assert_eq!(next, Ok(GradStep::BurnLp), "the funded attempt after the starved ones lists the token");
+    }
+    grad_to_done(&h, token).await;
+    assert_eq!(h.info(token).await.failed_since, None);
+}
+
+// ------------------------------------------------------------------------------- M-01
+
+/// Runs throttled blocks until exactly one queued message has executed. Returns false when the
+/// queue is empty.
+fn step_one(system: &sails_rs::gtest::System) -> bool {
+    let mut allowance = GIGA;
+    loop {
+        let res = system.run_next_block_with_allowance(allowance);
+        if res.total_processed == 0 {
+            return false;
+        }
+        if !res.gas_burned.is_empty() {
+            return true;
+        }
+        allowance += GIGA / 4;
+        assert!(allowance < 30 * GIGA, "a message needs more than 30 Ggas in one go");
+    }
+}
+
+/// Queues `payload` for the launchpad behind `hops` forwarding programs (0 = directly).
+fn queue_delayed(h: &Harness, proxies: &[ActorId], hops: usize, from: u64, payload: Vec<u8>) {
+    let system = h.system();
+    if hops == 0 {
+        system.get_program(h.launchpad_id).unwrap().send_bytes_with_gas(from, payload, 700 * GIGA, 0);
+        return;
+    }
+    let mut inner = (h.launchpad_id, payload).encode();
+    for proxy in proxies[1..hops].iter().rev() {
+        inner = (*proxy, inner).encode();
+    }
+    system.get_program(proxies[0]).unwrap().send_bytes_with_gas(from, inner, 700 * GIGA, 0);
+}
+
+/// A wrapped launch that failed for real at `ApproveWvara` and whose timeout has passed.
+async fn unwindable_launch(h: &Harness, name: &str, symbol: &str) -> ActorId {
+    let token = ready_launch(h, name, symbol).await;
+    drive_to(h, token, GradStep::ApproveWvara).await;
+    h.set_wvara_paused(true);
+    assert!(grad(h, token).await.is_err());
+    h.set_wvara_paused(false);
+    let info = h.info(token).await;
+    assert_eq!(info.state, LaunchState::Failed);
+    h.system().run_to_block(info.failed_since.unwrap() + 1_000);
+    token
+}
+
+/// M-01: `Unwind` #1 takes the lock and waits; the queue stalls past its lock's expiry; `Unwind`
+/// #2 takes the lock over and a `Graduate` arrives `hops` message generations later. The late
+/// continuation of #1 used to clear the lock #2 held, and the launch could end `Aborted` with its
+/// pool still wrapped, a state nothing can leave. Whatever the delay, it must not.
+#[tokio::test]
+async fn m01_a_late_continuation_cannot_release_someone_elses_lock() {
+    for hops in 0..=6usize {
+        let h = setup().await;
+        let system = h.system();
+        let proxies: Vec<ActorId> = (0..8u64)
+            .map(|i| {
+                let proxy = sails_rs::gtest::Program::from_binary_with_id(system, 4_000 + i, test_proxy::WASM_BINARY);
+                proxy.send_bytes(ADMIN, Vec::<u8>::new());
+                system.run_next_block();
+                proxy.id()
+            })
+            .collect();
+        let token = unwindable_launch(&h, "Stale Lock", "SL").await;
+        let program = system.get_program(h.launchpad_id).unwrap();
+        program.send_bytes_with_gas(KEEPER, encode_call("Launchpad", "Unwind", (token,)), 300 * GIGA, 0);
+        assert!(step_one(system), "Unwind #1 took the lock");
+        program.send_bytes_with_gas(BUYER, encode_call("Launchpad", "Unwind", (token,)), 300 * GIGA, 0);
+        queue_delayed(&h, &proxies, hops, BUYER2, encode_call("Launchpad", "Graduate", (token,)));
+        for _ in 0..215 {
+            system.run_next_block_with_allowance(1);
+        }
+        system.run_to_block(system.block_height() + 6);
+
+        let info = h.info(token).await;
+        assert!(
+            !(info.state == LaunchState::Aborted && info.wrapped),
+            "hops {hops}: Aborted with the pool still wrapped (step {:?})",
+            info.step
+        );
+        // Whatever happened, the launch can still be finished: unwound, or graduated.
+        if info.state != LaunchState::Aborted {
+            let _ = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+            let after = h.info(token).await;
+            if after.state != LaunchState::Aborted {
+                grad_to_done(&h, token).await;
+            }
+        }
+        let after = h.info(token).await;
+        assert!(matches!(after.state, LaunchState::Aborted | LaunchState::Graduated), "hops {hops}: {:?}", after.state);
+        if after.state == LaunchState::Aborted {
+            assert!(!after.wrapped && after.escrow >= after.pool_vara, "hops {hops}: pool VARA back in escrow");
+        }
+        assert_solvent(&h).await;
+    }
+}
