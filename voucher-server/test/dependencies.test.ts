@@ -41,3 +41,14 @@ test('the lockfile has one copy of each @polkadot util package (P4A-14)', () => 
 	const lock = read('pnpm-lock.yaml')
 	for (const name of FAMILY) assert.deepEqual(lockedVersions(lock, name), [VERSION], name)
 })
+
+test('the node connection uses a patched ws (GHSA-37g9-w4hg-h9qr, M-16)', () => {
+	// @polkadot/x-ws (the RPC client) accepts ^8.18.0; below 8.23.0 a peer can exhaust memory
+	// with pings answered by unbounded automatic pongs.
+	const versions = lockedVersions(read('pnpm-lock.yaml'), 'ws')
+	assert.ok(versions.length > 0)
+	for (const v of versions) {
+		const [major, minor] = v.split('.').map(Number)
+		assert.ok(major > 8 || (major === 8 && minor >= 23), `ws ${v}`)
+	}
+})
