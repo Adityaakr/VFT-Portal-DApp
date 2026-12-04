@@ -617,3 +617,23 @@ async fn m08_the_reserve_floor_covers_a_spawn() {
     assert!(launched > 0);
     assert_solvent(&h).await;
 }
+
+// ------------------------------------------------------------------------------- M-06
+
+/// M-06 (P2C-05): fees for the next launch were capped only below 100 %, so one admin message
+/// could take 99.99 % of a creator's first buy and every later trade. The trade fee is now at
+/// most 3 % and the graduation fee at most a quarter of the raise.
+#[tokio::test]
+async fn m06_fee_terms_are_capped() {
+    let h = setup().await;
+    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    for (fee, creator, grad_fee) in [(9_999u16, 0u16, vara(3)), (301, 0, vara(3)), (100, 50, vara(RAISE_VARA) / 4 + 1)] {
+        let res = h.svc().set_fees(fee, creator, grad_fee).with_params(admin).await;
+        assert!(err_text(&res).contains("BadConfig"), "{fee} bps, graduation fee {grad_fee}: {}", err_text(&res));
+    }
+    h.svc().set_fees(300, 100, vara(RAISE_VARA) / 4).with_params(admin).await.unwrap();
+    let raise = h.svc().set_raise_target(vara(RAISE_VARA) * 3).with_params(admin).await;
+    assert!(raise.is_ok(), "a larger raise keeps the fee within its cap");
+    let shrink = h.svc().set_raise_target(vara(RAISE_VARA) / 2).with_params(admin).await;
+    assert!(err_text(&shrink).contains("BadConfig"), "a smaller raise cannot lift the fee over its cap");
+}

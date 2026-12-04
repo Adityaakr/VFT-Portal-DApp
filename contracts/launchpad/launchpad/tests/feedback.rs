@@ -336,7 +336,7 @@ async fn fb_authorization_and_value_rejection() {
     s.claim_protocol_fees(token).with_params(who).await.unwrap().unwrap();
     assert!(h.balance(TREASURY) > t_before);
     // admin-only setters do not touch existing launches' frozen terms
-    s.set_fees(9_000, 0, vara(3)).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    s.set_fees(300, 0, vara(3)).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
     assert_eq!(h.info(token).await.fee_bps, 100);
     inv(&h, &[token], &[BUYER], "auth").await;
 }

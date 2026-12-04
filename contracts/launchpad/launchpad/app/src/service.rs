@@ -354,6 +354,9 @@ pub const MAX_MESSAGE_GAS: u64 = 750_000_000_000;
 /// pair themselves demand (200 Ggas to spawn a pair and a 100 Ggas `gas_for_full_tx` in the
 /// shipped factory config; measured 220 and 120 Ggas): re-check them against the factory a
 /// deployment uses.
+/// Highest trade fee (3 %) and graduation fee (25 % of the raise) a config may set (M-06).
+pub const MAX_FEE_BPS: u16 = 300;
+pub const MAX_GRADUATION_FEE_BPS: u16 = 2_500;
 pub const MIN_GAS_FOR_TOKEN_OPS: u64 = 10_000_000_000;
 pub const MIN_GAS_FOR_VFT_INIT: u64 = 10_000_000_000;
 pub const MIN_REPLY_DEPOSIT: u64 = 10_000_000_000;
@@ -400,7 +403,13 @@ pub fn validate_config(c: &Config) {
             panic!("BadConfig: {}", reason)
         }
     };
-    check(c.creator_fee_bps <= c.fee_bps && (c.fee_bps as u128) < curve::BPS, "fees");
+    check(c.creator_fee_bps <= c.fee_bps && c.fee_bps <= MAX_FEE_BPS, "fees");
+    // The graduation fee is bounded by the raise, so one admin message cannot take most of a
+    // launch's VARA (audit 2026-12-03, M-06, P2C-05).
+    check(
+        c.graduation_fee_vara <= c.raise_target_vara / curve::BPS * MAX_GRADUATION_FEE_BPS as u128,
+        "graduation fee above its cap",
+    );
     check(c.graduation_fee_vara >= c.pair_creation_fee_vara, "graduation fee below pair fee");
     // Every spawn costs the reserve the new program's existential deposit; below this floor it
     // would be paid out of buyers' escrow (audit 2026-12-03, M-08, P2C-08).
