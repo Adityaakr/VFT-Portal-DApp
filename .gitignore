@@ -9,6 +9,8 @@
 /.idea
 .env
 Cargo.lock
+# The launchpad's lockfile pins every crate of the deployable wasm (audit 2026-12-03, M-13).
+!/contracts/launchpad/Cargo.lock
 target/
 .binpath
 

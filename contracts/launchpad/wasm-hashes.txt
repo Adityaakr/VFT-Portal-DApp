@@ -1,3 +1,4 @@
-# sha256 of target/wasm32-gear/release/*.opt.wasm, rustc 1.91.0; regenerate with scripts/wasm-hashes.sh
-f1057d6258d93fedd648e6547f9eaacf1b02975439618e6d4fd95a864796731b  launchpad.opt.wasm
-7d19c500957b2d4b7e805f0f2617400a6058cae0ccf853a9e443057f36bfaf14  tokenator_vft.opt.wasm
+# sha256 of target/wasm32-gear/release/*.opt.wasm and Cargo.lock; rustc 1.91.0, binaryen 132, cargo build --release --locked; regenerate with scripts/wasm-hashes.sh
+5002e3225206f79de6ffcc28970e80fa408698455591ea2f50205cf78fe88b54  launchpad.opt.wasm
+106ded5cf7ac8611c3314bda9046ca5e32aa576649745d618827f5666e0508af  tokenator_vft.opt.wasm
+40de4ead510e972b049615bf20f84c2718796d70e05e029db4755c8107414693  Cargo.lock
