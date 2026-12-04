@@ -72,6 +72,12 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	LiabilityOverflow: 'The launchpad’s books refused this operation.',
 	LiabilityUnderflow: 'The launchpad’s books refused this operation.',
 	NotPendingAdmin: 'This account is not the nominated admin.',
+	// Admin timelock (H-03, M-06)
+	ChangeNotFound: 'There is no queued change with this id.',
+	ChangeNotReady: 'This change is still in its 24-hour waiting period.',
+	ChangeExpired: 'This change was not applied within its window and has lapsed; it has to be queued again.',
+	TooManyQueuedChanges: 'Too many changes are queued; apply or cancel one first.',
+	ZeroAddress: 'The zero address cannot be used here.',
 }
 
 const KEYS = Object.keys(CONTRACT_ERRORS).sort((a, b) => b.length - a.length)

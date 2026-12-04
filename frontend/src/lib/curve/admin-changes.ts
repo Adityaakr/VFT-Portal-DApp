@@ -1,0 +1,65 @@
+/**
+ * Admin changes waiting out the launchpad's 24-hour timelock (audit 2026-12-03, H-03, M-06),
+ * as `QueuedChanges()` returns them, in words. sails-js decodes enum variants with lower-camel
+ * names (`raiseTarget`, `antiSnipe`) and large numbers as hex strings, so both are normalised.
+ */
+import { formatVara } from '.'
+import { approxDuration } from './caps'
+import { formatBps } from './terms'
+
+type Num = number | string | bigint
+type Raw = Record<string, unknown>
+
+export type QueuedChangeLike = { id: Num; change: unknown; eta: Num; expires_at: Num }
+
+const short = (a: unknown) => {
+	const s = String(a)
+	return s.length > 16 ? `${s.slice(0, 8)}…${s.slice(-6)}` : s
+}
+const vara = (v: unknown, digits = 4) => formatVara(BigInt(v as Num), digits)
+const blocks = (v: unknown) => `${Number(v).toLocaleString('en-US')} blocks`
+
+/** One queued change in words; the variant name when it is not one this site knows. */
+export function describeAdminChange(change: unknown): string {
+	const [name, value] = Object.entries((change ?? {}) as Raw)[0] ?? ['', null]
+	const v = (value ?? {}) as Raw
+	switch (name.toLowerCase()) {
+		case 'raisetarget':
+			return `Raise target for new launches: ${vara(value, 0)} VARA`
+		case 'treasury':
+			return `Treasury for new launches: ${short(value)}`
+		case 'gas':
+			return 'Gas budgets of the launchpad’s messages (all launches)'
+		case 'fees':
+			return `Fees for new launches: trade fee ${formatBps(Number(v.fee_bps))} (${formatBps(Number(v.creator_fee_bps))} to the creator), graduation fee ${vara(v.graduation_fee_vara, 0)} VARA`
+		case 'limits':
+			return `Limits: minimum trade ${vara(v.min_trade_vara)} VARA, operating reserve ${vara(v.min_free_balance, 0)} VARA, launch cooldown ${blocks(v.launch_cooldown_blocks)}; graduation timeout for new launches ${blocks(v.graduation_timeout_blocks)}`
+		case 'launchpolicy':
+			return `Launch policy: creator’s share of the graduation fee for new launches ${formatBps(Number(v.graduation_creator_share_bps))}, at most ${Number(v.max_launches_per_day).toLocaleString('en-US')} launches a day`
+		case 'launchfee':
+			return `Launch fee: ${vara(value)} VARA`
+		case 'antisnipe':
+			return `Buy caps for new launches: anti-snipe window ${blocks(v.snipe_window_blocks)} with at most ${formatBps(Number(v.snipe_max_buy_bps))} of the curve per buy, creator cap ${formatBps(Number(v.creator_max_bps))} of the curve`
+		case 'admin':
+			return `New admin nominated: ${short(value)} (takes over once it accepts)`
+		default:
+			return name || 'Unknown change'
+	}
+}
+
+export type PendingChange = { id: string; text: string; eta: number; ready: boolean; when: string }
+
+/** Changes that can still be applied, oldest first; lapsed ones (kept until the next queue prunes them) are left out. */
+export function pendingChanges(list: readonly QueuedChangeLike[], headBlock: number | undefined): PendingChange[] {
+	return list
+		.filter((q) => headBlock === undefined || headBlock < Number(q.expires_at))
+		.sort((a, b) => Number(a.eta) - Number(b.eta))
+		.map((q) => {
+			const eta = Number(q.eta)
+			const ready = headBlock !== undefined && headBlock >= eta
+			const when = ready
+				? 'can be applied now'
+				: `can be applied from block ${eta.toLocaleString('en-US')}${headBlock !== undefined ? ` (${approxDuration(eta - headBlock)})` : ''}`
+			return { id: String(q.id), text: describeAdminChange(q.change), eta, ready, when }
+		})
+}

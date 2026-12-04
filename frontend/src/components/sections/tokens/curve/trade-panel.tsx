@@ -443,8 +443,9 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				</>
 			)}
 			<p className="text-center text-[11px] text-[#FDFDFD]/60">
-				Trades settle in an open-source smart contract. Its admin can pause buys and change terms for future launches;
-				see the About tab for what it and RivrDEX&apos;s admin can do.
+				Trades settle in an open-source smart contract. Its admin can pause buys at once; any other change waits 24 hours
+				in a public queue, and this launch&apos;s fees and graduation terms never change. See the About tab for what it and
+				RivrDEX&apos;s admin can do.
 			</p>
 			<WalletModal onClose={() => setWalletOpen(false)} open={walletOpen} setOpen={setWalletOpen} />
 		</aside>

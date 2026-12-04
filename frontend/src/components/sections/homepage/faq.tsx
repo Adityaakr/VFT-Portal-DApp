@@ -112,7 +112,9 @@ const CURVE_QA = [
 					Each curve trade pays a fee on the VARA side, {formatBps(DEFAULT_SPLIT.tradeFeeBps)}{' '}
 					with the default settings: half to the token&apos;s creator and half to the
 					protocol treasury. A launch keeps the fees it was created with; the token
-					page shows them. Creators claim their share, and their part of the
+					page shows them. The contract caps the trade fee at 3 % and the graduation
+					fee at 25 % of the raise, and a fee change waits 24 hours in a public queue
+					and applies only to launches created afterwards. Creators claim their share, and their part of the
 					graduation fee, from the token page. After graduation, trading fees are
 					RivrDEX&apos;s pool fees.
 				</p>

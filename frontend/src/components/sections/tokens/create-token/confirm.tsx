@@ -22,6 +22,7 @@ import { formatBps, launchPayment, raiseSplit } from '@/lib/curve/terms'
 import { launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
 import { approxDuration, bindingCap, buyCapError, capText, firstBuyCaps, firstBuyMaxGross } from '@/lib/curve/caps'
 import Link from 'next/link'
+import { QueuedChangesNotice } from '@/components/sections/tokens/curve/queued-changes'
 
 // The literal env check lets the bundler drop the widget (and Cloudflare's script) from builds
 // that have no site key.
@@ -372,6 +373,7 @@ export const ConfirmCreate = ({ data }: Props) => {
 											)}
 											<p className="p-3 text-[11px] leading-relaxed text-[#FDFDFD]/60">{POOL_RISK}</p>
 										</div>
+										<QueuedChangesNotice />
 										<Input
 											label="First buy (optional)"
 											placeholder="0"

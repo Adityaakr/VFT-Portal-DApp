@@ -14,9 +14,22 @@ export const DEFAULT_SPLIT: RaiseSplit = {
 	poolBps: 8233,
 }
 
-/** What the launchpad admin can still do (contracts/launchpad `set_*`; audit C-03, H-03). */
+/**
+ * What the launchpad admin can still do (audit C-03, H-03, M-06; owners' decision 2026-12-04):
+ * pausing buys is immediate, every other change goes through `QueueChange` → 24 h →
+ * `ApplyChange` (ADMIN_DELAY_BLOCKS, ADMIN_GRACE_BLOCKS), and the fee caps are MAX_FEE_BPS and
+ * MAX_GRADUATION_FEE_BPS in service.rs.
+ */
 export const ADMIN_POWERS =
-	'The launchpad contract has no function that pays a launch’s VARA to its admin. The admin can still pause new buys on every launch (selling stays open), adjust gas budgets within bounds the contract enforces, change the minimum trade and the launch limits, hand the admin role to another account, and set the fees, raise target, graduation fee, the creator’s share of it, the graduation timeout and the treasury for launches created afterwards. A live launch keeps the fees and graduation terms it was created with.'
+	'The launchpad contract has no function that pays a launch’s VARA to its admin. The admin can pause new buys on every launch at once (selling stays open). Every other change waits 24 hours in a public queue that anyone can read before it can take effect, and lapses if it is not applied within 14 days after that: adjusting gas budgets within bounds the contract enforces, changing the minimum trade and the launch limits, handing the admin role to another account, and setting the fees, raise target, graduation fee, the creator’s share of it, the graduation timeout, the launch fee, the anti-snipe settings and the treasury for launches created afterwards. The contract caps the trade fee at 3 % and the graduation fee at 25 % of the raise. A live launch keeps the fees, graduation terms, treasury, anti-snipe window and creator cap it was created with: no admin change touches them.'
+
+/** Shown above the list of queued admin changes (`QueuedChanges`). */
+export const QUEUED_CHANGES_INTRO =
+	'The launchpad admin has queued these changes. Each waits 24 hours in public before it can take effect; the terms a live launch was created with do not change.'
+
+/** The launch fee and the buy caps, for the terms (M-05, M-09). */
+export const LAUNCH_FEE_AND_CAPS =
+	'Every launch pays the launch fee shown on the launch screen, on top of any first buy. It goes to the protocol treasury, and a gas voucher never pays it. For the first blocks after a launch (the anti-snipe window) one buy may take only a capped share of the curve, and the creator’s own wallet may hold only a capped share of the curve until graduation; the launch screen shows the figures, and each launch keeps the ones it was created with.'
 
 /** The RivrDEX admin key (audit C-02). */
 export const POOL_RISK =

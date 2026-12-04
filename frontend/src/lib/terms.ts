@@ -2,12 +2,13 @@
  * The curve launch terms. The /terms page renders exactly these sections, and a launch records
  * the SHA-256 of `termsText()` on chain as `terms_hash` (audit P4C-15: it used to hash only the
  * version label, so the hash said nothing about what the creator accepted). Any change to the
- * text changes the hash; bump the version with it.
+ * text changes the hash; bump the version with it. v3 (2026-12-04): the admin timelock and fee
+ * caps (H-03, M-06), the launch fee and buy caps (M-05, M-09) and allowances (P3-13).
  */
-import { ADMIN_POWERS, DEFAULT_SPLIT, POOL_RISK, WVARA_RISK, graduationFeeText } from './curve/disclosures'
+import { ADMIN_POWERS, ALLOWANCE_RISK, DEFAULT_SPLIT, LAUNCH_FEE_AND_CAPS, POOL_RISK, WVARA_RISK, graduationFeeText } from './curve/disclosures'
 import { formatBps } from './curve/terms'
 
-export const TERMS_VERSION = 'tokenator-curve-terms-v2'
+export const TERMS_VERSION = 'tokenator-curve-terms-v3'
 
 export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] = [
 	[
@@ -22,6 +23,7 @@ export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] =
 		[
 			'A curve token has a fixed supply. With the default settings it is 1,000,000,000 tokens: 800,000,000 are sold on the bonding curve and 200,000,000 are reserved for the RivrDEX pool. The launch screen shows the figures that will apply before you sign.',
 			`Each curve trade pays a fee on the VARA side, ${formatBps(DEFAULT_SPLIT.tradeFeeBps)} with the default settings: half to the token creator and half to the protocol treasury.`,
+			LAUNCH_FEE_AND_CAPS,
 			`When the curve sells out, anyone can trigger graduation. The contract keeps a graduation fee out of the pool: with the default settings ${graduationFeeText(DEFAULT_SPLIT)}. It adds the rest of the VARA the curve raised (about ${formatBps(DEFAULT_SPLIT.poolBps)} of the raise) and the reserved tokens to a RivrDEX pool at the curve’s final price, sends the LP tokens to a burn address and gives up every mint, burn and admin role on the token. Each launch keeps the fee terms it was created with; its token page shows them.`,
 			POOL_RISK,
 			WVARA_RISK,
@@ -40,6 +42,7 @@ export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] =
 		'Risks',
 		[
 			'Token prices can fall to zero. Most curve tokens never sell out. Smart contracts can contain bugs. Only use VARA you can afford to lose.',
+			ALLOWANCE_RISK,
 			'Removing a token from this interface does not remove it from the chain.',
 		],
 	],

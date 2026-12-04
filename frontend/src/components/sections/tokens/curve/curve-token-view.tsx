@@ -19,6 +19,7 @@ import {
 	type TokenTrade,
 } from '@/lib/curve/market'
 import type { Launch } from '@/lib/sails/launchpad'
+import { QueuedChangesNotice } from './queued-changes'
 import { ADMIN_POWERS, ALLOWANCE_RISK, POOL_RISK, WVARA_RISK } from '@/lib/curve/disclosures'
 import { formatBps, launchRaiseSplit } from '@/lib/curve/terms'
 import {
@@ -446,6 +447,7 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 				<p>{ALLOWANCE_RISK}</p>
 				<p>{ADMIN_POWERS}</p>
 			</div>
+			<QueuedChangesNotice />
 		</div>
 	)
 }

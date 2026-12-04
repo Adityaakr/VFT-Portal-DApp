@@ -217,6 +217,17 @@ export const useRaiseTarget = () => {
 	})
 }
 
+/** Admin changes waiting out the 24-hour timelock (H-03, M-06); public, so every visitor can see them coming. */
+export const useQueuedChanges = () => {
+	const { program, isReady } = useLaunchpadProgram()
+	return useQuery({
+		queryKey: ['launchpad-queued-changes'],
+		enabled: isReady,
+		refetchInterval: 60_000,
+		queryFn: () => program!.launchpad.queuedChanges().withAddress(ZERO_ADDRESS).call(),
+	})
+}
+
 export const useLaunchpad = () => {
 	const { api, program, isReady } = useLaunchpadProgram()
 	const { walletAccount: account } = useAuth()
