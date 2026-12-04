@@ -31,7 +31,7 @@ Keep production projects/branches untouched; add parallel staging resources.
 | pinata-proxy | New Railway service from `pinata-proxy/Dockerfile`, staging branch. Expose as `pinata-proxy-stg.tokenator.club` or use the Railway URL. |
 | voucher-server + keeper | **Two** new Railway services from the same `voucher-server/Dockerfile` image (`node:22-alpine`), staging branch: one with `MODE=api` (voucher API), one with `MODE=keeper`. Each has its own volume at `/data`. |
 | Launchpad contract | **Separate** program id with staging admin/treasury/issuer/keeper wallets. Never reuse production keys or the production factory. |
-| Classic VFT factory | Reuse factory B `0x729f…` (same address already baked into production) so the classic flow is a real regression test. |
+| Classic VFT factory | **Its own** instance of the new Classic factory (`contracts/launchpad/classic-factory`), deployed like production's (`docs/OPERATIONS.md` §5) with staging admin keys. A staging build refuses the production factories (L1-06). |
 
 ## 3. Environment variables (staging values only)
 
@@ -40,20 +40,25 @@ Never paste these into `main`, the `tokenator` Vercel project, or production Rai
 ### Frontend — Vercel `tokenator-stg`
 
 All `NEXT_PUBLIC_*` values are inlined at **build** time. Changing them requires a new deployment.
+The production project `tokenator` must set `NEXT_PUBLIC_DEPLOY_ENV=production` (Production and
+Preview) before its next build: without it the build fails with "NEXT_PUBLIC_DEPLOY_ENV is not set"
+(the deployment already live stays up).
 Docker builds no longer read a local `.env.local` (`frontend/.dockerignore` excludes `.env` and
 `.env.*`): pass each `NEXT_PUBLIC_*` value as a `--build-arg`.
 
 | Variable | Staging value |
 | --- | --- |
+| `NEXT_PUBLIC_DEPLOY_ENV` | `staging`. The build and `next start` then refuse to run unless `NEXT_PUBLIC_EXPLORER`, `NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS`, `NEXT_PUBLIC_VOUCHER_API` (https), `NEXT_PUBLIC_LAUNCHPAD_ADDRESS` and `NEXT_PUBLIC_CONTRACT_ADDRESS` are all set and none is a production host or program (audit L1-06). |
 | `NEXT_PUBLIC_NODE_ADDRESS` | `wss://rpc.vara.network` (mainnet; there is no testnet) |
-| `NEXT_PUBLIC_CONTRACT_ADDRESS` | `0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3` (classic factory B) |
+| `NEXT_PUBLIC_CONTRACT_ADDRESS` | the **staging** Classic factory id (staging can no longer reuse factory B `0x729f…`) |
+| `NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES` | the old Classic factories, comma-separated; the default is factory B. If you set it, keep factory B in it. Their tokens show the TransferToUsers warning (P3-10). |
 | `NEXT_PUBLIC_EXPLORER` | staging explorer GraphQL URL, e.g. `https://explorer-stg.tokenator.club/graphql` |
 | `NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS` | staging proxy, e.g. `https://pinata-proxy-stg.tokenator.club/files/upload` |
 | `NEXT_PUBLIC_IPFS_GETAWAY` | same Pinata gateway as production |
 | `NEXT_PUBLIC_LAUNCHPAD_ADDRESS` | **staging** launchpad program id (must be exactly 66 chars: `0x` + 64 hex). Empty disables all Curve UI. |
-| `NEXT_PUBLIC_VOUCHER_API` | staging voucher server URL (optional; empty = creators pay their own gas) |
+| `NEXT_PUBLIC_VOUCHER_API` | staging voucher server URL (https; required when `NEXT_PUBLIC_DEPLOY_ENV=staging`) |
 | `NEXT_PUBLIC_RIVRDEX_APP` | `https://app.rivrdex.io` (link only; there is no staging RivrDEX) |
-| `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | site key of the Cloudflare Turnstile widget whose secret is the staging proxy's `TURNSTILE_SECRET` |
+| `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | site key of the Cloudflare Turnstile widget whose secret is the `TURNSTILE_SECRET` of both the staging pinata-proxy and the staging voucher API (M-20) |
 
 Run-time, server-only variables (never `NEXT_PUBLIC_*`):
 
@@ -73,12 +78,13 @@ allows the origins of the build-time `NEXT_PUBLIC_*` values.
 | `DB_URL` (or `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASS`) | **staging** Postgres only |
 | `STATE_SCHEMA` | `memecoin_processor_stg` (must differ from production) |
 | `RPC_ENDPOINT` | same mainnet archive RPC as production |
-| `FACTORY_PROGRAM` | comma-separated list of every live Classic factory; for staging `0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3`. At startup the indexer compares it with the factory row in the database and refuses to start if a recorded factory is not listed. |
+| `FACTORY_PROGRAM` | comma-separated list of every live Classic factory; for staging the staging Classic factory first, then factory B `0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3`. At startup the indexer compares it with the factory row in the database and refuses to start if a recorded factory is not listed. |
 | `FACTORY_PROGRAM_RETIRED` | factories dropped on purpose (empty for a new database) |
 | `MIN_BLOCK_NUMBER` | recent block, not genesis (fresh DB + full reindex is expensive) |
 | `RATE_LIMIT` | same as production |
 | `DNS_API_URL` / `DNS_PROGRAM_NAME` | leave unset. DNS is used only when `DNS_API_URL` is set and `FACTORY_PROGRAM` is not; `DNS_API_URL` must be https, and the first answer is pinned in the database |
 | `LAUNCHPAD_PROGRAM` | the launchpad id, set **before** the launchpad is used; the indexer records it and refuses to start with a different one |
+| `WVARA_PROGRAM` | mainnet wVARA `0x29c42c668012b1ce20720e4615229215023281ef4676fdc77bf047d7fbcb9d17`: its pause, resume, exit and role changes are stored as `BridgeEvent` with an `[wvara] ALERT` log line (H-04). Empty = off. |
 
 ### Explorer — Railway staging
 
@@ -132,6 +138,7 @@ Two services from the same image. Each holds one key only and has its own persis
 | `STATE_FILE_INIT` | `yes` on the very first start only, then remove it. With `NODE_ENV=production` (the image) a missing state file disables issuing. |
 | `PORT` | `4010` |
 | `TRUST_PROXY_HOPS` | `1` behind Railway's proxy (`TRUST_PROXY=true` still means 1). The service logs a one-time WARNING when the value does not match the proxies; check the logs after the first requests and correct it until the WARNING never appears. |
+| `TURNSTILE_SECRET` | the staging Turnstile secret (same widget as the frontend's site key). `POST /voucher` then needs `turnstileToken`: none 403 `TURNSTILE_REQUIRED`, refused 403 `TURNSTILE_INVALID`. With `NODE_ENV=production` (the image) and no secret, issuing is off (503 `TURNSTILE_NOT_CONFIGURED`) unless `ALLOW_VOUCHERS_WITHOUT_TURNSTILE=yes` (M-20). |
 | `DAILY_BUDGET_VARA` | hard daily cap on VARA put into vouchers (default 700) |
 | `MAX_VOUCHER_VARA`, `RESERVE_MARGIN_VARA`, `LAUNCH_GAS`, `VOUCHER_DURATION_BLOCKS`, `RATE_LIMIT_HOURS`, `PER_IP_PER_HOUR`, `GLOBAL_PER_HOUR`, `REQUESTS_PER_IP_PER_MINUTE`, `SIGNATURE_CHECKS_PER_SECOND`, `ISSUER_FLOOR_VARA` | copy from `voucher-server/.env.example` |
 
@@ -146,12 +153,16 @@ Two services from the same image. Each holds one key only and has its own persis
 | `KEEPER_DAILY_BUDGET_VARA` | hard daily cap on the keeper's gas (default 2000) |
 | `KEEPER_TIP_VARA`, `KEEPER_MAX_TIP_VARA` | tip on every keeper transaction, doubled per failed or blocked attempt on a launch up to the maximum (defaults 0.01 and 1) |
 | `KEEPER_FAST_RETRIES` | the keeper's own failures retried in the next block before backoff starts (default 3) |
-| `WVARA_ADDRESS` | wVARA whose pause state is watched; empty = the launchpad's configured wVARA |
+| `WVARA_ADDRESS` | wVARA whose pause state and roles are watched; empty = the launchpad's configured wVARA |
+| `WVARA_EXPECTED_ROLES` | recommended: `role=0x<64 hex>` pairs, comma-separated (admin, minter, burner, pauser), checked against the chain first. Without it the keeper compares against its first read after start (H-04). |
 | `KEEPER_INTERVAL_MS`, `KEEPER_MAX_GAS` | copy from `voucher-server/.env.example` |
 
-Each service answers `GET /health` with `ok` and `mode`; the keeper also reports
-`keeper.canSend`, `keeper.balance` and `wvara.paused`. Alert on every log line that contains
-`ALERT`.
+Each service answers `GET /health` with `ok` and `mode`; the API also reports `turnstile`
+(`on`, `off` or `missing`); the keeper also reports `keeper.canSend`, `keeper.balance`,
+`wvara.paused`, `wvara.roles`, `keeper.lpBurnDeferred` and `timelock` (admin changes waiting in
+the 24 h queue). Alert on every log line that contains `ALERT`: wVARA paused or a role changed, a
+deferred LP burn, and every queued admin change. A queued change nobody on the team queued is
+cancelled by the multisig before its eta (`docs/OPERATIONS.md` §4).
 
 A sponsored launch needs a wallet signature over five lines (`voucher-server/src/auth.ts`):
 
@@ -163,19 +174,27 @@ address: <0x + 64 hex public key>
 timestamp: <unix ms>
 ```
 
-`POST /voucher` takes `{ address, timestamp, signature }`; the service fills in its own chain
-and launchpad, which `/health` returns as `genesis` and `launchpad`.
+`POST /voucher` takes `{ address, timestamp, signature, turnstileToken }` (`turnstileToken` only
+when `TURNSTILE_SECRET` is set); the service fills in its own chain and launchpad, which `/health`
+returns as `genesis` and `launchpad`. A voucher pays gas only: the wallet must already hold the
+launch fee plus the existential deposit, otherwise the answer is 402 `LAUNCH_FEE_UNFUNDED`
+(503 `LAUNCH_FEE_UNKNOWN` if the fee or balance cannot be read) (M-05).
 
 ### Contracts — staging launchpad
 
 Build the deployable wasm with `cargo build --release --locked` and binaryen 132:
 `contracts/launchpad/scripts/wasm-hashes.sh --check` does that build and compares
-`launchpad.opt.wasm`, `tokenator_vft.opt.wasm` and the `Cargo.lock` hash with
-`contracts/launchpad/wasm-hashes.txt`. Deploy with `devnet/src/deploy-mainnet.ts` (see
+`launchpad.opt.wasm`, `tokenator_vft.opt.wasm`, `classic_factory.opt.wasm` and the `Cargo.lock`
+hash with `contracts/launchpad/wasm-hashes.txt`. Deploy with `devnet/src/deploy-mainnet.ts` (see
 `docs/audit/runbook.md`): it checks the wasm against `wasm-hashes.txt`, uploads
 `tokenator_vft.opt.wasm` as the token code, uses the mainnet RivrDEX factory and wVARA and
-`lp_dead = 0x0101…01`, takes a staging `TREASURY`, `RAISE_TARGET_VARA` and `FINAL_ADMIN`, tops up
-the reserve, and does not finish until `FINAL_ADMIN` has accepted the admin role. Record the
+`lp_dead = 0x0101…01`, takes a staging `TREASURY`, `RAISE_TARGET_VARA`, `LAUNCH_FEE_VARA` (no default; at most 100) and
+`FINAL_ADMIN` with its `FINAL_ADMIN_SIGNATORIES` (`FINAL_ADMIN` must be the 2-of-3 multisig of
+those three accounts, M-22), optionally `SNIPE_WINDOW_BLOCKS`, `SNIPE_MAX_BUY_BPS` and
+`CREATOR_MAX_BPS` (defaults 100, 100, 500; M-09). The constructor nominates `FINAL_ADMIN`; the
+script tops up the reserve and does not finish until `FINAL_ADMIN` has accepted the admin role.
+Use a staging multisig of staging keys. After deployment every config change waits 24 h in the
+admin timelock (H-03, `docs/OPERATIONS.md` §4). Record the
 program id; it goes into `LAUNCHPAD_PROGRAM`, `LAUNCHPAD_ADDRESS` and
 `NEXT_PUBLIC_LAUNCHPAD_ADDRESS`.
 
@@ -274,12 +293,17 @@ Production regression:
   API and the keeper. Ensure production services track `main` only.
 - **Pinata:** create staging API keys (or consciously reuse production keys).
 - **Cloudflare Turnstile:** create a widget for `stg.tokenator.club`; its site key goes to the
-  frontend, its secret to the proxy.
+  frontend, its secret to the proxy and the voucher API.
+- **Classic factory:** deploy a staging instance of the new Classic factory with a staging admin
+  (`docs/OPERATIONS.md` §5); its id goes to `NEXT_PUBLIC_CONTRACT_ADDRESS` and `FACTORY_PROGRAM`.
+- **Vercel production:** set `NEXT_PUBLIC_DEPLOY_ENV=production` on the `tokenator` project
+  before its next build.
 - **Wallets:** create and fund staging admin/treasury/issuer/keeper; store seeds only in the
   Railway secret store.
 - **Contracts:** external audit sign-off, mainnet deploy with `deploy-mainnet.ts` (it tops up
-  the reserve and nominates `FINAL_ADMIN`), then `AcceptAdmin` from `FINAL_ADMIN`. Whether
-  `FINAL_ADMIN` is a multisig is an operations decision.
+  the reserve and the constructor nominates `FINAL_ADMIN`), then `AcceptAdmin` from
+  `FINAL_ADMIN`. `FINAL_ADMIN` is a 2-of-3 multisig (owners' decision 2026-12-04, M-22); the
+  script refuses anything else. Setup: `docs/OPERATIONS.md` §2-3.
 
 ## 8. Risks
 
@@ -292,7 +316,7 @@ Production regression:
 - **Accidental prod rollout:** keep PR #42 off `main`. Ensure Vercel `tokenator` has no Git
   branch that points at `staging`, and Railway production services do not watch `staging`.
 - **Migrations:** `1792413001821` is additive but performs `ALTER TABLE coin`; the later ones
-  (`1796256000000`, `1796400000000`, `1796400000001`) also alter tables and add indexes. Run
+  (`1796256000000` and every `17964000000xx`) also alter tables and add indexes. Run
   them only on the staging database.
 - **pinata-proxy:** the PR replaces permissive CORS with an allowlist and adds rate limits; in
   production it also requires an Origin header and a Turnstile token. Shipping it to production
@@ -302,6 +326,10 @@ Production regression:
   until someone calls `Graduate`. Run it in staging or trigger graduation manually.
 - **Legacy k8s:** the old `staging` branch workflows deploy `tokenator-stg` to EKS and assume
   DNS points at an ingress. They conflict with the Vercel DNS setup; do not enable them.
+- **HSTS preload:** the frontend sends `Strict-Transport-Security: max-age=63072000;
+  includeSubDomains; preload`, so every `*.tokenator.club` host (explorer, pinata-proxy, stg,
+  any `-stg` host) must serve https. Submit the domain to the preload list only after checking
+  that; leaving the list takes months.
 - **Docker path:** the frontend Dockerfile takes every `NEXT_PUBLIC_*` value as a build arg and
   the build no longer reads a local `.env.local`. A missing build arg silently disables Curve
   in a container build; a missing `NEXT_PUBLIC_TURNSTILE_SITE_KEY` removes the widget, and a
