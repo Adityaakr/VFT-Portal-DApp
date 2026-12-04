@@ -4,7 +4,7 @@ import { compactAddLength, stringToU8a, u8aConcat, u8aToHex } from '@polkadot/ut
 import { Sails } from 'sails-js'
 import { SailsIdlParser } from 'sails-js-parser'
 
-import { WVARA_PAUSE_IDL, WvaraMonitor, wvaraFromConfig } from '../src/wvara.ts'
+import { WVARA_IDL, WvaraMonitor, wvaraFromConfig } from '../src/wvara.ts'
 import { MockLaunchpad, keeperFor } from './keeper-mock.ts'
 
 const WVARA = `0x${'29'.repeat(32)}`
@@ -15,7 +15,10 @@ test('a paused wVARA is an ALERT, repeated while it lasts, and shows in the stat
 	const logs: string[] = []
 	const m = new WvaraMonitor(WVARA, async () => paused, (l) => logs.push(l), () => now)
 	await m.check()
-	assert.deepEqual(m.status(), { address: WVARA, paused: false, checkedAt: 0, monitored: true })
+	const { roles, changes, ...pause } = m.status()
+	assert.deepEqual(pause, { address: WVARA, paused: false, checkedAt: 0, monitored: true })
+	assert.equal(roles.monitored, false, 'no role queries given')
+	assert.deepEqual(changes, [])
 	assert.equal(logs.length, 0)
 	paused = true
 	await m.check()
@@ -29,8 +32,13 @@ test('a paused wVARA is an ALERT, repeated while it lasts, and shows in the stat
 	assert.equal(logs.length, 2, 'but again every five minutes')
 	paused = false
 	await m.check()
-	assert.match(logs[2], /no longer paused/)
+	assert.match(logs[2], /ALERT wVARA .* no longer paused/, 'the resume is an ALERT too (H-04)')
 	assert.equal(m.isKnownPaused(), false)
+	// /health lists each transition once, not the reminders.
+	assert.deepEqual(m.status().changes, [
+		{ at: 0, kind: 'paused' },
+		{ at: 360_000, kind: 'resumed' },
+	])
 })
 
 test('a wVARA without the query is tolerated and a failed read keeps the last value (H-04)', async () => {
@@ -43,7 +51,8 @@ test('a wVARA without the query is tolerated and a failed read keeps the last va
 		(l) => logs.push(l)
 	)
 	await unsupported.check()
-	assert.deepEqual(unsupported.status(), { address: WVARA, paused: null, checkedAt: null, monitored: false })
+	const { roles: _r, changes: _c, ...pause } = unsupported.status()
+	assert.deepEqual(pause, { address: WVARA, paused: null, checkedAt: null, monitored: false })
 	await unsupported.check()
 	assert.equal(logs.length, 1, 'said once')
 
@@ -66,7 +75,7 @@ test('a wVARA without the query is tolerated and a failed read keeps the last va
 
 test('the inline IDL asks wVARA VftAdmin.IsPaused and decodes its answer (H-04)', async () => {
 	const sails = new Sails(await SailsIdlParser.new())
-	sails.parseIdl(WVARA_PAUSE_IDL)
+	sails.parseIdl(WVARA_IDL)
 	const prefix = u8aConcat(compactAddLength(stringToU8a('VftAdmin')), compactAddLength(stringToU8a('IsPaused')))
 	let asked: string | undefined
 	sails.setApi({

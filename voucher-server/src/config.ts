@@ -2,6 +2,8 @@ import { DEV_PHRASE } from '@polkadot/keyring'
 import { mnemonicValidate } from '@polkadot/util-crypto'
 import type { HexString } from '@gear-js/api'
 
+import { parseExpectedRoles } from './wvara.ts'
+
 const PLANCK_PER_VARA = 10n ** 12n
 
 type Env = Record<string, string | undefined>
@@ -154,8 +156,11 @@ export function loadConfig(env: Env) {
 		// Own failures retried in the next block before exponential backoff starts.
 		keeperFastRetries: num(env, 'KEEPER_FAST_RETRIES', '3', 0, 20),
 		keeperDailyBudgetPlanck: vara(env, 'KEEPER_DAILY_BUDGET_VARA', '2000', 0.001, 1e9),
-		// wVARA whose pause state is watched; by default the launchpad's configured one (H-04).
+		// wVARA whose pause state and roles are watched; by default the launchpad's configured one (H-04).
 		wvaraAddress: optionalHex(env, 'WVARA_ADDRESS'),
+		// Who should hold wVARA's admin, minter, burner and pauser roles; roles it does not name are
+		// compared with the keeper's first read (H-04, L1-04).
+		wvaraExpectedRoles: m === 'api' ? undefined : parseExpectedRoles(env.WVARA_EXPECTED_ROLES),
 		// Cloudflare Turnstile secret for POST /voucher (M-20); read by the API process only.
 		// Unset in production disables issuing unless ALLOW_VOUCHERS_WITHOUT_TURNSTILE=yes.
 		turnstileSecret: m === 'keeper' ? undefined : env.TURNSTILE_SECRET?.trim() || undefined,

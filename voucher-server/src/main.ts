@@ -17,7 +17,7 @@ import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
 import { Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
 import { turnstileGate } from './turnstile.ts'
-import { WVARA_PAUSE_IDL, WvaraMonitor, wvaraFromConfig } from './wvara.ts'
+import { WVARA_IDL, WvaraMonitor, type WvaraRoleQueries, wvaraFromConfig } from './wvara.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const READ_MS = 20_000
@@ -25,7 +25,7 @@ const READ_MS = 20_000
 const EXPIRY_MARGIN_BLOCKS = 2
 /** Vouchers live minutes, so expired ones are looked for every minute and revoked at once. */
 const SWEEP_MS = 60_000
-/** How often the wVARA pause state is read. */
+/** How often the wVARA pause state and role holders are read. */
 const WVARA_CHECK_MS = 60_000
 
 async function main() {
@@ -103,18 +103,28 @@ async function main() {
 	sails.setProgramId(cfg.launchpad)
 	const launchpad = sails.services.Launchpad.queries
 	async function startKeeper(keeperSigner: Awaited<ReturnType<typeof GearKeyring.fromSuri>>) {
-		// wVARA's pauser is a bridge account: watch it (H-04).
+		// wVARA's pauser, admin, minter and burner are bridge accounts: watch them (H-04).
 		const wvaraAddress =
 			cfg.wvaraAddress ?? (await read(launchpad.Config().call(), 'Config').then(wvaraFromConfig, () => null))
 		let wvaraQuery: (() => Promise<boolean>) | null = null
+		let roleQueries: WvaraRoleQueries | null = null
 		if (wvaraAddress) {
 			const wvaraSails = new Sails(await SailsIdlParser.new())
-			wvaraSails.parseIdl(WVARA_PAUSE_IDL)
+			wvaraSails.parseIdl(WVARA_IDL)
 			wvaraSails.setApi(api)
 			wvaraSails.setProgramId(wvaraAddress as HexString)
-			wvaraQuery = async () => Boolean(await read(wvaraSails.services.VftAdmin.queries.IsPaused().call(), 'wVARA IsPaused'))
-		} else console.error('[keeper] no wVARA address (WVARA_ADDRESS or the launchpad Config): its pause state is not monitored')
-		const wvara = new WvaraMonitor(wvaraAddress, wvaraQuery)
+			const { VftAdmin, AccessControl } = wvaraSails.services
+			wvaraQuery = async () => Boolean(await read(VftAdmin.queries.IsPaused().call(), 'wVARA IsPaused'))
+			roleQueries = {
+				single: (q) => read(VftAdmin.queries[q]().call(), `wVARA ${q}`),
+				members: (roleId, limit) => read(AccessControl.queries.GetRoleMembers(roleId, { offset: 0, limit }).call(), 'wVARA GetRoleMembers'),
+				memberCount: (roleId) => read(AccessControl.queries.GetRoleMemberCount(roleId).call(), 'wVARA GetRoleMemberCount'),
+			}
+		} else console.error('[keeper] no wVARA address (WVARA_ADDRESS or the launchpad Config): its pause state and roles are not monitored')
+		const wvara = new WvaraMonitor(wvaraAddress, wvaraQuery, console.log, Date.now, {
+			queries: roleQueries,
+			expected: cfg.wvaraExpectedRoles,
+		})
 		await wvara.check()
 		setInterval(() => void wvara.check(), WVARA_CHECK_MS)
 
@@ -278,7 +288,9 @@ async function main() {
 									keeperTickAgeMs,
 									// Balance, whether it can pay for its next message, launches it tracks.
 									keeper: keeperPart.keeper.status(),
-									// Paused wVARA blocks every listing and unwind (H-04).
+									// Paused wVARA blocks every listing and unwind; its role holders can
+									// mint, burn or pause it (H-04): pause state, roles and changes seen.
+									// Not part of `ok`: a restart would only reset the role baseline.
 									wvara: keeperPart.wvara.status(),
 								}
 							: {}),
