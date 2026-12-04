@@ -36,6 +36,10 @@ pub enum CallError {
     PoolStuck,
     /// The launchpad holds fewer curve tokens than the pool needs (a pair kept them).
     TokenShortfall,
+    /// The factory's pair for this token is not a pair of wVARA and the token.
+    PairMismatch,
+    /// The factory registered another pair for this token; the launch switched to it.
+    PairChanged,
 }
 
 impl CallError {
@@ -52,6 +56,8 @@ impl CallError {
             CallError::LockLost => "the lock expired and another call took over",
             CallError::PoolStuck => "the pair kept the pool's wVARA without minting liquidity",
             CallError::TokenShortfall => "the launchpad holds fewer tokens than the pool needs",
+            CallError::PairMismatch => "the factory's pair is not a pair of wVARA and this token",
+            CallError::PairChanged => "the factory registered another pair for this token; switched to it",
         }
     }
 

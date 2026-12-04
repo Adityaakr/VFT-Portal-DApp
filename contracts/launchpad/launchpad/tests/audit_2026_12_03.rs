@@ -809,3 +809,48 @@ async fn p2c09_a_launch_never_starves_after_its_spawn_at_a_table_boundary() {
     assert!(wb <= wa + GIGA, "the boundary launch can spawn and then starve over a wider gas range ({wb} vs {wa})");
     assert_solvent(&h).await;
 }
+
+// ------------------------------------------------------------------------------- C-02
+
+/// C-02 (scenario 3): the RivrDEX admin's `AddPair` overwrites the factory's registration. The
+/// launchpad used to follow whatever answered for the token, approve it and deposit the pool
+/// there. Now a registered address that is not a pair of wVARA and this token is refused (a real
+/// pair of another token here; a plain account never answers and times out): nothing is
+/// approved to it, the launch keeps its pair, fails with a readable reason and can be unwound.
+#[tokio::test]
+async fn c02_a_pair_swapped_by_the_factory_admin_gets_nothing() {
+    let h = setup().await;
+    let system = h.system();
+    let token = ready_launch(&h, "Pair Swap", "PSW").await;
+    drive_to(&h, token, GradStep::AddLiquidity).await;
+    let pair = h.info(token).await.pair;
+    // A real RivrDEX pair, but of wVARA and another token.
+    let other = h.launch("Other Pair", "OPR").await;
+    let factory = system.get_program(h.factory).unwrap();
+    let mid = factory.send_bytes_with_value(BUYER2, encode_call("Factory", "CreatePair", (h.wvara, other)), vara(1));
+    system.run_to_block(system.block_height() + 3);
+    let _ = mid;
+    let wrong = factory_get_pair(system, h.factory, h.wvara, other);
+    assert!(!wrong.is_zero());
+    let mid = factory.send_bytes(ADMIN, encode_call("Factory", "AddPair", (h.wvara, token, wrong)));
+    assert!(system.run_next_block().succeed.contains(&mid), "the factory admin overwrote the pair");
+    assert_eq!(factory_get_pair(system, h.factory, h.wvara, token), wrong);
+
+    for _ in 0..3 {
+        let res = grad(&h, token).await;
+        assert!(res.is_err(), "{res:?}");
+        let info = h.info(token).await;
+        assert_eq!(info.pair, pair, "the launch kept its pair");
+        assert_eq!(info.state, LaunchState::Failed);
+        assert!(info.fail_reason.contains("not a pair of wVARA"), "{}", info.fail_reason);
+    }
+    let allowance = |t: ActorId| query::<U256>(system, t, "Vft", "Allowance", (h.launchpad_id, wrong));
+    assert_eq!((allowance(h.wvara), allowance(token)), (U256::zero(), U256::zero()), "nothing approved to the swapped-in pair");
+
+    // The exit: after the timeout the launch unwinds and holders redeem.
+    let since = h.info(token).await.failed_since.unwrap();
+    system.run_to_block(since + 1_001);
+    h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
+    assert_eq!(h.info(token).await.state, LaunchState::Aborted);
+    assert_solvent(&h).await;
+}

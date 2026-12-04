@@ -201,6 +201,11 @@ fn apply_buy(st: &mut State, token: ActorId, buyer: ActorId, plan: &BuyPlan) -> 
     pending
 }
 
+/// Whether a pair's tokens are exactly wVARA and `token` (in either order).
+fn is_pair_of(token0: ActorId, token1: ActorId, wvara: ActorId, token: ActorId) -> bool {
+    (token0, token1) == (wvara, token) || (token0, token1) == (token, wvara)
+}
+
 /// What selling `amount` pays (gross, fee split), or why `sell` refuses it. While trading this is
 /// the curve, less the trade fee. After an unwind it is a fee-free pro-rata redemption of the
 /// escrow, `escrow * amount / sold`, so the order in which holders leave changes nothing and
@@ -1018,7 +1023,9 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::Retry)
             | Err(CallError::LockLost)
             | Err(CallError::PoolStuck)
-            | Err(CallError::TokenShortfall) => {
+            | Err(CallError::TokenShortfall)
+            | Err(CallError::PairMismatch)
+            | Err(CallError::PairChanged) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 Err(LaunchpadError::TransferFailed)
             }
@@ -1667,7 +1674,9 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::Retry)
             | Err(CallError::LockLost)
             | Err(CallError::PoolStuck)
-            | Err(CallError::TokenShortfall) => {
+            | Err(CallError::TokenShortfall)
+            | Err(CallError::PairMismatch)
+            | Err(CallError::PairChanged) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 self.pay(token, buyer, pending.vara_gross);
                 Err(LaunchpadError::TransferFailed)
@@ -1821,8 +1830,11 @@ impl<'a> LaunchpadService<'a> {
                 return Err(CallError::Reply);
             }
         }
-        let (token0, _token1) = wire::pair_get_tokens(pair, gas).await?;
+        let (token0, token1) = wire::pair_get_tokens(pair, gas).await?;
         self.guard(&launch.token)?;
+        if !is_pair_of(token0, token1, wvara, launch.token) {
+            return Err(CallError::PairMismatch);
+        }
         self.with_state_mut(|st| {
             let l = st.launch_mut(&launch.token);
             l.pair = pair;
@@ -1842,22 +1854,29 @@ impl<'a> LaunchpadService<'a> {
         // nothing is deposited at someone else's price: the step fails and the launch can be
         // unwound, which gives every holder the sell-back.
         // The factory can replace its pair while two `CreatePair` calls race, so the pair is
-        // read again here, after any such race has settled. A changed pair is stored and the
-        // step retried, so the liquidity never goes to a pair the factory has forgotten.
+        // read again here, after any such race has settled, and the liquidity never goes to a
+        // pair the factory has forgotten. The factory's admin can also register any address
+        // (C-02): a changed pair is followed only if it is a pair of wVARA and this token, the
+        // switch is recorded as a failure with its own reason (the keeper alerts on it), and
+        // the next call approves and checks the new pair from scratch. Anything else fails, so
+        // nothing is approved to it and the launch can be unwound.
         let registered =
             wire::factory_get_pair(launch.addrs.rivr_factory, launch.addrs.wvara, launch.token, gas).await?;
         if registered.is_zero() {
-            return Err(CallError::Reply);
+            return Err(CallError::PairMismatch);
         }
         if registered != launch.pair {
-            let (token0, _) = wire::pair_get_tokens(registered, gas).await?;
+            let (token0, token1) = wire::pair_get_tokens(registered, gas).await?;
             self.guard(&launch.token)?;
+            if !is_pair_of(token0, token1, launch.addrs.wvara, launch.token) {
+                return Err(CallError::PairMismatch);
+            }
             self.with_state_mut(|st| {
                 let l = st.launch_mut(&launch.token);
                 l.pair = registered;
                 l.wvara_is_token0 = token0 == launch.addrs.wvara;
             });
-            return Err(CallError::Reply);
+            return Err(CallError::PairChanged);
         }
         let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
         if !r0.is_zero() || !r1.is_zero() {
