@@ -575,4 +575,8 @@ test('/health ok depends only on the parts the process runs (M-19)', () => {
 	assert.equal(healthy('keeper', fresh), true)
 	assert.equal(healthy('both', { ...fresh, keeperTickAgeMs: 300_001 }), false)
 	assert.equal(healthy('api', { ...fresh, connected: false }), false)
+	// A keeper that cannot pay for its next message is not healthy (P4A-09).
+	assert.equal(healthy('keeper', { ...fresh, keeperCanSend: false }), false)
+	assert.equal(healthy('both', { ...fresh, keeperCanSend: true }), true)
+	assert.equal(healthy('api', { ...fresh, keeperCanSend: false }), true)
 })

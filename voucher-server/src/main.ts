@@ -246,7 +246,12 @@ async function main() {
 			origins: cfg.origins,
 			health: () => {
 				const keeperTickAgeMs = keeperPart?.keeper.lastTickAt ? Date.now() - keeperPart.keeper.lastTickAt : null
-				const ok = healthy(cfg.mode, { connected: api.isConnected, keeperTickAgeMs, keeperMs: cfg.keeperMs })
+				const ok = healthy(cfg.mode, {
+					connected: api.isConnected,
+					keeperTickAgeMs,
+					keeperMs: cfg.keeperMs,
+					keeperCanSend: keeperPart?.keeper.status().canSend,
+				})
 				return {
 					status: ok ? 200 : 503,
 					body: {

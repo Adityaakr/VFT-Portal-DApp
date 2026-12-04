@@ -50,15 +50,17 @@ export async function readJson(req: IncomingMessage, limit = 4096): Promise<Reco
 
 /**
  * Whether the parts this process runs are working: the node connection, and for a process that
- * runs the keeper, a keeper pass within the last `max(5 min, 10 intervals)`. An API-only process
- * does not depend on a keeper it does not run (M-19).
+ * runs the keeper, a keeper pass within the last `max(5 min, 10 intervals)` and a balance that
+ * pays for its next message (P4A-09: a keeper too poor to send used to report ok). An API-only
+ * process does not depend on a keeper it does not run (M-19).
  */
 export function healthy(
 	mode: 'api' | 'keeper' | 'both',
-	s: { connected: boolean; keeperTickAgeMs: number | null; keeperMs: number }
+	s: { connected: boolean; keeperTickAgeMs: number | null; keeperMs: number; keeperCanSend?: boolean }
 ): boolean {
 	if (!s.connected) return false
 	if (mode === 'api') return true
+	if (s.keeperCanSend === false) return false
 	return s.keeperTickAgeMs !== null && s.keeperTickAgeMs < Math.max(300_000, 10 * s.keeperMs)
 }
 
