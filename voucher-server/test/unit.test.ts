@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { decodeAddress } from '@polkadot/util-crypto'
+import { blake2AsU8a, decodeAddress, signatureVerify } from '@polkadot/util-crypto'
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -163,7 +163,7 @@ test('the sponsorship message is exactly what the frontend signs', () => {
 	)
 })
 
-test('signatures verify wrapped and raw, for sr25519 and ed25519, and nothing else', async () => {
+test('signatures verify wrapped and raw, for sr25519 and ed25519', async () => {
 	await cryptoWaitReady()
 	const ts = 1764700000000
 	for (const type of ['sr25519', 'ed25519'] as const) {
@@ -184,6 +184,38 @@ test('signatures verify wrapped and raw, for sr25519 and ed25519, and nothing el
 	for (const junk of [undefined, null, 42, '', '0x', '0x1234', 'zz'.repeat(64), `0x${'00'.repeat(64)}`, `0x${'0'.repeat(129)}`]) {
 		assert.equal(verifySponsorSignature(address, ts, junk), false, String(junk))
 	}
+})
+
+test('signatures carrying the MultiSignature type byte verify for their own scheme only (P4A-06)', async () => {
+	await cryptoWaitReady()
+	const ts = 1764700000000
+	for (const [type, prefix, wrong] of [
+		['sr25519', '01', '00'],
+		['ed25519', '00', '01'],
+	] as const) {
+		const pair = new Keyring({ type }).addFromUri('//Alice')
+		const address = u8aToHex(pair.publicKey)
+		const sig = u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(sponsorMessage(address, ts))))).slice(2)
+		assert.equal(verifySponsorSignature(address, ts, `0x${prefix}${sig}`), true, `${type} with its type byte`)
+		assert.equal(verifySponsorSignature(address, ts, `0x${wrong}${sig}`), false, `${type} under the other type byte`)
+	}
+})
+
+test('ECDSA signatures are refused, so junk cannot trigger public-key recovery (P4A-06, P4A-07)', async () => {
+	await cryptoWaitReady()
+	const ts = 1764700000000
+	const pair = new Keyring({ type: 'ecdsa' }).addFromUri('//Alice')
+	// What `signatureVerify` would accept for an ECDSA key: its blake2 account id as the address.
+	const address = u8aToHex(blake2AsU8a(pair.publicKey))
+	const message = u8aWrapBytes(stringToU8a(sponsorMessage(address, ts)))
+	const sig = u8aToHex(pair.sign(message))
+	assert.equal(signatureVerify(message, sig, address).isValid, true, 'the library itself accepts it')
+	assert.equal(verifySponsorSignature(address, ts, sig), false, '65-byte ECDSA')
+	assert.equal(verifySponsorSignature(address, ts, `0x02${sig.slice(2)}`), false, 'ECDSA with its type byte')
+	// Junk of the ECDSA length is rejected before any cryptography.
+	const started = performance.now()
+	for (let i = 0; i < 200; i++) verifySponsorSignature(address, ts, `0x${'ab'.repeat(65)}`)
+	assert.ok(performance.now() - started < 200, '200 junk 65-byte signatures are cheap to refuse')
 })
 
 test('a signed request is accepted once', () => {
