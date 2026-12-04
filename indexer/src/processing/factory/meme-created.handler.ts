@@ -56,6 +56,8 @@ export class MemeCreatedHandler implements IFactoryEventHandler {
       website: sanitizeOptionalUrl(website),
       tokenomics: sanitizeOptionalUrl(tokenomics),
       circulatingSupply: initialSupply,
+      // Initialised here: a Minted event in the same batch adds to it before the row is saved.
+      minted: 0n,
       burned: 0n,
       holders: 1,
       distributed: 0n,

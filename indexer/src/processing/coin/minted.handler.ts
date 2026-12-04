@@ -38,7 +38,7 @@ export class MintedHandler implements ICoinEventHandler {
     toBalance.balance += amount;
     await storage.setAccountBalance(toBalance);
     coin.circulatingSupply = coin.circulatingSupply + amount;
-    coin.minted = coin.minted + amount;
+    coin.minted = (coin.minted ?? 0n) + amount;
 
     await storage.setCoin(
       new Coin({

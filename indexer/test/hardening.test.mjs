@@ -266,6 +266,26 @@ test('holders: excluded addresses never count in Minted, Burned and TransferredT
   assert.equal(await balanceOf(s, B), 5n)
 })
 
+test('a Classic coin created and minted in one batch counts the mint (P4B-12)', async () => {
+  const s = await mk()
+  const coinParser = await getCoinEventsParser()
+  const created = { type: 'MemeCreated', address: TOKEN, memeId: '9', config: { name: 'M', symbol: 'M', decimals: 12, description: '', initialSupply: 100n, maxSupply: 1000n, admin: A, initialCapacity: 100n, image: 'ipfs://x', twitter: null, telegram: null, discord: null, website: null, tokenomics: null } }
+  // Vft/Minted { to: B, value: 50 }
+  const minted = hex(Buffer.concat([str('Vft'), str('Minted'), bytes32(B), u(50, 32)]))
+  const lines = await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, undefined, coinParser)
+    await new MemeCreatedHandler().handle(created, info(1, FACTORY), svc)
+    assert.equal((await p.handleCoinEvent(minted, info(2)))?.type, 'Minted')
+    assert.equal(p.logSummary(1, 2), 0)
+  }))
+  assert.equal(lines.error.length, 0)
+  const c = await coinOf(s)
+  assert.equal(c.minted, 50n)
+  assert.equal(c.circulatingSupply, 150n)
+  assert.equal(c.holders, 2)
+  assert.equal(await balanceOf(s, B), 50n)
+})
+
 test('launchpad id: recorded on first run, kept, and a change refuses to start', async () => {
   const saved = config.launchpadProgram
   const start = async (store, launchpad) => { config.launchpadProgram = launchpad; const st = new LocalStorage(store); await st.waitInit(); return st }
