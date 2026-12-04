@@ -1,17 +1,26 @@
 import { ADDRESS } from '@/lib/consts'
+import { IPFS_CID } from '@/lib/ipfs'
 
 /**
  * Token metadata (name, symbol, description, links, image) is written by whoever launched the
  * token, so everything here treats it as attacker-controlled.
  */
 
-// C0 and C1 controls, DEL, and the bidi embedding / override / isolate characters that can
-// reorder or hide text (U+202A-202E, U+2066-2069).
-const UNSAFE_TEXT = /[\u0000-\u001F\u007F-\u009F‪-‮⁦-⁩]/g
+// Characters that hide, reorder or fake text (audit P4C-04): C0/C1 controls and DEL; every Unicode
+// format character (Cf: zero-width space/joiners, LRM/RLM/ALM, bidi embeddings, overrides and
+// isolates, word joiner, BOM, soft hyphen, tag characters, interlinear annotations); line and
+// paragraph separators; the grapheme joiner; and the blank Hangul / Khmer fillers. Built with
+// `new RegExp` because Unicode property escapes need the `u` flag.
+const UNSAFE_TEXT = new RegExp(
+	'[\\u0000-\\u001F\\u007F-\\u009F\\p{Cf}\\u2028\\u2029\\u034F\\u115F\\u1160\\u17B4\\u17B5\\u3164\\uFFA0]',
+	'gu'
+)
+// More than two combining marks on one character only serves to smear text over its neighbours.
+const STACKED_MARKS = new RegExp('(\\p{M}{2})\\p{M}+', 'gu')
 
-/** Strips control and bidi-override characters from text that is shown to users. */
+/** Strips invisible, format and control characters and caps stacked combining marks. */
 export function cleanText(value?: string | null) {
-	return value ? value.replace(UNSAFE_TEXT, '') : ''
+	return value ? value.replace(UNSAFE_TEXT, '').replace(STACKED_MARKS, '$1') : ''
 }
 
 /** `cleanText`, cut to `max` characters so a long name cannot break a table or a feed. */
@@ -50,30 +59,58 @@ export function getSafeHttpsUrl(value?: string | null) {
 
 export type SocialPlatform = 'website' | 'twitter' | 'telegram' | 'discord'
 
-/** Hosts a social link may point at. `website` has no list: any https host, shown by name. */
-const SOCIAL_HOSTS: Record<Exclude<SocialPlatform, 'website'>, string[]> = {
-	twitter: ['x.com', 'twitter.com'],
-	telegram: ['t.me', 'telegram.me'],
-	discord: ['discord.gg', 'discord.com'],
+/**
+ * What a social link may be (audit P4C-05): a profile, community or invite on the platform's own
+ * host, without a query string. OAuth consent pages, share intents, bot deep links and other
+ * action URLs would otherwise render under the platform's icon. `website` may be any https host;
+ * it is always shown with its hostname.
+ */
+const SOCIAL_RULES: Record<Exclude<SocialPlatform, 'website'>, { hosts: string[]; paths: RegExp[] }> = {
+	twitter: {
+		hosts: ['x.com', 'twitter.com'],
+		paths: [
+			/^\/(?!(?:i|intent|share|home|settings|login|logout|oauth|search|explore|messages|compose|notifications)\/?$)[A-Za-z0-9_]{1,15}\/?$/i,
+			/^\/i\/communities\/\d{1,25}\/?$/,
+		],
+	},
+	telegram: {
+		hosts: ['t.me', 'telegram.me'],
+		// Usernames, but not bots (`…bot`: a bot link with ?start= runs a command), plus invite links.
+		paths: [
+			/^\/(?!(?:share|addstickers|addemoji|addtheme|proxy|socks|login|iv|setlanguage|confirmphone|joinchat)\/?$)(?![A-Za-z0-9_]*bot\/?$)[A-Za-z][A-Za-z0-9_]{3,31}\/?$/i,
+			/^\/(\+|joinchat\/)[A-Za-z0-9_-]{8,64}\/?$/,
+		],
+	},
+	discord: {
+		hosts: ['discord.gg', 'discord.com'],
+		paths: [/^\/(?!(?:oauth2|api|login|channels|app|invite)\/?$)[A-Za-z0-9-]{2,32}\/?$/i, /^\/invite\/[A-Za-z0-9-]{2,32}\/?$/],
+	},
 }
 
-const hostOf = (url: string) => new URL(url).hostname.toLowerCase().replace(/^www\./, '')
+const hostOf = (url: URL) => url.hostname.toLowerCase().replace(/^www\./, '')
 
 /**
- * A link from token metadata, checked at render time: https only, and for social platforms
- * only on that platform's own hosts. Returns null for anything else.
+ * A link from token metadata, checked at render time: https only, and for social platforms only
+ * a profile, community or invite on that platform's own hosts. Returns null for anything else.
  */
 export function getSafeSocialUrl(platform: SocialPlatform, value?: string | null) {
 	const safeUrl = getSafeHttpsUrl(value)
 	if (!safeUrl) return null
 	if (platform === 'website') return safeUrl
-	return SOCIAL_HOSTS[platform].includes(hostOf(safeUrl)) ? safeUrl : null
+	const url = new URL(safeUrl)
+	const rule = SOCIAL_RULES[platform]
+	if (!rule.hosts.includes(hostOf(url)) || url.search || url.hash || url.port) return null
+	if (platform === 'discord' && hostOf(url) === 'discord.com' && !url.pathname.startsWith('/invite/')) return null
+	if (platform === 'discord' && hostOf(url) === 'discord.gg' && url.pathname.startsWith('/invite/')) return null
+	return rule.paths.some((re) => re.test(url.pathname)) ? safeUrl : null
 }
 
-/** Hostname to show next to an external link, in its ASCII (punycode) form. */
-export function linkHostname(url: string) {
+/** Where a link goes, as people should read it: host and path, without `www.` and trailing slash. */
+export function linkLabel(url: string, max = 40) {
 	try {
-		return new URL(url).hostname.toLowerCase()
+		const u = new URL(url)
+		const text = `${u.hostname.toLowerCase().replace(/^www\./, '')}${u.pathname.replace(/\/+$/, '')}`
+		return text.length > max ? `${text.slice(0, max - 1)}…` : text
 	} catch {
 		return ''
 	}
@@ -90,24 +127,36 @@ const gatewayHost = (() => {
 	}
 })()
 
-/** Image hosts we load from: the configured IPFS gateway and the Pinata gateways. */
-const isImageHost = (host: string) =>
-	host === gatewayHost || host === PINATA_PUBLIC || host.endsWith('.mypinata.cloud')
+/**
+ * The one host token images are loaded from: the configured gateway, except that the project's
+ * dedicated Pinata gateway is read through Pinata's public one (as before).
+ */
+export const IMAGE_HOST = !gatewayHost || gatewayHost === PINATA_DEDICATED ? PINATA_PUBLIC : gatewayHost
 
-export function getSafeImageSrc(
-	value?: string | null,
-	fallback: string = '/images/no-token.png'
-) {
+/** Gateways a stored image URL may name. Whatever it names, the image is loaded from `IMAGE_HOST`. */
+const isKnownGateway = (host: string) => host === gatewayHost || host === PINATA_PUBLIC || host.endsWith('.mypinata.cloud')
+
+/**
+ * Token image URL to load, or `fallback` (audit P4C-06). Only immutable content is shown: an
+ * `ipfs://<cid>` URI or `https://<known gateway>/ipfs/<cid>` with no further path, query or
+ * fragment, and it is always fetched from `IMAGE_HOST`. A creator's own gateway (which could
+ * log viewers or serve different bytes), `/ipns/` names (mutable after launch) and query strings
+ * (per-view tracking) all fall back to the placeholder.
+ */
+export function getSafeImageSrc(value?: string | null, fallback: string = '/images/no-token.png') {
 	if (!value) return fallback
-
-	const safeUrl = getSafeHttpsUrl(value)
-	if (!safeUrl) return fallback
-
-	const url = new URL(safeUrl)
-	// Any other host could log who looks at a token; those fall back to the placeholder.
-	if (!isImageHost(url.hostname.toLowerCase())) return fallback
-	if (url.hostname === PINATA_DEDICATED) {
-		url.hostname = PINATA_PUBLIC
+	const raw = value.trim()
+	let cid: string | undefined
+	const ipfs = /^ipfs:\/\/([^/?#]+)$/.exec(raw)
+	if (ipfs) cid = ipfs[1]
+	else {
+		const safeUrl = getSafeHttpsUrl(raw)
+		if (!safeUrl) return fallback
+		const url = new URL(safeUrl)
+		if (url.search || url.hash || url.port || !isKnownGateway(url.hostname.toLowerCase())) return fallback
+		const path = /^\/ipfs\/([^/]+)$/.exec(url.pathname)
+		cid = path?.[1]
 	}
-	return url.toString()
+	if (!cid || !IPFS_CID.test(cid)) return fallback
+	return `https://${IMAGE_HOST}/ipfs/${cid}`
 }

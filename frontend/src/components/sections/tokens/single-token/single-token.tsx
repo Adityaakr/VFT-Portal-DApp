@@ -16,7 +16,7 @@ import {
 	getSafeHttpsUrl,
 	getSafeImageSrc,
 	getSafeSocialUrl,
-	linkHostname,
+	linkLabel,
 } from '@/lib/sanitize'
 import { useAlert } from '@gear-js/react-hooks'
 import { HexString } from '@gear-js/api'
@@ -93,12 +93,12 @@ function CreatorPowers({
 	)
 }
 
-/** `showHost` spells out where the link goes; used for websites, which may be any https host. */
-function SocialLink({ platform, href, showHost }: { platform: string; href: string; showHost?: boolean }) {
+/** Every link spells out where it goes (host and path), not just a platform icon (audit P4C-05). */
+function SocialLink({ platform, href }: { platform: string; href: string }) {
 	return (
-		<Link href={href} target="_blank" rel="noreferrer" title={showHost ? href : platform} className="flex min-w-0 items-center gap-1.5">
+		<Link href={href} target="_blank" rel="noreferrer" title={href} className="flex min-w-0 items-center gap-1.5">
 			<Sprite name={platform} color="#B4FF69" className="size-5 shrink-0" />
-			{showHost && <span className="max-w-[180px] truncate text-[#FDFDFD]/80">{linkHostname(href)}</span>}
+			<span className="max-w-[180px] truncate text-[#FDFDFD]/80">{linkLabel(href)}</span>
 		</Link>
 	)
 }
@@ -229,10 +229,11 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 									rel="noreferrer"
 									className="flex h-7 items-center gap-1.5 rounded-md border border-[#2E3B55] bg-[#0F1B34] px-2 text-[#FDFDFD]/80 transition hover:border-[#B4FF69]/60"
 								>
-									<Sprite name="tokenomics" color="#B4FF69" className="size-3" /> Tokenomics
+									<Sprite name="tokenomics" color="#B4FF69" className="size-3" /> Tokenomics ·{' '}
+									<span className="max-w-[160px] truncate">{linkLabel(tokenomicsHref, 28)}</span>
 								</Link>
 							)}
-							{websiteHref && <SocialLink platform="web" href={websiteHref} showHost />}
+							{websiteHref && <SocialLink platform="web" href={websiteHref} />}
 							{twitterHref && <SocialLink platform="twitter" href={twitterHref} />}
 							{discordHref && <SocialLink platform="discord" href={discordHref} />}
 							{telegramHref && <SocialLink platform="telegram" href={telegramHref} />}

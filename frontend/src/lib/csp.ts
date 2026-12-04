@@ -36,13 +36,11 @@ const GTM_SCRIPT = 'https://www.googletagmanager.com'
 const GTM_CONNECT = 'https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com'
 const TURNSTILE = 'https://challenges.cloudflare.com'
 
-/** Image origins: the IPFS gateways `getSafeImageSrc` accepts. */
-export const imageOrigins = (vars: CspEnv) =>
-	[
-		cspOrigin(env(vars, 'NEXT_PUBLIC_IPFS_GETAWAY', 'https://sapphire-advisory-bird-981.mypinata.cloud/ipfs')),
-		'https://gateway.pinata.cloud',
-		'https://*.mypinata.cloud',
-	].filter(Boolean)
+/** Image origin: the one gateway `getSafeImageSrc` loads token images from (`IMAGE_HOST`). */
+export const imageOrigins = (vars: CspEnv) => {
+	const gateway = cspOrigin(env(vars, 'NEXT_PUBLIC_IPFS_GETAWAY', 'https://sapphire-advisory-bird-981.mypinata.cloud/ipfs'))
+	return [!gateway || gateway === 'https://sapphire-advisory-bird-981.mypinata.cloud' ? 'https://gateway.pinata.cloud' : gateway]
+}
 
 export type CspOptions = {
 	nonce: string

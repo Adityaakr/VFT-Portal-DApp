@@ -29,7 +29,7 @@ import {
 	useRaiseTarget,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
-import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeSocialUrl, linkHostname, type SocialPlatform } from '@/lib/sanitize'
+import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeSocialUrl, linkLabel, type SocialPlatform } from '@/lib/sanitize'
 import { cn, copyToClipboard, prettyWord } from '@/lib/utils'
 import { StatusBadge } from './curve-progress'
 import { PriceChart } from './price-chart'
@@ -140,10 +140,10 @@ function HeaderBar({
 							</span>
 						)}
 						{socials.map(([name, h]) => (
-							<Chip key={name} href={h} title={name === 'website' ? h : name}>
+							<Chip key={name} href={h} title={h}>
 								<Sprite name={name === 'website' ? 'web' : name} color="#B4FF69" className="size-3.5" />
-								{/* A website can be any host, so the host is spelled out. */}
-								{name === 'website' && <span className="max-w-[180px] truncate">{linkHostname(h)}</span>}
+								{/* Every link spells out where it goes, not just the platform icon (P4C-05). */}
+								<span className="max-w-[180px] truncate">{linkLabel(h)}</span>
 							</Chip>
 						))}
 					</div>
