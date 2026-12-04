@@ -89,8 +89,74 @@ export class CurveLaunch {
     @BooleanColumn_({nullable: true})
     rolesRenounced!: boolean | undefined | null
 
+    /**
+     * P3-04: true while the listing's LP waits for BurnDeferredLp (its LP token was paused at BurnLp); false once burned or when it was burned during graduation; null before BurnLp
+     */
+    @BooleanColumn_({nullable: true})
+    lpBurnDeferred!: boolean | undefined | null
+
+    /**
+     * When LpBurnDeferred was emitted
+     */
+    @DateTimeColumn_({nullable: true})
+    lpBurnDeferredAt!: Date | undefined | null
+
+    /**
+     * When BurnDeferredLp sent the deferred LP to the dead address (LpBurned); null when the LP was burned during graduation
+     */
+    @DateTimeColumn_({nullable: true})
+    lpBurnedAt!: Date | undefined | null
+
     @DateTimeColumn_({nullable: true})
     graduatedAt!: Date | undefined | null
+
+    /**
+     * M-05: launch fee the creator paid (Launched.launch_fee_vara). The launch terms below are null for a launch indexed from a launchpad built before them
+     */
+    @BigIntColumn_({nullable: true})
+    launchFeeVara!: bigint | undefined | null
+
+    /**
+     * M-09: anti-snipe window in blocks (Launched)
+     */
+    @IntColumn_({nullable: true})
+    snipeWindowBlocks!: number | undefined | null
+
+    /**
+     * M-09: during the window one buy may take at most this share of curveSupply, in bps (Launched)
+     */
+    @IntColumn_({nullable: true})
+    snipeMaxBuyBps!: number | undefined | null
+
+    /**
+     * M-09: the creator's buys may take at most this share of curveSupply in total, in bps (Launched)
+     */
+    @IntColumn_({nullable: true})
+    creatorMaxBps!: number | undefined | null
+
+    /**
+     * Block of Launched, which is the program's created_at for the launch
+     */
+    @IntColumn_({nullable: true})
+    createdAtBlock!: number | undefined | null
+
+    /**
+     * Derived as the program does: createdAtBlock + snipeWindowBlocks (saturating at 2^32 - 1); a buy in an earlier block may take at most snipeMaxTokens
+     */
+    @IntColumn_({nullable: true})
+    snipeUntilBlock!: number | undefined | null
+
+    /**
+     * Derived as the program does: curveSupply * snipeMaxBuyBps / 10000, rounded down
+     */
+    @BigIntColumn_({nullable: true})
+    snipeMaxTokens!: bigint | undefined | null
+
+    /**
+     * Derived as the program does: curveSupply * creatorMaxBps / 10000, rounded down
+     */
+    @BigIntColumn_({nullable: true})
+    creatorMaxTokens!: bigint | undefined | null
 
     @Index_()
     @DateTimeColumn_({nullable: false})

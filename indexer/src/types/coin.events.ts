@@ -29,8 +29,11 @@ export async function getCoinEventsParser(): Promise<CoinEventsParser> {
 }
 
 /**
- * Token events the index applies. `Approval` (no balance change) and `TransfersUnlocked` (Curve
- * tokens) are ignored. The token emits no event for admin, minter or burner role changes.
+ * Token events the index reads. `Approval` (no balance change) is ignored. The last four come
+ * from the curve token only (contracts/launchpad/vft, P3-14) and are decoded from
+ * CURVE_TOKEN_EVENTS_IDL: Initialized and TransfersUnlocked are recorded in the event log and
+ * change nothing (Launched or MemeCreated books the supply); RoleGranted and RoleRevoked keep
+ * Coin.admins current for the Admin role, and are recorded in the event log for every role.
  */
 export enum CoinEventType {
   Transferred = "Transferred",
@@ -41,7 +44,52 @@ export enum CoinEventType {
   ImageLinkChanged = "ImageLinkChanged",
   ExternalLinksChanged = "ExternalLinksChanged",
   Killed = "Killed",
+  Initialized = "Initialized",
+  TransfersUnlocked = "TransfersUnlocked",
+  RoleGranted = "RoleGranted",
+  RoleRevoked = "RoleRevoked",
 }
+
+/**
+ * The events the curve token (contracts/launchpad/idl/tokenator_vft.idl) adds to the Classic
+ * interface of assets/coin.idl, which stays as it is. A test checks each declaration here
+ * against the contract's IDL.
+ */
+export const CURVE_TOKEN_EVENTS_IDL = `
+type Role = enum {
+  Admin,
+  Minter,
+  Burner,
+};
+
+service Vft {
+  events {
+    TransfersUnlocked;
+    Initialized: struct {
+      admin: actor_id,
+      initial_supply: u256,
+      max_supply: u256,
+      transfers_locked: bool,
+    };
+    RoleGranted: struct {
+      role: Role,
+      account: actor_id,
+    };
+    RoleRevoked: struct {
+      role: Role,
+      account: actor_id,
+    };
+  }
+};
+`;
+
+/** Curve-token events: the event log names their token, which the event body does not. */
+export const CURVE_TOKEN_EVENTS: ReadonlySet<string> = new Set([
+  CoinEventType.Initialized,
+  CoinEventType.TransfersUnlocked,
+  CoinEventType.RoleGranted,
+  CoinEventType.RoleRevoked,
+]);
 
 export type TransferEvent = {
   type: CoinEventType.Transferred;
@@ -95,6 +143,24 @@ export type KilledEvent = {
   inheritor: string;
 };
 
+/** The token's constructor ran; supply is booked from Launched or MemeCreated, never from here. */
+export type InitializedEvent = {
+  type: CoinEventType.Initialized;
+  admin: string;
+  initialSupply: bigint;
+  maxSupply: bigint;
+  transfersLocked: boolean;
+};
+
+export type TransfersUnlockedEvent = { type: CoinEventType.TransfersUnlocked };
+
+/** `role` is Admin, Minter or Burner. */
+export type RoleChangedEvent = {
+  type: CoinEventType.RoleGranted | CoinEventType.RoleRevoked;
+  role: string;
+  account: string;
+};
+
 export type CoinEvent =
   | TransferEvent
   | TransferredToUsersEvent
@@ -103,10 +169,14 @@ export type CoinEvent =
   | DescriptionChangedEvent
   | ImageLinkChangedEvent
   | ExternalLinksChangedEvent
-  | KilledEvent;
+  | KilledEvent
+  | InitializedEvent
+  | TransfersUnlockedEvent
+  | RoleChangedEvent;
 
 export class CoinEventsParser {
   private sails?: Sails;
+  private curveToken?: Sails;
 
   async init() {
     const idl = readFileSync("./assets/coin.idl", "utf-8");
@@ -115,17 +185,19 @@ export class CoinEventsParser {
     this.sails = new Sails(parser);
 
     this.sails.parseIdl(idl);
+
+    this.curveToken = new Sails(await SailsIdlParser.new());
+    this.curveToken.parseIdl(CURVE_TOKEN_EVENTS_IDL);
   }
 
   getCoinEvent(payload: HexString): CoinEvent | undefined {
-    if (!this.sails) {
+    if (!this.sails || !this.curveToken) {
       throw new Error(`sails is not initialized`);
     }
     const serviceName = getServiceNamePrefix(payload);
     const functionName = getFnNamePrefix(payload);
-    // A service or event the IDL does not name (e.g. one a newer VFT adds) is skipped.
     if (!this.sails.services[serviceName]?.events?.[functionName]) {
-      return undefined;
+      return this.getCurveTokenEvent(serviceName, functionName, payload);
     }
     const ev =
       this.sails.services[serviceName].events[functionName].decode(payload);
@@ -214,6 +286,38 @@ export class CoinEventsParser {
       }
     }
 
+    return undefined;
+  }
+
+  /** A service or event neither IDL names (e.g. one a newer VFT adds) is skipped. */
+  private getCurveTokenEvent(
+    serviceName: string,
+    functionName: string,
+    payload: HexString
+  ): CoinEvent | undefined {
+    const event = this.curveToken!.services[serviceName]?.events?.[functionName];
+    if (!event) return undefined;
+    const ev = (event.decode(payload) ?? {}) as Record<string, unknown>;
+    switch (functionName) {
+      case CoinEventType.Initialized:
+        return {
+          type: CoinEventType.Initialized,
+          admin: String(ev.admin),
+          initialSupply: safeUnwrapToBigInt(ev.initial_supply as string)!,
+          maxSupply: safeUnwrapToBigInt(ev.max_supply as string)!,
+          transfersLocked: Boolean(ev.transfers_locked),
+        };
+      case CoinEventType.TransfersUnlocked:
+        return { type: CoinEventType.TransfersUnlocked };
+      case CoinEventType.RoleGranted:
+      case CoinEventType.RoleRevoked:
+        return {
+          type: functionName as RoleChangedEvent["type"],
+          // A unit variant decodes as its name.
+          role: String(ev.role),
+          account: String(ev.account),
+        };
+    }
     return undefined;
   }
 }

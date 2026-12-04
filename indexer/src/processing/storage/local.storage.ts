@@ -1,4 +1,4 @@
-import { AccountBalance, Coin, CurveCandle, CurveLaunch, Factory } from "../../model";
+import { AccountBalance, AdminChange, Coin, CurveCandle, CurveLaunch, Factory } from "../../model";
 import { Store } from "@subsquid/typeorm-store";
 import { In } from "typeorm";
 import { IStorage } from "./storage.inteface";
@@ -45,6 +45,8 @@ export class LocalStorage implements IStorage {
   // token -> CurveLaunch, candle id -> CurveCandle (per batch, like `accounts`)
   private launches: Record<string, CurveLaunch> = {};
   private candles: Record<string, CurveCandle> = {};
+  // change id -> AdminChange (per batch)
+  private adminChanges: Record<string, AdminChange> = {};
 
   constructor(
     private store: Store,
@@ -74,6 +76,7 @@ export class LocalStorage implements IStorage {
     this.accounts = {};
     this.launches = {};
     this.candles = {};
+    this.adminChanges = {};
   }
 
   async getCoin(address: string): Promise<Coin | undefined> {
@@ -171,6 +174,17 @@ export class LocalStorage implements IStorage {
 
   updateCurveCandle(candle: CurveCandle): void {
     this.candles[candle.id] = candle;
+  }
+
+  async getAdminChange(id: string): Promise<AdminChange | undefined> {
+    if (this.adminChanges[id] !== undefined) return this.adminChanges[id];
+    const found = await this.store.findOne(AdminChange, { where: { id } });
+    if (found) this.adminChanges[id] = found;
+    return found;
+  }
+
+  updateAdminChange(change: AdminChange): void {
+    this.adminChanges[change.id] = change;
   }
 
   private async loadEntities() {

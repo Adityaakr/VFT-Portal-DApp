@@ -92,6 +92,8 @@ const launchedPayload = (name, description) => hex(Buffer.concat([
   u(10n ** 12n, 32), u(10n ** 27n, 32), u(800, 32), u(200, 32), u(1000, 16), u(100, 2), u(50, 2), Buffer.alloc(32, 7),
   // since C-03: vft_code_id, addrs { rivr_factory, wvara, lp_dead, treasury }, graduation fee, creator share, timeout
   Buffer.alloc(32, 8), Buffer.alloc(32, 9), Buffer.alloc(32, 10), Buffer.alloc(32, 11), Buffer.alloc(32, 12), u(5n * 10n ** 12n, 16), u(5000, 2), u(14400, 4),
+  // since M-05 / M-09: launch fee, anti-snipe window, snipe cap, creator cap
+  u(10n ** 12n, 16), u(20, 4), u(100, 2), u(1000, 2),
 ]))
 
 test('a NUL byte in launched token metadata is stripped before it reaches Postgres', async () => {
@@ -173,7 +175,7 @@ test('graduation: the new step names are stored as they come; removed and unknow
   assert.match(lines.warn.at(-1), /blocks 1-50: 6 unknown event\(s\) ignored \(launchpad 6\)/)
 })
 
-test('the launchpad admin events (C-03, P2C-13) are skipped as unknown, never fatal', async () => {
+test('the launchpad admin events (C-03, P2C-13, H-03) decode without a token, go to the event log, and change no launch', async () => {
   const s = await mk()
   const parser = await getLaunchpadEventsParser()
   const lines = await silent(() => s.batch(async (svc) => {
@@ -181,16 +183,26 @@ test('the launchpad admin events (C-03, P2C-13) are skipped as unknown, never fa
     const launchedEvent = await p.handleLaunchpadEvent(launchedPayload('N', 'd'), info(1, LP))
     assert.equal(launchedEvent?.type, 'Launched')
     assert.equal(launchedEvent.raiseTargetVara, 1000n)
+    const decoded = []
     for (const payload of [
       hex(Buffer.concat([str('Launchpad'), str('AdminNominated'), Buffer.from([1]), bytes32(A)])),
       hex(Buffer.concat([str('Launchpad'), str('AdminNominated'), Buffer.from([0])])),
       hex(Buffer.concat([str('Launchpad'), str('AdminAccepted'), bytes32(A)])),
       hex(Buffer.concat([str('Launchpad'), str('BuysPausedSet'), Buffer.from([1])])),
-    ]) assert.equal(await p.handleLaunchpadEvent(payload, info(2, LP)), null)
+    ]) decoded.push(await p.handleLaunchpadEvent(payload, info(2, LP)))
+    assert.deepEqual(decoded, [
+      { type: 'AdminNominated', admin: A },
+      { type: 'AdminNominated', admin: null },
+      { type: 'AdminAccepted', admin: A },
+      { type: 'BuysPausedSet', paused: true },
+    ])
     assert.equal(p.logSummary(1, 2), 0)
   }))
   assert.equal(lines.error.length, 0)
+  assert.equal(lines.warn.length, 0)
   assert.equal((await coinOf(s)).name, 'N')
+  const types = [...s.store.t(MemcoinFactoryEvent).values()].map((e) => e.type)
+  assert.deepEqual(types.sort(), ['AdminAccepted', 'AdminNominated', 'AdminNominated', 'BuysPausedSet', 'Launched'])
 })
 
 test('a launchpad event the IDL names but cannot decode is fatal', async () => {
@@ -213,15 +225,15 @@ test('handler errors stay isolated, are counted, and the batch says so at error 
     const p = new EventsProcessing(svc, undefined, coinParser, parser, boom)
     assert.equal(await p.handleLaunchpadEvent(launchedPayload('N', ''), info(1, LP)), null)
     assert.equal(await p.handleLaunchpadEvent(launchedPayload('N', ''), info(2, LP)), null)
-    // a curve token event coin.idl does not know (TransfersUnlocked) is ignored, not an error
-    assert.equal(await p.handleCoinEvent(hex(Buffer.concat([str('Vft'), str('TransfersUnlocked')])), info(3)), null)
+    // a curve token event coin.idl does not know (TransfersUnlocked) is recorded: not an error, not unknown (P3-14)
+    assert.deepEqual(await p.handleCoinEvent(hex(Buffer.concat([str('Vft'), str('TransfersUnlocked')])), info(3)), { type: 'TransfersUnlocked' })
     assert.equal(await p.handleCoinEvent(hex(Buffer.concat([str('Nope'), str('Transfer')])), info(3)), null)
     assert.equal(p.logSummary(1, 3), 2)
     assert.equal(p.logSummary(4, 4), 0) // counters are per batch
   }))
   assert.equal(lines.error.filter((l) => /DROPPED/.test(l)).length, 1)
   assert.match(lines.error.at(-1), /blocks 1-3: 2 event\(s\) DROPPED after a handler error \(launchpad 2\)/)
-  assert.match(lines.warn.at(-1), /2 unknown event\(s\) ignored \(coin 2\)/)
+  assert.match(lines.warn.at(-1), /1 unknown event\(s\) ignored \(coin 1\)/)
 })
 
 test('TransferredToUsers: duplicates folded, zero address and self skipped, one balance query', async () => {

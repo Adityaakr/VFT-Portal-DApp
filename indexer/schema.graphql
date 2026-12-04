@@ -103,7 +103,29 @@ type CurveLaunch @entity {
   poolVara: BigInt
   lpBurned: BigInt
   rolesRenounced: Boolean
+  "P3-04: true while the listing's LP waits for BurnDeferredLp (its LP token was paused at BurnLp); false once burned or when it was burned during graduation; null before BurnLp"
+  lpBurnDeferred: Boolean
+  "When LpBurnDeferred was emitted"
+  lpBurnDeferredAt: DateTime
+  "When BurnDeferredLp sent the deferred LP to the dead address (LpBurned); null when the LP was burned during graduation"
+  lpBurnedAt: DateTime
   graduatedAt: DateTime
+  "M-05: launch fee the creator paid (Launched.launch_fee_vara). The launch terms below are null for a launch indexed from a launchpad built before them"
+  launchFeeVara: BigInt
+  "M-09: anti-snipe window in blocks (Launched)"
+  snipeWindowBlocks: Int
+  "M-09: during the window one buy may take at most this share of curveSupply, in bps (Launched)"
+  snipeMaxBuyBps: Int
+  "M-09: the creator's buys may take at most this share of curveSupply in total, in bps (Launched)"
+  creatorMaxBps: Int
+  "Block of Launched, which is the program's created_at for the launch"
+  createdAtBlock: Int
+  "Derived as the program does: createdAtBlock + snipeWindowBlocks (saturating at 2^32 - 1); a buy in an earlier block may take at most snipeMaxTokens"
+  snipeUntilBlock: Int
+  "Derived as the program does: curveSupply * snipeMaxBuyBps / 10000, rounded down"
+  snipeMaxTokens: BigInt
+  "Derived as the program does: curveSupply * creatorMaxBps / 10000, rounded down"
+  creatorMaxTokens: BigInt
   createdAt: DateTime! @index
   updatedAt: DateTime! @index
   trades: [CurveTrade!]! @derivedFrom(field: "launch")
@@ -196,4 +218,42 @@ type BridgeEvent @entity {
   timestamp: DateTime! @index
   "Id of the message that carried the event"
   txHash: String!
+}
+
+# A launchpad admin change behind the 24 h timelock (audit 2026-12-03, H-03).
+# QUEUED: ChangeQueued, not resolved yet. It can be applied from block eta up to expiresAt - 1; a
+#   QUEUED row with expiresAt at or below the current block has lapsed (the program prunes it at
+#   its next QueueChange, without an event).
+# APPLIED: ChangeApplied (a config change also emits ConfigUpdated; an Admin change AdminNominated).
+# CANCELLED: ChangeCancelled from CancelChange.
+# DROPPED: ChangeCancelled from AcceptAdmin, which drops every queued change: the ChangeCancelled
+#   events that come right before AdminAccepted in the same block. A CancelChange that runs in the
+#   same block just before the AcceptAdmin is counted with them; either way it was never applied.
+enum AdminChangeStatus {
+  QUEUED
+  APPLIED
+  CANCELLED
+  DROPPED
+}
+
+type AdminChange @entity {
+  "The change id the launchpad assigned (u64), in decimal"
+  id: ID!
+  "The AdminChange variant: RaiseTarget, Treasury, Gas, Fees, Limits, LaunchPolicy, LaunchFee, AntiSnipe or Admin"
+  kind: String! @index
+  "The variant's value as JSON (integers above u32 as decimal strings, addresses as hex); at most 512 characters"
+  change: String! @byteWeight(value: 16.0)
+  "First block at which ApplyChange may apply it"
+  eta: Int!
+  "First block at which it can no longer be applied: eta + 403200 (14 days), saturating at 2^32 - 1"
+  expiresAt: Int! @index
+  status: AdminChangeStatus! @index
+  queuedBlock: Int! @index
+  queuedAt: DateTime! @index
+  "Id of the message that carried ChangeQueued"
+  queuedTx: String!
+  "Block, time and message id of ChangeApplied or ChangeCancelled"
+  resolvedBlock: Int
+  resolvedAt: DateTime
+  resolvedTx: String
 }

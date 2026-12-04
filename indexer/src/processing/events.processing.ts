@@ -11,6 +11,7 @@ import {
   CoinEvent,
   CoinEventsParser,
   CoinEventType,
+  CURVE_TOKEN_EVENTS,
 } from "../types/coin.events";
 import { MemeCreatedHandler } from "./factory/meme-created.handler";
 import { IFactoryEventHandler } from "./factory/factory.handler";
@@ -25,6 +26,7 @@ import { TransferredHandler } from "./coin/transferred.handler";
 import { TransferredToUsersHandler } from "./coin/transferred-to-users.handler";
 import { BurnedHandler } from "./coin/burned.handler";
 import { MintedHandler } from "./coin/minted.handler";
+import { RecordedOnlyHandler, RoleChangedHandler } from "./coin/token-events.handler";
 import { HexString } from "../types";
 import { LaunchpadEvent, LaunchpadEventsParser } from "../types/launchpad.events";
 import { LaunchpadHandler } from "./launchpad/launchpad.handler";
@@ -52,6 +54,10 @@ const coinEventsToHandler: Record<
   [CoinEventType.ImageLinkChanged]: new ImageLinkChangedHandler(),
   [CoinEventType.ExternalLinksChanged]: new ExternalLinksChangedHandler(),
   [CoinEventType.Killed]: new KilledHandler(),
+  [CoinEventType.Initialized]: new RecordedOnlyHandler(),
+  [CoinEventType.TransfersUnlocked]: new RecordedOnlyHandler(),
+  [CoinEventType.RoleGranted]: new RoleChangedHandler(),
+  [CoinEventType.RoleRevoked]: new RoleChangedHandler(),
 };
 
 type EventKind = "factory" | "coin" | "launchpad" | "wvara";
@@ -123,7 +129,9 @@ export class EventsProcessing {
         raw: event,
         txHash: eventInfo.txHash,
       });
-      console.log(`${blockNumber}-${messageId}: launchpad ${event.type} ${"token" in event ? event.token : ""}`);
+      console.log(
+        `${blockNumber}-${messageId}: launchpad ${event.type}${"token" in event ? ` ${event.token}` : ""}`
+      );
       await this.launchpadHandler.handle(event, eventInfo, this.entitiesService);
       return event;
     } catch (e) {
@@ -279,7 +287,8 @@ export class EventsProcessing {
           blockNumber: eventInfo.blockNumber,
           timestamp: eventInfo.timestamp,
           type: event.type,
-          raw: event,
+          // A curve-token event's body does not name its token (P3-14).
+          raw: CURVE_TOKEN_EVENTS.has(event.type) ? { ...event, token: eventInfo.source } : event,
           txHash: eventInfo.txHash,
         })
         .catch((err) =>

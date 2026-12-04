@@ -27,9 +27,19 @@ export enum LaunchpadEventType {
   GraduationStep = "GraduationStep",
   GraduationFailed = "GraduationFailed",
   Graduated = "Graduated",
+  LpBurnDeferred = "LpBurnDeferred",
+  LpBurned = "LpBurned",
   Unwound = "Unwound",
   FeesClaimed = "FeesClaimed",
   PayoutClaimed = "PayoutClaimed",
+  // Program-wide events: they name no token.
+  ConfigUpdated = "ConfigUpdated",
+  AdminNominated = "AdminNominated",
+  AdminAccepted = "AdminAccepted",
+  BuysPausedSet = "BuysPausedSet",
+  ChangeQueued = "ChangeQueued",
+  ChangeCancelled = "ChangeCancelled",
+  ChangeApplied = "ChangeApplied",
 }
 
 export type LaunchedEvent = {
@@ -46,6 +56,12 @@ export type LaunchedEvent = {
   curveSupply: bigint;
   poolTokens: bigint;
   raiseTargetVara: bigint;
+  /** M-05 */
+  launchFeeVara: bigint;
+  /** M-09 */
+  snipeWindowBlocks: number;
+  snipeMaxBuyBps: number;
+  creatorMaxBps: number;
 };
 
 export type TradeEvent = {
@@ -80,7 +96,12 @@ export type GraduatedEvent = {
   tokensInPool: bigint;
   lpBurned: bigint;
   rolesRenounced: boolean;
+  /** P3-04: the LP token was paused at BurnLp; BurnDeferredLp burns it later (LpBurned). */
+  lpBurnDeferred: boolean;
 };
+export type LpBurnDeferredEvent = { type: LaunchpadEventType.LpBurnDeferred; token: string; pair: string };
+/** `lp` is what this BurnDeferredLp added to the launch's burned LP. */
+export type LpBurnedEvent = { type: LaunchpadEventType.LpBurned; token: string; lp: bigint };
 export type UnwoundEvent = { type: LaunchpadEventType.Unwound; token: string; escrow: bigint };
 export type ClaimEvent = {
   type: LaunchpadEventType.FeesClaimed | LaunchpadEventType.PayoutClaimed;
@@ -89,7 +110,34 @@ export type ClaimEvent = {
   amount: bigint;
 };
 
-export type LaunchpadEvent =
+/** `setter` names the AdminChange variant applied ("Fees", "AntiSnipe", ...); `config` is the new Config. */
+export type ConfigUpdatedEvent = {
+  type: LaunchpadEventType.ConfigUpdated;
+  setter: string;
+  config: unknown;
+};
+/** `admin` null: the nomination was withdrawn (ClearAdminNomination). */
+export type AdminNominatedEvent = { type: LaunchpadEventType.AdminNominated; admin: string | null };
+export type AdminAcceptedEvent = { type: LaunchpadEventType.AdminAccepted; admin: string };
+export type BuysPausedSetEvent = { type: LaunchpadEventType.BuysPausedSet; paused: boolean };
+/**
+ * H-03. `id` is the u64 in decimal; `kind` the AdminChange variant; `change` its value with
+ * integers above u32 as decimal strings and addresses as hex (see `scaleJson`).
+ */
+export type ChangeQueuedEvent = {
+  type: LaunchpadEventType.ChangeQueued;
+  id: string;
+  kind: string;
+  change: unknown;
+  eta: number;
+};
+export type ChangeResolvedEvent = {
+  type: LaunchpadEventType.ChangeCancelled | LaunchpadEventType.ChangeApplied;
+  id: string;
+};
+
+/** Events about one launch: each names its token. */
+export type LaunchpadTokenEvent =
   | LaunchedEvent
   | TradeEvent
   | ReadyEvent
@@ -98,8 +146,21 @@ export type LaunchpadEvent =
   | GraduationStepEvent
   | GraduationFailedEvent
   | GraduatedEvent
+  | LpBurnDeferredEvent
+  | LpBurnedEvent
   | UnwoundEvent
   | ClaimEvent;
+
+/** Program-wide events (configuration, admin, pause, timelock): no token. */
+export type LaunchpadAdminEvent =
+  | ConfigUpdatedEvent
+  | AdminNominatedEvent
+  | AdminAcceptedEvent
+  | BuysPausedSetEvent
+  | ChangeQueuedEvent
+  | ChangeResolvedEvent;
+
+export type LaunchpadEvent = LaunchpadTokenEvent | LaunchpadAdminEvent;
 
 const b = (v: unknown) => safeUnwrapToBigInt(v as string | number | bigint | null) ?? 0n;
 const n = (v: unknown) => Number(v);
@@ -110,6 +171,58 @@ const s = (v: unknown) => String(v);
  */
 const variant = (v: unknown) =>
   cleanText(typeof v === "string" ? v : Object.keys(v as object)[0], MAX_NAME_LENGTH);
+
+/** A type as sails-js registers it from the IDL (polkadot type-definition JSON). */
+export type ScaleDef = string | { _enum: string[] | Record<string, ScaleDef | null> } | { [field: string]: ScaleDef };
+
+const SMALL_INT = /^[ui](8|16|32)$/;
+const BIG_INT = /^[ui](64|128|256)$/i;
+const MAX_SCALE_DEPTH = 8;
+
+/**
+ * Turns what sails-js decodes (polkadot `toJSON`: an integer as a number or as hex depending on
+ * its size, an enum variant in camelCase) into stable JSON, guided by the IDL type: integers of
+ * 32 bits or less as numbers, wider ones as decimal strings, enum variants under their IDL name,
+ * text cleaned and capped. Byte arrays (addresses, code ids) stay hex.
+ */
+export function scaleJson(
+  value: unknown,
+  def: ScaleDef,
+  types: Record<string, ScaleDef>,
+  depth = 0
+): unknown {
+  if (depth > MAX_SCALE_DEPTH) throw new Error("type nesting deeper than expected");
+  if (typeof def === "string") {
+    const t = def.replace(/\s/g, "");
+    if (SMALL_INT.test(t)) return Number(value);
+    if (BIG_INT.test(t)) return b(value).toString();
+    if (t === "bool") return Boolean(value);
+    if (t === "String" || t === "Text" || t === "str") return cleanText(value, MAX_NAME_LENGTH);
+    const option = /^Option<(.+)>$/.exec(t);
+    if (option) return value == null ? null : scaleJson(value, option[1], types, depth + 1);
+    if (t in types) return scaleJson(value, types[t], types, depth + 1);
+    return value;
+  }
+  if ("_enum" in def) {
+    if (typeof value === "string") return cleanText(value, MAX_NAME_LENGTH);
+    const variants: Record<string, ScaleDef | null> = Array.isArray(def._enum)
+      ? Object.fromEntries(def._enum.map((name) => [name, null]))
+      : (def._enum as Record<string, ScaleDef | null>);
+    const [key] = Object.keys(value as object);
+    const name =
+      Object.keys(variants).find((v) => v === key || v[0].toLowerCase() + v.slice(1) === key) ?? key;
+    const inner = variants[name];
+    const data = (value as Record<string, unknown>)[key];
+    return { [cleanText(name, MAX_NAME_LENGTH)]: inner == null ? null : scaleJson(data, inner, types, depth + 1) };
+  }
+  const fields = def as Record<string, ScaleDef>;
+  return Object.fromEntries(
+    Object.keys(fields).map((k) => [k, scaleJson((value as Record<string, unknown>)?.[k], fields[k], types, depth + 1)])
+  );
+}
+
+/** Decoding error of an event the IDL names: the IDL and the program have drifted. */
+export class LaunchpadEventDrift extends Error {}
 
 let instance: LaunchpadEventsParser | undefined;
 
@@ -132,9 +245,31 @@ export class LaunchpadEventsParser {
   }
 
   /**
+   * Decodes a known event and checks that the IDL type spans the whole payload: polkadot fills
+   * a short payload with zeros and ignores trailing bytes, so a program whose event has more or
+   * fewer fields than the IDL would otherwise decode into wrong values without an error.
+   */
+  private decode(serviceName: string, fnName: string, payload: HexString) {
+    const sails = this.sails!;
+    const t = sails.services[serviceName].events[fnName].type as ScaleDef;
+    const codec = sails.registry.createType(
+      `(String, String, ${typeof t === "string" ? t : JSON.stringify(t)})`,
+      payload
+    ) as unknown as { encodedLength: number; [index: number]: { toJSON(): unknown } };
+    const size = (payload.length - 2) / 2;
+    if (codec.encodedLength !== size) {
+      throw new LaunchpadEventDrift(
+        `${serviceName}.${fnName}: the IDL type spans ${codec.encodedLength} bytes, the payload has ${size}`
+      );
+    }
+    return { e: codec[2].toJSON() as Record<string, unknown>, type: t };
+  }
+
+  /**
    * Returns undefined for anything the IDL does not name (a payload that is not a Sails event,
    * another service, an event the contract removed or added), so those are skipped. It throws
-   * when a known event does not decode: that is IDL drift and the caller must not skip it.
+   * when a known event does not decode, or decodes from more or fewer bytes than it has: that is
+   * IDL drift and the caller must not skip it.
    */
   getEvent(payload: HexString): LaunchpadEvent | undefined {
     if (!this.sails) throw new Error("sails is not initialized");
@@ -148,9 +283,43 @@ export class LaunchpadEventsParser {
     }
     const service = this.sails.services[serviceName];
     if (!service || !service.events?.[fnName]) return undefined;
-    const e = service.events[fnName].decode(payload) as Record<string, unknown>;
+    const { e, type } = this.decode(serviceName, fnName, payload);
+    const types = this.sails.scaleCodecTypes as Record<string, ScaleDef>;
+    const field = (name: string) => (type as Record<string, ScaleDef>)[name];
+
+    // Program-wide events (H-03, C-03): no token to check.
+    switch (fnName) {
+      case LaunchpadEventType.ConfigUpdated:
+        return {
+          type: LaunchpadEventType.ConfigUpdated,
+          setter: cleanText(e.setter, MAX_NAME_LENGTH),
+          config: scaleJson(e.config, field("config"), types),
+        };
+      case LaunchpadEventType.AdminNominated:
+        return { type: LaunchpadEventType.AdminNominated, admin: e.admin == null ? null : s(e.admin) };
+      case LaunchpadEventType.AdminAccepted:
+        return { type: LaunchpadEventType.AdminAccepted, admin: s(e.admin) };
+      case LaunchpadEventType.BuysPausedSet:
+        return { type: LaunchpadEventType.BuysPausedSet, paused: Boolean(e.paused) };
+      case LaunchpadEventType.ChangeQueued: {
+        const change = scaleJson(e.change, field("change"), types) as Record<string, unknown> | string;
+        // Every AdminChange variant carries data; a bare name would be a unit variant.
+        const kind = typeof change === "string" ? change : Object.keys(change)[0];
+        return {
+          type: LaunchpadEventType.ChangeQueued,
+          id: b(e.id).toString(),
+          kind,
+          change: typeof change === "string" ? null : change[kind],
+          eta: n(e.eta),
+        };
+      }
+      case LaunchpadEventType.ChangeCancelled:
+      case LaunchpadEventType.ChangeApplied:
+        return { type: fnName as ChangeResolvedEvent["type"], id: b(e.id).toString() };
+    }
+
     const token = s(e.token);
-    // Every launchpad event names a real token; an empty or zeroed body is not one of ours.
+    // Every other launchpad event names a real token; an empty or zeroed body is not one of ours.
     if (!e.token || /^0x0+$/.test(token)) return undefined;
 
     switch (fnName) {
@@ -169,6 +338,10 @@ export class LaunchpadEventsParser {
           curveSupply: b(e.curve_supply),
           poolTokens: b(e.pool_tokens),
           raiseTargetVara: b(e.raise_target_vara),
+          launchFeeVara: b(e.launch_fee_vara),
+          snipeWindowBlocks: n(e.snipe_window_blocks),
+          snipeMaxBuyBps: n(e.snipe_max_buy_bps),
+          creatorMaxBps: n(e.creator_max_bps),
         };
       case LaunchpadEventType.Bought:
         return {
@@ -221,7 +394,12 @@ export class LaunchpadEventsParser {
           tokensInPool: b(e.tokens_in_pool),
           lpBurned: b(e.lp_burned),
           rolesRenounced: Boolean(e.roles_renounced),
+          lpBurnDeferred: Boolean(e.lp_burn_deferred),
         };
+      case LaunchpadEventType.LpBurnDeferred:
+        return { type: LaunchpadEventType.LpBurnDeferred, token, pair: s(e.pair) };
+      case LaunchpadEventType.LpBurned:
+        return { type: LaunchpadEventType.LpBurned, token, lp: b(e.lp) };
       case LaunchpadEventType.Unwound:
         return { type: LaunchpadEventType.Unwound, token, escrow: b(e.escrow) };
       case LaunchpadEventType.FeesClaimed:

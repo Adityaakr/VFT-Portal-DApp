@@ -192,3 +192,33 @@ test('bridgeEvents (H-04) are served under the same limits; payload is priced an
   const migration = readFileSync(new URL('db/migrations/1796400000002-Data.js', root), 'utf8')
   for (const column of ['"bridge_event" ("kind")', '"bridge_event" ("block_number")', '"bridge_event" ("timestamp")']) assert.ok(migration.includes(column), column)
 })
+
+test('adminChanges (H-03) are served under the same limits; change is priced and never filtered or sorted on', async () => {
+  const monitor = `query QueuedChanges($head: Int!) { adminChanges(where: { status_eq: QUEUED, expiresAt_gt: $head }, orderBy: queuedBlock_DESC, limit: 100) { id kind change eta expiresAt status queuedBlock queuedAt queuedTx resolvedBlock resolvedAt resolvedTx } }`
+  assert.ok((await estimate(monitor, { head: 1 })) <= MAX_NODES * 0.8)
+  assert.equal(await check(monitor, { head: 1 }), true)
+  const history = `{ adminChanges(where: { kind_in: ["Admin", "Treasury"], status_in: [APPLIED, DROPPED] }, orderBy: [queuedAt_DESC], limit: 50) { id kind status resolvedBlock } }`
+  assert.equal(await check(history), true)
+  // a 512-character change costs 16 nodes: the size cap holds however many rows are asked for
+  assert.ok((await estimate(`{ adminChanges(limit: 10000) { change } }`)) > MAX_NODES)
+  assert.match(await check(`{ adminChanges(limit: 10, where: { change_contains: "Admin" }) { id } }`), /AdminChange.change cannot be filtered on/)
+  assert.match(await check(`{ adminChanges(limit: 10, where: { change_eq: "x" }) { id } }`), /AdminChange.change cannot be filtered on/)
+  assert.match(await check(`{ adminChanges(limit: 10, orderBy: change_ASC) { id } }`), /cannot sort on change/)
+  assert.match(await check(`{ adminChanges(limit: 10, where: { kind_startsWith: "A" }) { id } }`), /not served on AdminChange/)
+  assert.match(await check(`{ adminChanges(limit: 1) { ${aliases(LIMITS.maxAliases + 1, 'change')} } }`), /aliases; the limit is 16/)
+  const text = readFileSync(new URL('schema.graphql', root), 'utf8')
+  const body = text.slice(text.indexOf('type AdminChange @entity'))
+  for (const field of ['kind', 'expiresAt', 'status', 'queuedBlock', 'queuedAt']) assert.match(body.slice(0, body.indexOf('\n}')), new RegExp(`\\n  ${field}: [^\\n]*@index`), field)
+  assert.match(body, /\n  change: String! @byteWeight\(value: 16\.0\)/)
+  const migration = readFileSync(new URL('db/migrations/1796400000003-Data.js', root), 'utf8')
+  for (const column of ['"admin_change" ("kind")', '"admin_change" ("expires_at")', '"admin_change" ("status")', '"admin_change" ("queued_block")', '"admin_change" ("queued_at")']) assert.ok(migration.includes(column), column)
+})
+
+test('the new CurveLaunch fields (M-05, M-09, P3-04) are served and cheap', async () => {
+  const query = `query Terms($token: String!) { curveLaunchById(id: $token) { launchFeeVara snipeWindowBlocks snipeMaxBuyBps creatorMaxBps createdAtBlock snipeUntilBlock snipeMaxTokens creatorMaxTokens lpBurned lpBurnDeferred lpBurnDeferredAt lpBurnedAt } }`
+  assert.ok((await estimate(query, { token: ID })) <= 20)
+  assert.equal(await check(query, { token: ID }), true)
+  const pending = `{ curveLaunches(where: { lpBurnDeferred_eq: true }, orderBy: graduatedAt_DESC, limit: 100) { id pair lpBurnDeferredAt } }`
+  assert.ok((await estimate(pending)) <= MAX_NODES * 0.8)
+  assert.equal(await check(pending), true)
+})

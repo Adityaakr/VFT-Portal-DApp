@@ -1,4 +1,4 @@
-import { AccountBalance, Coin, CurveCandle, CurveLaunch, Factory } from "../../model";
+import { AccountBalance, AdminChange, Coin, CurveCandle, CurveLaunch, Factory } from "../../model";
 
 export interface IStorage {
   getFactory(): Factory;
@@ -24,4 +24,6 @@ export interface IStorage {
   updateCurveLaunch(launch: CurveLaunch): void;
   getCurveCandle(id: string): Promise<CurveCandle | undefined>;
   updateCurveCandle(candle: CurveCandle): void;
+  getAdminChange(id: string): Promise<AdminChange | undefined>;
+  updateAdminChange(change: AdminChange): void;
 }

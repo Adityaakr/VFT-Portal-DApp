@@ -1,6 +1,7 @@
 import { Store } from "@subsquid/typeorm-store";
 import {
   AccountBalance,
+  AdminChange,
   BridgeEvent,
   Coin,
   CurveCandle,
@@ -26,6 +27,7 @@ export class BatchService {
   private curveLaunches = new Map<string, CurveLaunch>();
   private curveTrades = new Map<string, CurveTrade>();
   private curveCandles = new Map<string, CurveCandle>();
+  private adminChanges = new Map<string, AdminChange>();
 
   private coinsToRemove: Coin[] = [];
 
@@ -45,6 +47,7 @@ export class BatchService {
       this.store.save(this.transfers),
       this.store.save(this.events),
       this.store.save([...this.bridgeEvents.values()]),
+      this.store.save([...this.adminChanges.values()]),
     ]);
     if (this.coinsToRemove.length) {
       await Promise.all(
@@ -76,6 +79,7 @@ export class BatchService {
     this.curveLaunches = new Map();
     this.curveTrades = new Map();
     this.curveCandles = new Map();
+    this.adminChanges = new Map();
     this.factory = null;
   }
 
@@ -89,6 +93,10 @@ export class BatchService {
 
   addCurveCandle(candle: CurveCandle) {
     this.curveCandles.set(candle.id, candle);
+  }
+
+  addAdminChange(change: AdminChange) {
+    this.adminChanges.set(change.id, change);
   }
 
   addCoinUpdate(coin: Coin) {

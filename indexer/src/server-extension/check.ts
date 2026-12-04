@@ -63,7 +63,7 @@ export const PATTERN_FILTER_ALLOWED: Record<string, readonly string[]> = {
 /**
  * Large text that is never filtered or sorted on: no index, and a comparison reads every value
  * (MemcoinFactoryEvent.raw is up to 16 KiB per row, Factory.meta/coinMeta several KiB,
- * BridgeEvent.payload up to 1 KiB).
+ * BridgeEvent.payload up to 1 KiB, AdminChange.change up to 512 characters of JSON).
  */
 export const UNFILTERABLE_FIELDS = new Set([
   "raw",
@@ -72,6 +72,7 @@ export const UNFILTERABLE_FIELDS = new Set([
   "coinMeta",
   "description",
   "failReason",
+  "change",
 ]);
 
 const ORDER_SUFFIX = /_(ASC|DESC)(_NULLS_(FIRST|LAST))?$/;

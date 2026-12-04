@@ -194,10 +194,10 @@ test('launchpad payloads: unknown ones are skipped, a known event that does not 
   const { LaunchpadDecodeError } = await import('../lib/processing/events.processing.js')
   const hex = (b) => '0x' + Buffer.from(b).toString('hex')
   const prefix = Buffer.concat([Buffer.from([9 << 2]), Buffer.from('Launchpad'), Buffer.from([8 << 2]), Buffer.from('Launched')])
-  // An empty body decodes to zeros, i.e. the zero token, which is "not one of ours" and skipped.
-  const unknown = ['0x01', '0x00', '0xff'.padEnd(20, 'f'), hex(prefix),
+  const unknown = ['0x01', '0x00', '0xff'.padEnd(20, 'f'),
     hex(Buffer.concat([Buffer.from([9 << 2]), Buffer.from('Launchpad'), Buffer.from([7 << 2]), Buffer.from('Mystery'), Buffer.alloc(8)]))]
-  const drifted = [hex(Buffer.concat([prefix, Buffer.alloc(40, 1)]))]
+  // A body shorter than the IDL type (empty, or cut) would decode zero-filled: it is IDL drift.
+  const drifted = [hex(prefix), hex(Buffer.concat([prefix, Buffer.alloc(40, 1)]))]
   const quiet = { warn: console.warn, error: console.error }
   console.warn = console.error = () => {}
   try {

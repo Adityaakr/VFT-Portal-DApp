@@ -1,5 +1,6 @@
 import {
   AccountBalance,
+  AdminChange,
   BridgeEvent,
   Coin,
   CurveCandle,
@@ -178,12 +179,22 @@ export class EntitiesService {
     this.batchService.addCurveCandle(candle);
   }
 
-  /** `raw` is the decoded event itself; it is serialized, stripped and capped here. */
+  /** A launchpad admin change (H-03), keyed by the program's change id. */
+  async getAdminChange(id: string): Promise<AdminChange | undefined> {
+    return this.storage.getAdminChange(id);
+  }
+
+  setAdminChange(change: AdminChange) {
+    this.storage.updateAdminChange(change);
+    this.batchService.addAdminChange(change);
+  }
+
   /** A wVARA pause, exit or role change (H-04); its id makes a replayed block overwrite it. */
   addBridgeEvent(event: BridgeEvent) {
     this.batchService.addBridgeEvent(event);
   }
 
+  /** `raw` is the decoded event itself; it is serialized, stripped and capped here. */
   async addEvent(
     event: Omit<MemcoinFactoryEvent, "factory" | "id" | "raw"> & { raw: unknown }
   ) {
