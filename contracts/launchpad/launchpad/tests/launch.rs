@@ -99,7 +99,9 @@ async fn spawn_failure_releases_the_name_and_refunds_the_first_buy() {
         .unwrap();
     assert!(matches!(res, Err(launchpad_client::LaunchpadError::SpawnFailed(_))), "{res:?}");
     assert!(!h.svc().name_taken("Epsilon".into()).await.unwrap(), "name released");
-    assert!(h.balance(CREATOR) > before - vara(1), "first-buy value refunded");
+    // gtest bills gas as value: the call costs about 1 VARA of gas; a lost 10 VARA first buy
+    // would show as more than 2.
+    assert!(h.balance(CREATOR) > before - vara(2), "first-buy value refunded");
     assert_eq!(h.svc().launches().await.unwrap().len(), 0);
     assert_eq!(h.liabilities().await, 0);
 }

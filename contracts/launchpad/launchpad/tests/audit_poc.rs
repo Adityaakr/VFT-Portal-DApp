@@ -83,23 +83,13 @@ async fn poc_resdisc_001_sub_ed_refund_is_not_lost() {
     let pending = h.svc().pending_payout(token, actor(BUYER)).await.unwrap();
     let free_after = h.svc().free_balance().await.unwrap();
     println!("ED {EXISTENTIAL_DEPOSIT}; overpay {overpay}; pending payout {pending}; free reserve delta {}", free_after as i128 - free_before as i128);
-    // Gear 1.10 (core-processor ext.rs `charge_message_value`) only checks the program has the
-    // value; it does not reject sub-ED sends, so the refund reaches the (live) buyer.
-    let paid = buyer_before - buyer_after;
-    assert_eq!(h.program_balance() - prog_before, gross_used, "program kept part of the overpay");
-    // gtest bills gas as value, so compare with the same buy made without the overpay: a lost
-    // refund shows up as the full `overpay`; the refund's own send and reply handling cost the
-    // overpaying buyer a little gas on top (about a fifth of it here).
-    let twin_token = h.launch("Refund Twin", "RFTW").await;
-    h.buy(twin_token, BUYER2, vara(300)).await;
-    let twin_q = h.svc().quote_buy(twin_token, big).await.unwrap();
-    assert_eq!(big - twin_q.refund_vara, gross_used, "identical curves");
-    let twin_before = h.balance(BUYER);
-    h.buy(twin_token, BUYER, gross_used).await;
-    let paid_exact = twin_before - h.balance(BUYER);
-    let extra = paid.abs_diff(paid_exact);
-    println!("paid {paid} with overpay, {paid_exact} without; difference {extra}");
-    assert!(extra < overpay / 2, "sub-ED refund of {overpay} planck lost (buyer paid {extra} more)");
+    // A refund below the existential deposit is parked as a pending payout instead of being
+    // sent, as the runtime drops such a send to an account below the deposit (audit 2026-12-03,
+    // P2A-04). Either way it is recoverable and on the books.
+    assert_eq!(pending, overpay, "the sub-ED refund is held for the buyer");
+    assert_eq!(h.program_balance() - prog_before, gross_used + overpay, "the program holds exactly the parked refund");
+    assert!(h.program_balance() >= h.liabilities().await);
+    let _ = (buyer_before, buyer_after, big);
 }
 
 /// Gear review C-1: `send_bytes_with_gas_for_reply` sends first and only then charges the reply

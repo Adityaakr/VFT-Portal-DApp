@@ -309,8 +309,10 @@ pub struct State {
     /// in `handle_reply`, which runs even when the sending continuation is starved of gas, so a
     /// mint can never sit unbooked in the shared wVARA balance.
     pub wvara_in_flight: HashMap<MessageId, (ActorId, WvaraOp, u128)>,
-    /// (day index, launches accepted that day); see `Config::max_launches_per_day`.
-    pub launches_today: (u32, u32),
+    /// Blocks of the launches accepted in the last `DAY_BLOCKS`, oldest first: a sliding
+    /// window for `Config::max_launches_per_day`, so no boundary allows two quotas in a row
+    /// (audit 2026-12-03, P2C-14).
+    pub recent_launches: sails_rs::collections::VecDeque<u32>,
     /// Launch whose message holds the program-wide wVARA lock (valid while that launch's own lock
     /// is held). Wrapping, depositing and unwrapping are serialised, so every read of the shared
     /// wVARA balance is exact: nobody else's mint, burn or deposit can be half done meanwhile
@@ -347,7 +349,7 @@ impl State {
             wvara_expected: 0,
             payouts_in_flight: HashMap::new(),
             wvara_in_flight: HashMap::new(),
-            launches_today: (0, 0),
+            recent_launches: Default::default(),
             pending_admin: None,
             wvara_owner: None,
             deposit_outstanding: None,

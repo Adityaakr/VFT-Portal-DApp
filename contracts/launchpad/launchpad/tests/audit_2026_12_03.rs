@@ -784,7 +784,7 @@ async fn p2c09_a_launch_never_starves_after_its_spawn_at_a_table_boundary() {
     let h = setup().await;
     let system = h.system();
     let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
-    h.svc().set_launch_policy(5_000, u32::MAX).with_params(admin).await.unwrap();
+    h.svc().set_launch_policy(5_000, 10_000).with_params(admin).await.unwrap();
     system.mint_to(ADMIN, vara(20_000));
     h.svc().top_up_reserve().with_params(|p| p.with_actor_id(actor(ADMIN)).with_value(vara(5_000))).await.unwrap();
     system.mint_to(CREATOR, vara(50_000));
@@ -853,4 +853,88 @@ async fn c02_a_pair_swapped_by_the_factory_admin_gets_nothing() {
     h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
     assert_eq!(h.info(token).await.state, LaunchState::Aborted);
     assert_solvent(&h).await;
+}
+
+// ------------------------------------------------------------------------------- Lows
+
+/// P2B-11: when the LP transfer's reply was lost, the retry found no LP and finished without
+/// recording the burn: `Graduated` with `lp_burned == 0`. It now records what was burned.
+#[tokio::test]
+async fn p2b11_a_lost_burn_reply_still_records_the_burned_lp() {
+    let h = setup().await;
+    let system = h.system();
+    let token = ready_launch(&h, "Lost Burn", "LBN").await;
+    drive_to(&h, token, GradStep::BurnLp).await;
+    let program = system.get_program(h.launchpad_id).unwrap();
+    program.send_bytes_with_gas(KEEPER, encode_call("Launchpad", "Graduate", (token,)), 300 * GIGA, 0);
+    for _ in 0..4 {
+        assert!(step_one(system)); // Graduate, LP BalanceOf, its reply, the continuation that sends Transfer
+    }
+    for _ in 0..101 {
+        system.run_next_block_with_allowance(1);
+    }
+    system.run_to_block(system.block_height() + 4);
+    grad_to_done(&h, token).await;
+    let info = h.info(token).await;
+    let at_dead = vft_balance(system, info.pair, ActorId::from(LP_DEAD));
+    assert_eq!(info.state, LaunchState::Graduated);
+    assert!(!info.lp_burned.is_zero(), "the burn is recorded");
+    assert_eq!(info.lp_burned + U256::from(1_000u32), at_dead, "lp_burned is what was burned");
+}
+
+/// P2C-14: the daily quota was a fixed window on `block / DAY_BLOCKS`, so two full quotas fit
+/// in a few blocks across a boundary. It is now a sliding window over the last day.
+#[tokio::test]
+async fn p2c14_the_daily_quota_is_a_sliding_window() {
+    let h = setup().await;
+    let system = h.system();
+    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    h.svc().set_launch_policy(5_000, 3).with_params(admin).await.unwrap();
+    // Three launches just before a day boundary.
+    let day = launchpad_app::service::DAY_BLOCKS;
+    let boundary = (system.block_height() / day + 1) * day;
+    system.run_to_block(boundary - 3);
+    for name in ["Quota Cf", "Quota Cg", "Quota Ch"] {
+        h.launch(name, &name[6..].to_ascii_uppercase()).await;
+    }
+    // Past the boundary, the old window would hand out three more.
+    system.run_to_block(boundary + 2);
+    let out = try_launch(&h, meta("Quota Cj", "CJ")).await;
+    assert!(out.contains("DailyLaunchLimit"), "{out}");
+    // A day after the first of the three, one slot is free again.
+    system.run_to_block(boundary - 3 + day + 2);
+    assert_eq!(try_launch(&h, meta("Quota Ck", "CK")).await, "accepted");
+}
+
+/// P2A-05: quotes priced trades the entry points refuse (a sell on a `Ready` launch, a buy while
+/// buys are paused). They now quote nothing for them.
+#[tokio::test]
+async fn p2a05_quotes_follow_the_entry_points() {
+    let h = setup().await;
+    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    let trading = h.launch("Quote Open", "QOP").await;
+    assert!(!h.svc().quote_buy(trading, vara(5)).await.unwrap().amount_out.is_zero());
+    assert_eq!(h.svc().quote_buy(trading, vara(1) / 2).await.unwrap().amount_out, U256::zero(), "below the minimum trade");
+    h.svc().set_paused_buys(true).with_params(admin).await.unwrap();
+    assert_eq!(h.svc().quote_buy(trading, vara(5)).await.unwrap().amount_out, U256::zero(), "buys paused");
+    h.svc().set_paused_buys(false).with_params(admin).await.unwrap();
+    let ready = ready_launch(&h, "Quote Ready", "QRD").await;
+    assert_eq!(h.svc().quote_sell(ready, tokens(1_000)).await.unwrap().amount_out, U256::zero(), "no sell once Ready");
+    assert_eq!(h.svc().quote_buy(ready, vara(5)).await.unwrap().amount_out, U256::zero(), "no buy once Ready");
+}
+
+/// P2A-08 / P2C-16: a raise of a few planck (whole curve for free) and a zero pair fee were
+/// accepted; the zero address could be nominated admin and a nomination never cleared.
+#[tokio::test]
+async fn p2a08_p2c16_config_and_admin_edges() {
+    let h = setup().await;
+    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    let tiny = h.svc().set_raise_target(vara(99)).with_params(admin).await;
+    assert!(err_text(&tiny).contains("raise target below the minimum"), "{}", err_text(&tiny));
+    let zero = h.svc().set_admin(ActorId::zero()).with_params(admin).await;
+    assert!(err_text(&zero).contains("ZeroAddress"), "{}", err_text(&zero));
+    h.svc().set_admin(actor(BUYER)).with_params(admin).await.unwrap();
+    h.svc().set_admin(actor(ADMIN)).with_params(admin).await.unwrap(); // clears the nomination
+    let accept = h.svc().accept_admin().with_params(|p| p.with_actor_id(actor(BUYER))).await;
+    assert!(err_text(&accept).contains("NotPendingAdmin"), "{}", err_text(&accept));
 }

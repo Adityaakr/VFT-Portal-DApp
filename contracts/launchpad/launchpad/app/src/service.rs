@@ -483,6 +483,11 @@ pub const MAX_MESSAGE_GAS: u64 = 750_000_000_000;
 /// pair themselves demand (200 Ggas to spawn a pair and a 100 Ggas `gas_for_full_tx` in the
 /// shipped factory config; measured 220 and 120 Ggas): re-check them against the factory a
 /// deployment uses.
+/// LP a RivrDEX pair mints to the dead address on its first deposit (Uniswap V2's
+/// `MINIMUM_LIQUIDITY`).
+pub const RIVR_MINIMUM_LIQUIDITY: u32 = 1_000;
+/// Smallest raise target a config may set: 100 VARA (P2A-08).
+pub const MIN_RAISE_VARA: u128 = 100_000_000_000_000;
 /// Highest trade fee (3 %) and graduation fee (25 % of the raise) a config may set (M-06).
 pub const MAX_FEE_BPS: u16 = 300;
 pub const MAX_GRADUATION_FEE_BPS: u16 = 2_500;
@@ -546,7 +551,11 @@ pub fn validate_config(c: &Config) {
     check(!c.curve_supply.is_zero() && c.curve_supply < c.total_supply, "supplies");
     check(c.min_trade_vara > 0, "min trade");
     check(c.graduation_creator_share_bps as u128 <= curve::BPS, "creator share");
-    check(c.max_launches_per_day > 0, "launches per day");
+    check(c.max_launches_per_day > 0 && c.max_launches_per_day <= MAX_LAUNCHES as u32, "launches per day");
+    // A raise of a few planck makes `v0` zero and hands the whole curve to the first buyer, and
+    // a zero pair fee lets that pass the other checks (audit 2026-12-03, P2A-08).
+    check(c.raise_target_vara >= MIN_RAISE_VARA, "raise target below the minimum");
+    check(c.pair_creation_fee_vara > 0, "pair fee");
     check(GRADUATION_TIMEOUT_BLOCKS.contains(&c.graduation_timeout_blocks), "graduation timeout");
     let a = &c.addrs;
     check(
@@ -659,12 +668,18 @@ impl<'a> LaunchpadService<'a> {
     /// Pays a seller, deferring amounts below the existential deposit until they add up to it.
     /// Returns whether the payout was deferred.
     fn pay_seller(&self, token: ActorId, pending: &PendingTrade) -> bool {
-        let amount = pending.vara_net;
+        !self.pay_or_park(token, pending.trader, pending.vara_net)
+    }
+
+    /// Pays `amount` (no longer on the books) to `to`, or parks it as a pending payout when it
+    /// is below the existential deposit, which the runtime would drop on the way to an account
+    /// that holds less than the deposit. Returns whether the value went out.
+    fn pay_or_park(&self, token: ActorId, to: ActorId, amount: u128) -> bool {
         if amount != 0 && amount < wire::existential_deposit() {
-            self.with_state_mut(|st| st.credit_payout(token, pending.trader, amount));
-            return true;
+            self.with_state_mut(|st| st.credit_payout(token, to, amount));
+            return false;
         }
-        !self.pay(token, pending.trader, amount)
+        self.pay(token, to, amount)
     }
 }
 
@@ -721,12 +736,13 @@ impl<'a> LaunchpadService<'a> {
                     panic!("LaunchCooldown")
                 }
             }
-            let day = now / DAY_BLOCKS;
-            let used = if st.launches_today.0 == day { st.launches_today.1 } else { 0 };
-            if used >= st.config.max_launches_per_day {
+            while st.recent_launches.front().is_some_and(|at| at.saturating_add(DAY_BLOCKS) <= now) {
+                st.recent_launches.pop_front();
+            }
+            if st.recent_launches.len() >= st.config.max_launches_per_day as usize {
                 panic!("DailyLaunchLimit")
             }
-            st.launches_today = (day, used + 1);
+            st.recent_launches.push_back(now);
             st.last_launch_by_creator.insert(creator, now);
             if value != 0 {
                 if st.paused_buys {
@@ -808,9 +824,7 @@ impl<'a> LaunchpadService<'a> {
                 // Nothing was sent (typically too little gas), so the day's slot is given back:
                 // otherwise cheap failing calls could use up the daily limit.
                 self.with_state_mut(|st| {
-                    if st.launches_today.0 == exec::block_height() / DAY_BLOCKS {
-                        st.launches_today.1 = st.launches_today.1.saturating_sub(1);
-                    }
+                    st.recent_launches.pop_back();
                 });
                 Err(format!("{e:?}"))
             }
@@ -1424,7 +1438,9 @@ impl<'a> LaunchpadService<'a> {
     pub fn quote_buy(&self, token: ActorId, vara_in: u128) -> Quote {
         self.with_state(|st| {
             let launch = st.launch(&token);
-            let plan = plan_buy(launch, vara_in);
+            // Nothing for a buy `buy` would refuse (P2A-05).
+            let refused = st.paused_buys || launch.state != LaunchState::Trading || vara_in < st.config.min_trade_vara;
+            let plan = plan_buy(launch, if refused { 0 } else { vara_in });
             let vs = launch.virtual_vara + U256::from(plan.split.net);
             let vt = launch.virtual_tokens - plan.tokens_out;
             Quote {
@@ -1443,8 +1459,12 @@ impl<'a> LaunchpadService<'a> {
     pub fn quote_sell(&self, token: ActorId, tokens_in: U256) -> Quote {
         self.with_state(|st| {
             let launch = st.launch(&token);
-            // What `sell` would pay; nothing for an amount it would reject.
-            let (gross, split) = sell_payout(launch, tokens_in).unwrap_or((0, curve::split_fee(0, 0, 0)));
+            // What `sell` would pay; nothing for an amount or a state it would reject (P2A-05).
+            let open = matches!(launch.state, LaunchState::Trading | LaunchState::Aborted);
+            let (gross, split) = sell_payout(launch, tokens_in)
+                .ok()
+                .filter(|_| open)
+                .unwrap_or((0, curve::split_fee(0, 0, 0)));
             let vs = launch.virtual_vara.saturating_sub(U256::from(gross));
             let vt = launch.virtual_tokens + tokens_in;
             Quote {
@@ -1607,11 +1627,17 @@ impl<'a> LaunchpadService<'a> {
     /// Names the next admin. Nothing changes until that account calls `accept_admin`, so a
     /// mistyped address cannot lock the admin out.
     #[export]
+    /// Nominating the zero address is refused; nominating the current admin clears a pending
+    /// nomination (P2C-16).
     pub fn set_admin(&mut self, admin: ActorId) {
         ensure_no_value();
         self.ensure_admin();
-        self.with_state_mut(|st| st.pending_admin = Some(admin));
-        self.emit_event(Event::AdminNominated { admin: Some(admin) }).expect("event");
+        if admin.is_zero() {
+            panic!("ZeroAddress")
+        }
+        let nominee = (admin != msg::source()).then_some(admin);
+        self.with_state_mut(|st| st.pending_admin = nominee);
+        self.emit_event(Event::AdminNominated { admin: nominee }).expect("event");
     }
 
     #[export]
@@ -1660,8 +1686,9 @@ impl<'a> LaunchpadService<'a> {
         let pending = self.with_state_mut(|st| apply_buy(st, token, buyer, &plan));
         self.on_trap(move |st| mark_stuck(st, token));
         if refund > 0 {
-            // Excess over the sell-out cost goes straight back before the await.
-            self.pay(token, buyer, refund);
+            // Excess over the sell-out cost goes straight back before the await; below the
+            // existential deposit it is parked, as the runtime would drop it (P2A-04).
+            self.pay_or_park(token, buyer, refund);
         }
         match wire::vft_transfer(token, buyer, pending.tokens, &gas).await {
             Ok(true) => Ok(self.commit_trade(token, &pending)),
@@ -1678,7 +1705,7 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::PairMismatch)
             | Err(CallError::PairChanged) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
-                self.pay(token, buyer, pending.vara_gross);
+                self.pay_or_park(token, buyer, pending.vara_gross);
                 Err(LaunchpadError::TransferFailed)
             }
             // An undecodable success reply may still mean the transfer happened: reconcile.
@@ -2029,6 +2056,15 @@ impl<'a> LaunchpadService<'a> {
         let lp = wire::vft_balance_of(launch.pair, me, gas).await?;
         if lp.is_zero() {
             // Liquidity was verified in the previous step, so no LP means it already went out.
+            // If the transfer's reply was lost, record what reached the dead address: the pair
+            // was empty before our deposit and nobody else can add liquidity while the token is
+            // locked, so it holds our LP and the pair's locked minimum liquidity (P2B-11).
+            if launch.lp_burned.is_zero() {
+                let dead = wire::vft_balance_of(launch.pair, launch.addrs.lp_dead, gas).await?;
+                self.guard(&launch.token)?;
+                let ours = dead.saturating_sub(U256::from(RIVR_MINIMUM_LIQUIDITY));
+                self.with_state_mut(|st| st.launch_mut(&launch.token).lp_burned = ours);
+            }
             return Ok(());
         }
         // The pair's LP token is its own "Vft" service; LP_DEAD is RivrDEX's burn address.
