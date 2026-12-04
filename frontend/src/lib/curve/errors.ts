@@ -54,6 +54,7 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	NotStuck: 'There is no stuck trade to resolve.',
 	ReconcileInProgress: 'The stuck trade is already being resolved.',
 	Unreconcilable: 'The stuck trade cannot be resolved yet.',
+	NoDeferredBurn: 'This token has no pending LP burn: it has already been done.',
 	// Claims and payouts
 	NothingToClaim: 'There is nothing to claim.',
 	BelowExistentialDeposit:
@@ -126,4 +127,18 @@ export function describeError(err: unknown): string {
 		return value ? `${variant}: ${String(value)}` : variant
 	}
 	return String(err)
+}
+
+/** A `BurnDeferredLp` that ran but could not burn (P3-04): the LP token is most likely still paused. */
+export const LP_BURN_STILL_PENDING =
+	'The LP burn could not finish, most likely because RivrDEX still has the LP token paused. Nothing changed; anyone can try again later.'
+
+/** Readable text for a `BurnDeferredLp` error result. */
+export function deferredBurnError(err: unknown): string {
+	const value = err && typeof err === 'object' ? Object.values(err as Record<string, unknown>)[0] : undefined
+	if (value && typeof value === 'object' && 'reason' in value) {
+		const reason = String((value as { reason?: unknown }).reason ?? '').slice(0, 120)
+		return reason ? `${LP_BURN_STILL_PENDING} (${reason})` : LP_BURN_STILL_PENDING
+	}
+	return describeError(err)
 }

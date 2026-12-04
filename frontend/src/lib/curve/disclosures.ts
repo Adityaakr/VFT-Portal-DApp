@@ -74,3 +74,7 @@ export const launchFeeText = (fee: bigint) =>
 /** The gas-sponsorship row on the launch screen: a voucher pays gas only (M-05). */
 export const sponsoredLaunchText =
 	'gas only: the launch fee and any first buy come from your wallet, so it must hold them · one launch per wallet per day · your wallet asks for one extra signature to prove it is yours'
+
+/** A graduation whose LP burn was deferred because RivrDEX had paused the pair's LP token (audit P3-04). */
+export const LP_BURN_DEFERRED =
+	'The LP burn is pending. RivrDEX had paused this pool’s LP token when the launch graduated, so graduation finished without the burn and the LP tokens are still held by the launchpad contract. Anyone can finish the burn once RivrDEX resumes the LP token: Tokenator’s keeper tries every hour, and the button below does it from your wallet for the cost of gas.'

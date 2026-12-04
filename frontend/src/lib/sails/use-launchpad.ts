@@ -12,7 +12,7 @@ import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeRe
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/terms'
 import { frozenTermsMismatch, launchPayment, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
-import { CONTRACT_ERRORS, ContractError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
+import { CONTRACT_ERRORS, ContractError, deferredBurnError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
 import { launchMetaError } from '@/lib/curve/launch-rules'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '@/lib/timeout'
 import {
@@ -342,6 +342,19 @@ export const useLaunchpad = () => {
 		[account, program, api, canWrite]
 	)
 
+	/** Finishes an LP burn that graduation deferred because RivrDEX had paused the LP token (P3-04). Anyone may call it. */
+	const burnDeferredLp = useCallback(
+		async (token: HexString): Promise<bigint> => {
+			const { account, program } = requireAccount()
+			const res = await run(program.launchpad.burnDeferredLp(token), account)
+			invalidate(token)
+			if ('err' in res) throw new ContractError(deferredBurnError(res.err))
+			return BigInt(res.ok)
+		},
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+		[account, program, canWrite]
+	)
+
 	const buy = useCallback(
 		async (token: HexString, vara: bigint, minTokensOut: bigint): Promise<TradeReceipt> => {
 			const { account, program } = requireAccount()
@@ -452,6 +465,7 @@ export const useLaunchpad = () => {
 		unwind,
 		claimCreatorFees,
 		claimPayout,
+		burnDeferredLp,
 	}
 }
 
