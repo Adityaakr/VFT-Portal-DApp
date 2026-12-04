@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { IMAGE_HOST, cleanText, getSafeImageSrc, getSafeSocialUrl, linkLabel } from '@/lib/sanitize'
+import { IMAGE_HOST, cleanMultiline, cleanText, getSafeImageSrc, getSafeSocialUrl, linkLabel } from '@/lib/sanitize'
 import { buildCsp } from '@/lib/csp'
 
 const CID = 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG'
@@ -92,3 +92,12 @@ describe('P4C-06: token images are immutable IPFS content from our gateway only'
 		expect(img).not.toContain('*.mypinata.cloud')
 	})
 })
+
+describe('curve descriptions may span lines (launchpad c5a4b21)', () => {
+	it('keeps line breaks in a description, turns them into spaces in single-line text', () => {
+		expect(cleanMultiline('Two lines,\nboth fine.')).toBe('Two lines,\nboth fine.')
+		expect(cleanMultiline('a\r\n\n\n\n\u200Bb\u202E')).toBe('a\n\nb')
+		expect(cleanText('Two lines,\nboth fine.')).toBe('Two lines, both fine.')
+	})
+})
+

@@ -427,7 +427,7 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 	]
 	return (
 		<div className="flex flex-col gap-5">
-			{meta.description && <p className="break-words text-[14px] leading-relaxed text-[#FDFDFD]/85">{meta.description}</p>}
+			{meta.description && <p className="break-words whitespace-pre-line text-[14px] leading-relaxed text-[#FDFDFD]/85">{meta.description}</p>}
 			<div className="overflow-hidden rounded-xl border border-[#2E3B55]">
 				{rows.map(([k, v]) => (
 					<div key={k} className="flex items-center justify-between gap-4 px-4 py-2.5 text-[13px] odd:bg-[#FDFDFD]/[2%]">

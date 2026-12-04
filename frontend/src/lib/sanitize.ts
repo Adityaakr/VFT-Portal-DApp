@@ -18,9 +18,24 @@ const UNSAFE_TEXT = new RegExp(
 // More than two combining marks on one character only serves to smear text over its neighbours.
 const STACKED_MARKS = new RegExp('(\\p{M}{2})\\p{M}+', 'gu')
 
-/** Strips invisible, format and control characters and caps stacked combining marks. */
+/** Strips invisible, format and control characters and caps stacked combining marks; a line break becomes a space. */
 export function cleanText(value?: string | null) {
-	return value ? value.replace(UNSAFE_TEXT, '').replace(STACKED_MARKS, '$1') : ''
+	return value ? value.replace(/\r?\n/g, ' ').replace(UNSAFE_TEXT, '').replace(STACKED_MARKS, '$1') : ''
+}
+
+/**
+ * `cleanText` for a curve description, which may span lines (the launchpad allows `\n` since
+ * c5a4b21): line breaks are kept, at most one blank line in a row. Render with `whitespace-pre-line`.
+ */
+export function cleanMultiline(value?: string | null) {
+	if (!value) return ''
+	return value
+		.replace(/\r\n?/g, '\n')
+		.split('\n')
+		.map((line) => cleanText(line))
+		.join('\n')
+		.replace(/\n{3,}/g, '\n\n')
+		.trim()
 }
 
 /** `cleanText`, cut to `max` characters so a long name cannot break a table or a feed. */

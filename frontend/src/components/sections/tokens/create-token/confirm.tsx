@@ -303,7 +303,7 @@ export const ConfirmCreate = ({ data }: Props) => {
 
 								<div className="break-words">
 									<span className="text-sm text-[#A4AAB6]">Description</span>
-									<p>{data.description}</p>
+									<p className="whitespace-pre-line break-words">{data.description}</p>
 								</div>
 
 								{curve && (
