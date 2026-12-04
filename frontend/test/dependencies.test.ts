@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-/** [package, major, lowest patched version] from `pnpm audit --prod` (M-16, L0-03). */
+/** [package, major, lowest patched version] from `pnpm audit` (M-16, L0-03). */
 const FLOORS: [string, number, string][] = [
 	['zod', 4, '4.6.6'],
 	['ws', 8, '8.21.0'],
@@ -18,6 +18,16 @@ const FLOORS: [string, number, string][] = [
 	['@babel/core', 7, '7.29.6'],
 	['@babel/runtime', 7, '7.26.10'],
 	['baseline-browser-mapping', 2, '2.11.0'],
+	// development tools (eslint, the bundle analyzer, Tailwind typography)
+	['cross-spawn', 7, '7.1.0'],
+	['brace-expansion', 1, '1.1.20'],
+	['brace-expansion', 5, '5.0.11'],
+	['js-yaml', 4, '4.3.2'],
+	['flatted', 3, '3.4.2'],
+	['picomatch', 2, '2.3.2'],
+	['ws', 7, '7.5.14'],
+	['@humanfs/node', 0, '0.16.8'],
+	['postcss-selector-parser', 6, '6.1.5'],
 ]
 
 const parse = (v: string) => v.split('.').map(Number)
@@ -27,7 +37,7 @@ const below = (a: string, b: string) => {
 	return false
 }
 
-describe('M-16 / L0-03: no production dependency below its patched version', () => {
+describe('M-16 / L0-03: no dependency below its patched version', () => {
 	it('the lockfile resolves every listed package at or above the patched release of its major line', () => {
 		const lock = readFileSync(join(__dirname, '..', 'pnpm-lock.yaml'), 'utf8')
 		const section = lock.slice(lock.indexOf('\npackages:'), lock.indexOf('\nsnapshots:'))

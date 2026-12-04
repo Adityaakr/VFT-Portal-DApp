@@ -100,7 +100,16 @@
 			"colord@^2": "2.14.1",
 			"@babel/core@^7": "7.29.17",
 			"@babel/runtime@^7": "7.29.17",
-			"baseline-browser-mapping@^2": "2.11.42"
+			"baseline-browser-mapping@^2": "2.11.42",
+			"cross-spawn@^7": "7.1.2",
+			"brace-expansion@^1": "1.1.22",
+			"brace-expansion@^5": "5.1.2",
+			"js-yaml@^4": "4.3.2",
+			"flatted@^3": "3.5.1",
+			"picomatch@^2": "2.3.2",
+			"ws@^7": "7.5.14",
+			"@humanfs/node@~0.16": "0.16.8",
+			"postcss-selector-parser@^6": "6.1.6"
 		}
 	}
 }
