@@ -96,6 +96,10 @@ export function multisigProblem(
 	} catch (e) {
 		return `FINAL_ADMIN_SIGNATORIES holds an invalid address (${String(e)})`
 	}
+	// `decodeAddress` takes 0x hex of any length as it is: a short or truncated key would make a
+	// multisig nobody can sign for (review 2026-12-04, R-11).
+	const short = signatories.find((_, i) => keys[i].length !== 66)
+	if (short !== undefined) return `FINAL_ADMIN_SIGNATORIES: ${short.trim()} is not a 32-byte account (SS58, or 0x and 64 hex digits)`
 	if (keys.length !== FINAL_ADMIN_SIGNATORIES) return `FINAL_ADMIN_SIGNATORIES must list exactly ${FINAL_ADMIN_SIGNATORIES} addresses, got ${keys.length}`
 	if (new Set(keys).size !== keys.length) return 'FINAL_ADMIN_SIGNATORIES lists the same account twice'
 	if (keys.includes(deployer.toLowerCase())) return 'the deployer hot key must not be a FINAL_ADMIN signatory'

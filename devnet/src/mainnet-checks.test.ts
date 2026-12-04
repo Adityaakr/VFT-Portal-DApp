@@ -25,3 +25,11 @@ test('M-22: FINAL_ADMIN must be the 2-of-3 multisig of its three signatories', (
 	assert.match(multisigProblem(u8aToHex(createKeyMulti([a, b, dev], 2)), [a, b, dev], deployer, [dev]) ?? '', /dev account/)
 	assert.match(multisigProblem(multi, [a, b, 'not-an-address'], deployer) ?? '', /invalid address/)
 })
+
+test('R-11: a signatory must be a 32-byte account, not any hex', () => {
+	const [a, b, deployer] = [key(), key(), key()]
+	for (const odd of ['0x01', a.slice(0, 64), `${a}00`]) {
+		const multi = u8aToHex(createKeyMulti([a, b, odd], 2))
+		assert.match(multisigProblem(multi, [a, b, odd], deployer) ?? '', /not a 32-byte account/, odd)
+	}
+})
