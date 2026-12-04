@@ -20,6 +20,7 @@ import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
 import { POOL_RISK, raiseSplitText } from '@/lib/curve/disclosures'
 import { formatBps, launchPayment, raiseSplit } from '@/lib/curve/terms'
 import { launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
+import { approxDuration, bindingCap, buyCapError, capText, firstBuyCaps, firstBuyMaxGross } from '@/lib/curve/caps'
 import Link from 'next/link'
 
 // The literal env check lets the bundler drop the widget (and Cloudflare's script) from builds
@@ -170,6 +171,12 @@ export const ConfirmCreate = ({ data }: Props) => {
 	})()
 	const firstBuyQuote =
 		curveConfig && firstBuyPlanck > BigInt(0) ? quoteFirstBuy(curveConfig, firstBuyPlanck) : null
+	// The first buy is the creator's, inside the anti-snipe window (M-09): the contract refuses the
+	// whole launch if it takes more than either cap.
+	const firstCaps = curveConfig ? firstBuyCaps(curveConfig) : undefined
+	const firstCap = firstCaps ? bindingCap(firstCaps) : undefined
+	const firstCapError = firstCaps && firstBuyQuote ? buyCapError(firstCaps, firstBuyQuote.tokensOut) : undefined
+	const firstBuyMax = curveConfig ? firstBuyMaxGross(curveConfig) : undefined
 	const firstBuyError =
 		firstBuyPlanck < BigInt(0)
 			? 'Enter a VARA amount'
@@ -177,7 +184,14 @@ export const ConfirmCreate = ({ data }: Props) => {
 				? `Minimum first buy is ${formatVara(curveConfig.minTradeVara, 0)} VARA`
 				: firstBuyPlanck > BigInt(0) && curveConfig && !firstBuyQuote
 					? 'This amount cannot be quoted on the current launchpad config'
-					: ''
+					: firstCapError && firstCap && curveConfig
+						? capText(firstCap.cap, {
+								tokens: formatTokens(firstCap.maxTokens, 0, curveConfig.decimals),
+								symbol: data?.symbol ?? '',
+								vara: firstBuyMax !== undefined ? formatVara(firstBuyMax) : undefined,
+								first: true,
+							})
+						: ''
 	// A curve launch waits for the launchpad's on-chain config: fees and supply shown here come from it.
 	const canConfirm =
 		!isPending &&
@@ -346,6 +360,16 @@ export const ConfirmCreate = ({ data }: Props) => {
 												value={curveConfig ? `when the curve sells out · ${raiseSplitText(raiseSplit(curveConfig))}` : 'Loading…'}
 											/>
 											<InfoRow label="Token roles" value="held by the launchpad until graduation, then given up" />
+											{curveConfig && (
+												<InfoRow
+													label="Anti-snipe and creator cap"
+													value={`${
+														curveConfig.snipeWindowBlocks > 0
+															? `for ${curveConfig.snipeWindowBlocks} blocks (${approxDuration(curveConfig.snipeWindowBlocks)}) after launch one buy, yours included, may take at most ${formatBps(curveConfig.snipeMaxBuyBps)} of the curve · `
+															: ''
+													}your wallet may hold at most ${formatBps(curveConfig.creatorMaxBps)} of the curve until graduation`}
+												/>
+											)}
 											<p className="p-3 text-[11px] leading-relaxed text-[#FDFDFD]/60">{POOL_RISK}</p>
 										</div>
 										<Input

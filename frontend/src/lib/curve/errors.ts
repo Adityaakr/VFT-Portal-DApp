@@ -29,6 +29,10 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 		'The launch did not carry the launch fee, so nothing was launched. The fee is shown on the launch screen and is paid from your wallet, even when gas is sponsored.',
 	// Trading
 	BuysPaused: 'Buying is paused by the launchpad admin. Selling stays open.',
+	SnipeLimit:
+		'During the first blocks after a launch (the anti-snipe window) one buy may take only a small share of the curve. Buy less, or wait until the window ends.',
+	CreatorCap:
+		'The creator’s own wallet may hold only a capped share of the curve before graduation, and this buy would go over it. Buy less.',
 	BelowMinTrade: 'The amount is below the minimum trade.',
 	Slippage: 'The price moved beyond your slippage tolerance, so nothing was traded. Check the new quote and try again.',
 	DeadlineExpired: 'The trade was not included in time and expired. Nothing was traded; please try again.',

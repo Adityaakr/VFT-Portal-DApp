@@ -35,6 +35,17 @@ import {
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
 import { ALLOWANCE_RISK, sellApprovalText } from '@/lib/curve/disclosures'
+import {
+	ZERO_QUOTE_TEXT,
+	approxDuration,
+	bindingCap,
+	buyCapError,
+	buyCaps,
+	capText,
+	creatorCapReachedText,
+	maxGrossForTokens,
+	plannedTokensOut,
+} from '@/lib/curve/caps'
 import { cn } from '@/lib/utils'
 import { SegmentedControl } from './segmented-control'
 import { GraduatedCard } from './graduated-card'
@@ -122,6 +133,13 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const minTrade = config?.minTradeVara ?? ZERO
 	const balancesLoaded = varaBalance !== undefined
 
+	// Anti-snipe window and the creator's cap (M-09): the quote is 0 above the first and ignores the second.
+	const caps = buyCaps(launch, walletAccount?.decodedAddress, config?.headBlock)
+	const cap = side === 'buy' && !aborted ? bindingCap(caps) : undefined
+	const capMaxVara = cap ? maxGrossForTokens(launch, cap.maxTokens) : undefined
+	const capError = cap && amountUnits > ZERO ? buyCapError(caps, plannedTokensOut(launch, amountUnits)) : undefined
+	const creatorCapReached = side === 'buy' && !!caps.creator && caps.creator.remaining === ZERO
+
 	let blocker: string | undefined
 	if (!isReady) blocker = 'Connecting…'
 	else if (!canWrite) blocker = 'Loading the launchpad settings…'
@@ -132,13 +150,22 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	else if (String(launch.state) === 'Stuck') blocker = 'Graduation stuck: unwindable after the timeout'
 	else if (!tradable) blocker = 'Trading is closed on this curve'
 	else if (parsed === undefined) blocker = side === 'buy' ? 'Enter a VARA amount' : `Enter a ${symbol} amount`
+	else if (creatorCapReached) blocker = creatorCapReachedText(fmtTokens(caps.creator!.maxTokens, 0), symbol)
 	else if (side === 'buy' && amountUnits > ZERO && amountUnits < minTrade)
 		blocker = `Minimum buy is ${formatVara(minTrade, 0)} VARA`
+	else if (cap && capError)
+		blocker = capText(cap.cap, {
+			tokens: fmtTokens(cap.maxTokens, 0),
+			symbol,
+			vara: capMaxVara !== undefined ? formatVara(capMaxVara) : undefined,
+			blocksLeft: caps.snipe?.blocksLeft,
+		})
 	else if (side === 'buy' && walletAccount && balancesLoaded && amountUnits > (varaBalance ?? ZERO) - CURVE.KEEP_VARA)
 		blocker = `Insufficient VARA (keep ≥ ${formatVara(CURVE.KEEP_VARA, 0)} VARA for ED and gas)`
 	else if (side === 'sell' && walletAccount && tokenBalance !== undefined && amountUnits > tokenBalance)
 		blocker = `You hold ${fmtTokens(tokenBalance)} ${symbol}`
 	else if (quoteError) blocker = 'Quote unavailable'
+	else if (side === 'buy' && !aborted && quote && out === ZERO && amountUnits >= minTrade) blocker = ZERO_QUOTE_TEXT
 
 	const canSubmit =
 		!!walletAccount && !blocker && amountUnits > ZERO && out > ZERO && !pending && (!highImpact || impactAccepted)
@@ -309,7 +336,31 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				{quote?.completes_curve && (
 					<Row label="This buy completes the curve" value={`refund ${formatVara(big(quote.refund_vara))} VARA`} highlight />
 				)}
+				{side === 'buy' && !aborted && caps.snipe && (
+					<Row
+						label="Anti-snipe limit"
+						value={`${fmtTokens(caps.snipe.maxTokens, 0)} ${symbol} per buy · ends ${approxDuration(caps.snipe.blocksLeft)} (block ${caps.snipe.until.toLocaleString('en-US')})`}
+					/>
+				)}
+				{side === 'buy' && !aborted && caps.creator && (
+					<Row
+						label="Your creator cap"
+						value={`${fmtTokens(caps.creator.remaining, 0)} of ${fmtTokens(caps.creator.maxTokens, 0)} ${symbol} left`}
+					/>
+				)}
 			</div>
+			{capError && capMaxVara !== undefined && capMaxVara >= minTrade && (
+				<button
+					type="button"
+					onClick={() => {
+						setExactAmount(capMaxVara)
+						setAmount(formatVara(capMaxVara))
+					}}
+					className="link link-primary self-start text-[12px]"
+				>
+					Use the most allowed: {formatVara(capMaxVara)} VARA
+				</button>
+			)}
 
 			<div className="flex items-center justify-between gap-3">
 				<span className="text-[12px] font-semibold text-[#FDFDFD]/[80%]">Slippage</span>
