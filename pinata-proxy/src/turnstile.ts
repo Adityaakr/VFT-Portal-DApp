@@ -14,7 +14,7 @@ export type PostForm = (
   timeoutMs: number,
 ) => Promise<any>;
 
-/** POSTs a urlencoded form and parses the JSON answer. Uses `https` because Node 16 has no fetch. */
+/** POSTs a urlencoded form and parses the JSON answer (at most 64 KiB, within `timeoutMs`). */
 export const postForm: PostForm = (url, form, timeoutMs) =>
   new Promise((resolve, reject) => {
     const body = new URLSearchParams(form).toString();
