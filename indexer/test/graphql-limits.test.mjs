@@ -49,19 +49,20 @@ const FRONTEND = [
     }
     accountBalancesConnection(orderBy: id_ASC, where: $where) { totalCount }
   }`, { where: { address_eq: ID, balance_gt: '0', coin: { name_containsInsensitive: 's' }, OR: [{ address_eq: ID, coin: { createdBy_eq: ID, name_containsInsensitive: 's' } }] }, limit: 100, offset: 0 }],
-  ['curve board', `query Board($t24: DateTime!) {
+  ['curve board', `query Board($t24: DateTime!, $h24: DateTime!) {
     curveLaunches(where: { status_in: [TRADING, STUCK, READY, GRADUATING, GRADUATED] }, orderBy: updatedAt_DESC, limit: 100) {
       id creator status v0 t0 curveSupply priceE18 progressBps tradeCount volumeVara createdAt updatedAt graduatedAt pair poolVara
       coin { name symbol image description holders website twitter telegram discord }
       spark: candles(where: { interval_eq: 300 }, orderBy: bucketStart_DESC, limit: 96) { close }
       before: trades(where: { timestamp_lt: $t24 }, orderBy: seq_DESC, limit: 1) { priceAfterE18 }
       ath: candles(where: { interval_eq: 3600 }, orderBy: high_DESC, limit: 1) { high }
+      day: candles(where: { interval_eq: 3600, bucketStart_gte: $h24 }, orderBy: bucketStart_DESC, limit: 24) { volumeVara trades }
     }
-    recent: curveTrades(where: { timestamp_gte: $t24 }, orderBy: timestamp_DESC, limit: 5000) {
+    recent: curveTrades(orderBy: timestamp_DESC, limit: 30) {
       id side trader vara tokens timestamp
       launch { id coin { symbol image } }
     }
-  }`, { t24: T24 }],
+  }`, { t24: T24, h24: T24 }],
   ['token market', `query TokenMarket($token: String!, $t24: DateTime!) {
     curveLaunchById(id: $token) {
       createdAt v0 t0 curveSupply priceE18 volumeVara tradeCount
