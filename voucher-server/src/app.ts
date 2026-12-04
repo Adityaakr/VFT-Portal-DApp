@@ -50,6 +50,9 @@ export async function readJson(req: IncomingMessage, limit = 4096): Promise<Reco
 
 /** What the voucher route needs; absent when this process only runs the keeper. */
 export type VoucherRoute = {
+	/** Genesis hash of the connected chain and the launchpad: both are part of the signed text. */
+	genesis: `0x${string}`
+	launchpad: `0x${string}`
 	proxyHops: number
 	durationBlocks: number
 	launchGas: bigint
@@ -127,13 +130,21 @@ export function createHandler(deps: AppDeps) {
 			if (!Number.isSafeInteger(timestamp) || Math.abs(now - (timestamp as number)) > SIGNATURE_WINDOW_MS) {
 				throw new HttpError(400, 'timestamp must be unix milliseconds within 5 minutes of server time', { serverTime: now })
 			}
+			// Optional, for a clearer error than "invalid signature" when a client signed for another deployment.
+			for (const field of ['chain', 'launchpad'] as const) {
+				const expected = field === 'chain' ? v.genesis : v.launchpad
+				if (body[field] !== undefined && String(body[field]).toLowerCase() !== expected) {
+					throw new HttpError(400, `this service sponsors ${field} ${expected}`, { [field]: expected })
+				}
+			}
 			// A replayed request is 409 whatever happened to the original; a new request from a
 			// wallet that already has its voucher is 429 (P4A-15).
 			if (v.replays.seen(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
 			const wait = v.limiter.retryAfterMs(spender)
 			if (wait > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day', { retryAfterMs: wait })
 			if (!v.verifications.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
-			if (!verifySponsorSignature(spender, timestamp as number, body.signature)) {
+			const request = { chain: v.genesis, launchpad: v.launchpad, address: spender, timestamp: timestamp as number }
+			if (!verifySponsorSignature(request, body.signature)) {
 				throw new HttpError(401, 'invalid signature')
 			}
 

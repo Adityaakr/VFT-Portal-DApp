@@ -4,9 +4,28 @@ import { ed25519Verify, sr25519Verify } from '@polkadot/util-crypto'
 /** How far a request's timestamp may be from the server clock, either way. */
 export const SIGNATURE_WINDOW_MS = 5 * 60_000
 
-/** The exact text a wallet signs to prove it owns `address` (0x + 64 lowercase hex). */
-export function sponsorMessage(address: `0x${string}`, timestamp: number): string {
-	return `Tokenator gas sponsorship\naddress: ${address}\ntimestamp: ${timestamp}`
+/**
+ * What a sponsorship request is bound to. `chain` is the genesis hash of the chain the service
+ * is connected to and `launchpad` its LAUNCHPAD_ADDRESS, so a signature given to one deployment
+ * (staging, production, another site showing the same text) is useless at another (P4A-03).
+ * All hex values are 0x + 64 lowercase hex characters.
+ */
+export type SponsorRequest = {
+	chain: `0x${string}`
+	launchpad: `0x${string}`
+	address: `0x${string}`
+	timestamp: number
+}
+
+/** The exact text a wallet signs; the frontend helper builds the same five lines. */
+export function sponsorMessage({ chain, launchpad, address, timestamp }: SponsorRequest): string {
+	return [
+		'Tokenator gas sponsorship',
+		`chain: ${chain}`,
+		`launchpad: ${launchpad}`,
+		`address: ${address}`,
+		`timestamp: ${timestamp}`,
+	].join('\n')
 }
 
 type Scheme = 'sr25519' | 'ed25519'
@@ -24,16 +43,18 @@ function parseSignature(signature: unknown): { bytes: Uint8Array; schemes: Schem
 	return { bytes: bytes.subarray(1), schemes: [bytes[0] === 0 ? 'ed25519' : 'sr25519'] }
 }
 
+const HEX32 = /^0x[0-9a-f]{64}$/
+
 /**
- * True when `signature` is `address`'s sr25519 or ed25519 signature over the sponsorship
- * message. Wallets wrap `signRaw` payloads in `<Bytes>…</Bytes>`; a keyring signs the bare
- * bytes. Both are accepted.
+ * True when `signature` is `request.address`'s sr25519 or ed25519 signature over the
+ * sponsorship message for `request`. Wallets wrap `signRaw` payloads in `<Bytes>…</Bytes>`;
+ * a keyring signs the bare bytes. Both are accepted.
  */
-export function verifySponsorSignature(address: `0x${string}`, timestamp: number, signature: unknown): boolean {
+export function verifySponsorSignature(request: SponsorRequest, signature: unknown): boolean {
 	const sig = parseSignature(signature)
-	if (!sig || !/^0x[0-9a-f]{64}$/.test(address)) return false
-	const key = hexToU8a(address)
-	const message = stringToU8a(sponsorMessage(address, timestamp))
+	if (!sig || ![request.chain, request.launchpad, request.address].every((h) => HEX32.test(h))) return false
+	const key = hexToU8a(request.address)
+	const message = stringToU8a(sponsorMessage(request))
 	for (const m of [u8aWrapBytes(message), message]) {
 		for (const scheme of sig.schemes) {
 			try {

@@ -41,6 +41,8 @@ async function main() {
 	const read = <T>(p: Promise<T>, what: string) => withTimeout(p, READ_MS, what)
 
 	const chain = (await read(api.rpc.system.chain(), 'chain name')).toString()
+	// Part of the text every sponsorship request signs; published in /health for the frontend.
+	const genesis = api.genesisHash.toHex()
 	if ((isDevSeed(cfg.issuerSeed) || isDevSeed(cfg.keeperSeed)) && !isDevChain(chain, cfg.node)) {
 		throw new Error(`ISSUER_SEED / KEEPER_SEED is a public dev seed; refusing to use it on "${chain}"`)
 	}
@@ -220,10 +222,20 @@ async function main() {
 				const ok = api.isConnected && keeperTickAgeMs !== null && keeperTickAgeMs < Math.max(300_000, 10 * cfg.keeperMs)
 				return {
 					status: ok ? 200 : 503,
-					body: { ok, launchpad: cfg.launchpad, issuer: u8aToHex(issuer.publicKey), keeperTickAgeMs, issuing: store.ok && !paused },
+					body: {
+						ok,
+						// What a browser needs to build the signed text (see auth.ts `sponsorMessage`).
+						genesis,
+						launchpad: cfg.launchpad,
+						issuer: u8aToHex(issuer.publicKey),
+						keeperTickAgeMs,
+						issuing: store.ok && !paused,
+					},
 				}
 			},
 			voucher: {
+				genesis,
+				launchpad: cfg.launchpad,
 				proxyHops: cfg.proxyHops,
 				durationBlocks: cfg.durationBlocks,
 				launchGas: cfg.launchGas,

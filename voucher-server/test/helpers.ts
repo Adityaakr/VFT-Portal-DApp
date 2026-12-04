@@ -23,8 +23,13 @@ export async function serve(deps: AppDeps): Promise<{ url: string; server: Serve
 	}
 }
 
+export const GENESIS = `0x${'fe'.repeat(32)}` as const
+export const LAUNCHPAD = `0x${'1a'.repeat(32)}` as const
+
 export function voucherRoute(over: Partial<VoucherRoute> = {}): VoucherRoute {
 	const route: VoucherRoute = {
+		genesis: GENESIS,
+		launchpad: LAUNCHPAD,
 		proxyHops: 0,
 		durationBlocks: 100,
 		launchGas: 120_000_000_000n,
@@ -61,14 +66,14 @@ export class CountingCap extends SlidingCap {
 
 let seq = 0
 /** A fresh sr25519 wallet and a correctly signed POST /voucher body for it. */
-export async function signedRequest(timestamp = Date.now()) {
+export async function signedRequest(timestamp = Date.now(), chain: `0x${string}` = GENESIS, launchpad: `0x${string}` = LAUNCHPAD) {
 	await cryptoWaitReady()
 	const pair = new Keyring({ type: 'sr25519' }).addFromUri(`//Wallet${++seq}`)
 	const address = u8aToHex(pair.publicKey)
 	const sign = (ts: number) => ({
 		address,
 		timestamp: ts,
-		signature: u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(sponsorMessage(address, ts))))),
+		signature: u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(sponsorMessage({ chain, launchpad, address, timestamp: ts }))))),
 	})
 	return { address, body: sign(timestamp), sign }
 }

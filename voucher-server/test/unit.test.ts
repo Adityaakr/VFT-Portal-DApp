@@ -155,12 +155,40 @@ test('withTimeout rejects slow promises', async () => {
 	assert.equal(await withTimeout(Promise.resolve(7), 10, 'fast'), 7)
 })
 
-test('the sponsorship message is exactly what the frontend signs', () => {
+const CHAIN = '0xfe1b4c55fd4d668101126434206571a7838a8b6b93a6d1b95d607e78e6c53763' as const
+const LAUNCHPAD = `0x${'1a'.repeat(32)}` as const
+const req = (address: `0x${string}`, timestamp: number) => ({ chain: CHAIN, launchpad: LAUNCHPAD, address, timestamp })
+
+test('the sponsorship message is exactly what the frontend signs, bound to the chain and the launchpad (P4A-03)', () => {
 	const address = '0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d'
 	assert.equal(
-		sponsorMessage(address, 1764700000000),
-		'Tokenator gas sponsorship\naddress: 0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d\ntimestamp: 1764700000000'
+		sponsorMessage(req(address, 1764700000000)),
+		[
+			'Tokenator gas sponsorship',
+			'chain: 0xfe1b4c55fd4d668101126434206571a7838a8b6b93a6d1b95d607e78e6c53763',
+			`launchpad: 0x${'1a'.repeat(32)}`,
+			'address: 0xd43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d',
+			'timestamp: 1764700000000',
+		].join('\n')
 	)
+})
+
+test('a signature for another chain or another launchpad does not verify (P4A-03)', async () => {
+	await cryptoWaitReady()
+	const ts = 1764700000000
+	const pair = new Keyring({ type: 'sr25519' }).addFromUri('//Alice')
+	const address = u8aToHex(pair.publicKey)
+	const signFor = (r: Parameters<typeof sponsorMessage>[0]) => u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(sponsorMessage(r)))))
+	const good = req(address, ts)
+	assert.equal(verifySponsorSignature(good, signFor(good)), true)
+	const staging = { ...good, launchpad: `0x${'2b'.repeat(32)}` as const }
+	assert.equal(verifySponsorSignature(good, signFor(staging)), false, 'signed for another launchpad')
+	const testnet = { ...good, chain: `0x${'52'.repeat(32)}` as const }
+	assert.equal(verifySponsorSignature(good, signFor(testnet)), false, 'signed for another chain')
+	// The text without the chain and launchpad lines (the old format) is refused too.
+	const old = u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(`Tokenator gas sponsorship\naddress: ${address}\ntimestamp: ${ts}`))))
+	assert.equal(verifySponsorSignature(good, old), false, 'the old, unbound text')
+	assert.equal(verifySponsorSignature({ ...good, chain: CHAIN.toUpperCase() as `0x${string}` }, signFor(good)), false, 'hex must be lowercase')
 })
 
 test('signatures verify wrapped and raw, for sr25519 and ed25519', async () => {
@@ -170,19 +198,19 @@ test('signatures verify wrapped and raw, for sr25519 and ed25519', async () => {
 		const pair = new Keyring({ type }).addFromUri('//Alice')
 		const other = new Keyring({ type }).addFromUri('//Bob')
 		const address = u8aToHex(pair.publicKey)
-		const message = stringToU8a(sponsorMessage(address, ts))
+		const message = stringToU8a(sponsorMessage(req(address, ts)))
 		// What a wallet's signRaw({ type: 'bytes' }) signs, and what a bare keyring signs.
 		const wrapped = u8aToHex(pair.sign(u8aWrapBytes(message)))
 		const raw = u8aToHex(pair.sign(message))
-		assert.equal(verifySponsorSignature(address, ts, wrapped), true, `${type} wrapped`)
-		assert.equal(verifySponsorSignature(address, ts, raw), true, `${type} raw`)
-		assert.equal(verifySponsorSignature(address, ts + 1, wrapped), false, 'another timestamp')
-		assert.equal(verifySponsorSignature(u8aToHex(other.publicKey), ts, wrapped), false, 'another address')
-		assert.equal(verifySponsorSignature(address, ts, u8aToHex(other.sign(u8aWrapBytes(message)))), false, 'another signer')
+		assert.equal(verifySponsorSignature(req(address, ts), wrapped), true, `${type} wrapped`)
+		assert.equal(verifySponsorSignature(req(address, ts), raw), true, `${type} raw`)
+		assert.equal(verifySponsorSignature(req(address, ts + 1), wrapped), false, 'another timestamp')
+		assert.equal(verifySponsorSignature(req(u8aToHex(other.publicKey), ts), wrapped), false, 'another address')
+		assert.equal(verifySponsorSignature(req(address, ts), u8aToHex(other.sign(u8aWrapBytes(message)))), false, 'another signer')
 	}
 	const address = u8aToHex(new Keyring({ type: 'sr25519' }).addFromUri('//Alice').publicKey)
 	for (const junk of [undefined, null, 42, '', '0x', '0x1234', 'zz'.repeat(64), `0x${'00'.repeat(64)}`, `0x${'0'.repeat(129)}`]) {
-		assert.equal(verifySponsorSignature(address, ts, junk), false, String(junk))
+		assert.equal(verifySponsorSignature(req(address, ts), junk), false, String(junk))
 	}
 })
 
@@ -195,9 +223,9 @@ test('signatures carrying the MultiSignature type byte verify for their own sche
 	] as const) {
 		const pair = new Keyring({ type }).addFromUri('//Alice')
 		const address = u8aToHex(pair.publicKey)
-		const sig = u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(sponsorMessage(address, ts))))).slice(2)
-		assert.equal(verifySponsorSignature(address, ts, `0x${prefix}${sig}`), true, `${type} with its type byte`)
-		assert.equal(verifySponsorSignature(address, ts, `0x${wrong}${sig}`), false, `${type} under the other type byte`)
+		const sig = u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(sponsorMessage(req(address, ts)))))).slice(2)
+		assert.equal(verifySponsorSignature(req(address, ts), `0x${prefix}${sig}`), true, `${type} with its type byte`)
+		assert.equal(verifySponsorSignature(req(address, ts), `0x${wrong}${sig}`), false, `${type} under the other type byte`)
 	}
 })
 
@@ -207,14 +235,14 @@ test('ECDSA signatures are refused, so junk cannot trigger public-key recovery (
 	const pair = new Keyring({ type: 'ecdsa' }).addFromUri('//Alice')
 	// What `signatureVerify` would accept for an ECDSA key: its blake2 account id as the address.
 	const address = u8aToHex(blake2AsU8a(pair.publicKey))
-	const message = u8aWrapBytes(stringToU8a(sponsorMessage(address, ts)))
+	const message = u8aWrapBytes(stringToU8a(sponsorMessage(req(address, ts))))
 	const sig = u8aToHex(pair.sign(message))
 	assert.equal(signatureVerify(message, sig, address).isValid, true, 'the library itself accepts it')
-	assert.equal(verifySponsorSignature(address, ts, sig), false, '65-byte ECDSA')
-	assert.equal(verifySponsorSignature(address, ts, `0x02${sig.slice(2)}`), false, 'ECDSA with its type byte')
+	assert.equal(verifySponsorSignature(req(address, ts), sig), false, '65-byte ECDSA')
+	assert.equal(verifySponsorSignature(req(address, ts), `0x02${sig.slice(2)}`), false, 'ECDSA with its type byte')
 	// Junk of the ECDSA length is rejected before any cryptography.
 	const started = performance.now()
-	for (let i = 0; i < 200; i++) verifySponsorSignature(address, ts, `0x${'ab'.repeat(65)}`)
+	for (let i = 0; i < 200; i++) verifySponsorSignature(req(address, ts), `0x${'ab'.repeat(65)}`)
 	assert.ok(performance.now() - started < 200, '200 junk 65-byte signatures are cheap to refuse')
 })
 

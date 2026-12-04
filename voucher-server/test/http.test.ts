@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 import { ReplayGuard } from '../src/auth.ts'
 import { SlidingCap } from '../src/rate-limit.ts'
-import { ALLOWED, CountingCap, post, serve, signedRequest, voucherRoute } from './helpers.ts'
+import { ALLOWED, CountingCap, GENESIS, LAUNCHPAD, post, serve, signedRequest, voucherRoute } from './helpers.ts'
 
 const health = () => ({ status: 200, body: { ok: true, issuer: `0x${'22'.repeat(32)}` } })
 
@@ -125,6 +125,23 @@ test('a replayed request is 409 and a second request from the same wallet is 429
 		const again = await post(app.url, w.sign(Date.now() + 1), '198.51.100.32')
 		assert.equal(again.status, 429)
 		assert.match(((await again.json()) as { error: string }).error, /per wallet/)
+	} finally {
+		await app.close()
+	}
+})
+
+test('requests signed for another deployment are refused (P4A-03)', async () => {
+	const app = await serve({ origins: [ALLOWED], health, voucher: voucherRoute({ proxyHops: 1 }) })
+	try {
+		const staging = await signedRequest(Date.now(), GENESIS, `0x${'2b'.repeat(32)}`)
+		assert.equal((await post(app.url, staging.body, '198.51.100.40')).status, 401, 'signed for another launchpad')
+		const named = await post(app.url, { ...staging.body, launchpad: `0x${'2b'.repeat(32)}` }, '198.51.100.40')
+		assert.equal(named.status, 400, 'a client that names the wrong launchpad is told which one is served')
+		assert.equal(((await named.json()) as { launchpad: string }).launchpad, LAUNCHPAD)
+		const otherChain = await signedRequest(Date.now(), `0x${'52'.repeat(32)}`)
+		assert.equal((await post(app.url, otherChain.body, '198.51.100.41')).status, 401, 'signed for another chain')
+		const good = await signedRequest()
+		assert.equal((await post(app.url, { ...good.body, chain: GENESIS, launchpad: LAUNCHPAD }, '198.51.100.42')).status, 200)
 	} finally {
 		await app.close()
 	}
