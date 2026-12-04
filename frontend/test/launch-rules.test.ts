@@ -16,7 +16,7 @@ import {
 	symbolOk,
 	symbolReserved,
 } from '@/lib/curve/launch-rules'
-import { createCurveTokenSchema } from '@/components/sections/tokens/create-token/schema'
+import { createCurveTokenSchema, createTokenSchema } from '@/components/sections/tokens/create-token/schema'
 import { CONTRACT_ERRORS, explainContractError } from '@/lib/curve/errors'
 
 // The vectors of contracts/launchpad/launchpad/tests/audit_2026_12_03.rs (contract c5a4b21).
@@ -134,6 +134,29 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 		expect(form({ description: 'zero​width' })).toBe(false)
 		expect(form({ external_links: { website: 'https://tokenator.club@evil.example/x', telegram: '', twitter: '', discord: '', tokenomics: '' } })).toBe(false)
 		expect(form({ external_links: { website: '', telegram: '@tokenator_fan', twitter: '@fan', discord: '', tokenomics: '' } })).toBe(true)
+	})
+
+	it('the Classic form applies the same name and symbol rules, which the new Classic factory enforces (P3-11)', () => {
+		const classic = (over: Record<string, unknown>) =>
+			createTokenSchema.safeParse({
+				name: 'Fresh Name',
+				symbol: 'FRSH',
+				decimals: 12,
+				description: 'A token',
+				image: { size: 10, type: 'image/png' },
+				external_links: { website: '', telegram: '', twitter: '', discord: '', tokenomics: '' },
+				initial_supply: 1000,
+				max_supply: 2000,
+				...over,
+			}).success
+		expect(classic({})).toBe(true)
+		for (const name of ['Wrapped Vara', 'Vara', 'Gear Foundation Fan', '9ear', 'Tokenator Fans', ' Leading space', '=1+1', 'Café', 'x'.repeat(65)])
+			expect(classic({ name }), name).toBe(false)
+		for (const symbol of ['USDT', 'WETH', 'S0L', 'A B', 'SEVENTEENCHARSXXX', ''])
+			expect(classic({ symbol }), symbol).toBe(false)
+		// What the shared rules allow is allowed for Classic too (it used to refuse digits and punctuation).
+		for (const name of ['Pepe 2', "Rock 'n' Roll!", 'A', 'Solar Cat']) expect(classic({ name }), name).toBe(true)
+		expect(classic({ symbol: 'P2' })).toBe(true)
 	})
 
 	it('maps every rule error to readable text, and the launch hook checks before signing', async () => {

@@ -59,19 +59,26 @@ const twitterLinkSchema = z
 	.union([twitterUrl, twitterUsername, z.literal('')])
 	.superRefine(handleUnionError)
 
+/**
+ * Name and symbol rules of both launch modes: the launchpad's and the new Classic factory's
+ * (contracts/launchpad/names via src/lib/curve/launch-rules.ts), so neither refuses a name the
+ * form let through (M-07, P3-11). The old Classic factory accepts these too.
+ */
+const nameSymbolFields = {
+	name: z
+		.string()
+		.refine(nameOk, { message: 'Use 1-64 Latin letters, digits, spaces and . , \' & ! ? -, starting with a letter or digit' })
+		.refine((v) => !nameReserved(v), { message: 'This name is reserved: it matches a platform, chain or well-known asset' }),
+	symbol: z
+		.string()
+		.refine(symbolOk, { message: 'Use 1-16 Latin letters or digits' })
+		.refine((v) => !symbolReserved(v), { message: 'This symbol is reserved: it matches a platform, chain or well-known asset' }),
+}
+
 /** Field rules shared by both launch modes; cross-field checks live on each mode's schema. */
 const tokenFields = z
 	.object({
-		name: z
-			.string()
-			.regex(/^([A-Za-z ]+)$/, { message: 'Only Latin letters are allowed' })
-			.min(2, { message: 'Name must be at least 2 characters' })
-			.max(10, { message: 'Name must be no more than 10 characters' }),
-		symbol: z
-			.string()
-			.regex(/^[A-Za-z]+$/, { message: 'Only Latin letters are allowed' })
-			.min(2, { message: 'Symbol must be at least 2 characters long' })
-			.max(8, { message: 'Symbol must be no more than 8 characters long' }),
+		...nameSymbolFields,
 		decimals: z.nullable(
 			z
 				.number()
@@ -201,14 +208,7 @@ const launchpadLink = (value: string, ctx: z.core.$RefinementCtx<string>) => {
 }
 
 const curveFields = {
-	name: z
-		.string()
-		.refine(nameOk, { message: 'Use 1-64 Latin letters, digits, spaces and . , \' & ! ? -, starting with a letter or digit' })
-		.refine((v) => !nameReserved(v), { message: 'This name is reserved: it matches a platform, chain or well-known asset' }),
-	symbol: z
-		.string()
-		.refine(symbolOk, { message: 'Use 1-16 Latin letters or digits' })
-		.refine((v) => !symbolReserved(v), { message: 'This symbol is reserved: it matches a platform, chain or well-known asset' }),
+	...nameSymbolFields,
 	description: z
 		.string()
 		.min(2, { message: 'Description must be at least 2 characters long' })
