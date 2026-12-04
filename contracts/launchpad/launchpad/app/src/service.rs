@@ -1626,9 +1626,9 @@ impl<'a> LaunchpadService<'a> {
 
     /// Names the next admin. Nothing changes until that account calls `accept_admin`, so a
     /// mistyped address cannot lock the admin out.
-    #[export]
     /// Nominating the zero address is refused; nominating the current admin clears a pending
     /// nomination (P2C-16).
+    #[export]
     pub fn set_admin(&mut self, admin: ActorId) {
         ensure_no_value();
         self.ensure_admin();
