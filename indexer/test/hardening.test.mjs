@@ -114,14 +114,15 @@ test('handlers sanitize even an event that did not come through the parser', asy
   await silent(() => s.batch(async (svc) => {
     await lp.handle({ ...launched, name: 'x\u0000'.repeat(200), symbol: 'S\u0000YM', description: 'd'.repeat(9000), image: 'i'.repeat(9000) }, info(1, LP), svc)
     await lp.handle({ type: 'GraduationFailed', token: TOKEN, step: 'AddLiquidity', reason: 'r\u0000'.repeat(5000), retryable: true }, info(2, LP), svc)
-    await new MemeCreatedHandler().handle({ type: 'MemeCreated', address: PAIR, memeId: '7', config: { name: 'M\u0000', symbol: 'M', decimals: 12, description: 'x\u0007', initialSupply: 5n, maxSupply: 5n, admin: A, initialCapacity: 5n, image: 'u\u0000', twitter: null, telegram: 't‮', discord: undefined, website: 'w'.repeat(999), tokenomics: null } }, info(3, FACTORY), svc)
+    await new MemeCreatedHandler().handle({ type: 'MemeCreated', address: PAIR, memeId: '7', config: { name: 'M\u0000', symbol: 'M', decimals: 12, description: 'x\u0007', initialSupply: 5n, maxSupply: 5n, admin: A, initialCapacity: 5n, image: 'ipfs://u\u0000', twitter: null, telegram: 'https://t.me/t‮', discord: undefined, website: 'https://w/' + 'w'.repeat(999), tokenomics: 'javascript:alert(1)' } }, info(3, FACTORY), svc)
   }))
   const c = await coinOf(s)
-  assert.equal(c.name.length, 64); assert.equal(c.symbol, 'SYM'); assert.equal(c.description.length, 500); assert.equal(c.image.length, 256)
+  // an over-long link is dropped, not cut into another link
+  assert.equal(c.name.length, 64); assert.equal(c.symbol, 'SYM'); assert.equal(c.description.length, 500); assert.equal(c.image, '')
   const l = await s.store.findOne(CurveLaunch, { where: { id: TOKEN } })
   assert.equal(l.failReason.length, 500); assert.equal(l.status, 'FAILED')
   const m = await s.store.findOne(Coin, { where: { id: PAIR } })
-  assert.deepEqual([m.name, m.description, m.image, m.twitter, m.telegram, m.discord, m.website.length], ['M', 'x', 'u', null, 't', null, 256])
+  assert.deepEqual([m.name, m.description, m.image, m.twitter, m.telegram, m.discord, m.website, m.tokenomics], ['M', 'x', 'ipfs://u', null, 'https://t.me/t', null, null, null])
 })
 
 test('graduation: the new step names are stored as they come; removed and unknown events are ignored', async () => {

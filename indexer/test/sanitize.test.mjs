@@ -29,7 +29,8 @@ test('line breaks drop out of single-line fields and become spaces in text', () 
 test('lengths are capped in characters', () => {
   assert.equal(sanitizeName('n'.repeat(1000)).length, 64)
   assert.equal(sanitizeSymbol('S'.repeat(1000)).length, 16)
-  assert.equal(sanitizeUrl('https://x/' + 'a'.repeat(1000)).length, 256)
+  assert.equal(sanitizeUrl('https://x/' + 'a'.repeat(246)).length, 256)
+  assert.equal(sanitizeUrl('https://x/' + 'a'.repeat(247)), '') // a cut link would point elsewhere
   const d = sanitizeDescription('d'.repeat(5000))
   assert.equal(d.length, 500)
   assert.ok(d.endsWith('…'))
@@ -49,6 +50,7 @@ test('odd inputs never throw', () => {
   assert.equal(sanitizeOptionalUrl(null), null)
   assert.equal(sanitizeOptionalUrl(undefined), null)
   assert.equal(sanitizeOptionalUrl('https://a\u0000.b'), 'https://a.b')
+  assert.equal(sanitizeOptionalUrl(''), null)
   assert.equal(cleanText('\uD83D', 10), '�')
   assert.equal(cleanText('x', 0), '')
 })
@@ -70,4 +72,42 @@ test('raw JSON: bigints, stripped strings, valid JSON within the cap', () => {
   assert.ok(nasty.length <= MAX_RAW_JSON_LENGTH)
   assert.equal(JSON.parse(nasty).truncated, true)
   assert.equal(toRawJson(undefined), 'null')
+})
+
+test('invisible and format characters, separators and fillers are stripped (P4B-05)', () => {
+  const invisible = [
+    '\u200B', '\u200C', '\u200D', '\u200E', '\u200F', '\u061C', '\u2060', '\u2061', '\u2062', '\u2063', '\u2064',
+    '\uFEFF', '\u00AD', '\u180E', '\uFFF9', '\uFFFA', '\uFFFB', '\u2028', '\u2029', '\u115F', '\u1160', '\u3164',
+    '\uFFA0', '\u2800', '\u034F', '\u{E0001}', '\u{E0041}', '\u{E007F}',
+  ]
+  for (const c of invisible) assert.equal(sanitizeName(`Do${c}ge`), 'Doge', `U+${c.codePointAt(0).toString(16)}`)
+  // a name made only of invisible characters is empty, so it cannot pass for another
+  assert.equal(sanitizeName(invisible.join('')), '')
+  assert.equal(sanitizeSymbol('\u3164\u3164'), '')
+  // line and paragraph separators break words in text, like a newline
+  assert.equal(sanitizeDescription('one\u2028two\u2029three'), 'one two three')
+  // odd spaces become one plain space
+  assert.equal(sanitizeName('Doge\u00A0\u2003\u3000Coin'), 'Doge Coin')
+  assert.equal(sanitizeName('  Doge   Coin  '), 'Doge Coin')
+  // canonically equal spellings are stored the same way
+  assert.equal(sanitizeName('Doge\u0301'), sanitizeName('Dog\u00E9'))
+})
+
+test('stacked combining marks are capped; ordinary accents and scripts survive (P4B-05)', () => {
+  const zalgo = 'Z' + '\u0336\u0335\u0334\u0337\u0338\u0321\u0322\u0327\u0328\u031B'.repeat(10) + 'algo'
+  const out = sanitizeName(zalgo)
+  assert.equal(out, 'Z\u0336\u0335\u0334\u0337algo')
+  assert.equal(stripForbidden('a' + '\u0301'.repeat(50)), 'a' + '\u0301'.repeat(4))
+  for (const ok of ['Tiếng Việt', 'ภาษาไทย', 'हिन्दी', 'שָׁלוֹם', 'العربية', 'Dogé 犬 🐕', '❤\uFE0F']) assert.equal(sanitizeName(ok), ok.normalize('NFC'))
+})
+
+test('links: only https:// and ipfs:// are kept (P4B-05)', () => {
+  for (const ok of ['https://tokenator.club/x?y=1', 'ipfs://QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG', 'HTTPS://X.COM/a', 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'])
+    assert.equal(sanitizeUrl(ok), ok)
+  for (const bad of ['javascript:alert(1)', 'JaVaScRiPt:alert(1)', 'data:text/html,<script>alert(1)</script>', 'http://x.com', 'ftp://x', '//x.com', 'x.com', 'https://', 'https:// x.com', 'vbscript:x', 'ipfs:/x', ' javascript:alert(1)'])
+    assert.equal(sanitizeUrl(bad), '', bad)
+  assert.equal(sanitizeOptionalUrl('javascript:alert(1)'), null)
+  // characters hidden inside a scheme are stripped first, then the scheme is checked
+  assert.equal(sanitizeUrl('java\u200Bscript:alert(1)'), '')
+  assert.equal(sanitizeUrl('ht\u200Btps://x.com'), 'https://x.com')
 })
