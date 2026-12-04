@@ -22,6 +22,7 @@ import { Express } from 'express';
 import { Observable, throwError } from 'rxjs';
 import { catchError, finalize } from 'rxjs/operators';
 import { clientKey } from './client-key';
+import { inspectImage } from './image-check';
 import { OriginPolicy } from './origin';
 import { contentName, PinataService } from './pinata.service';
 import { TurnstileService, TURNSTILE_TOKEN_MAX } from './turnstile';
@@ -51,33 +52,8 @@ export function reject(
   return new HttpException({ statusCode: status, code, message }, status);
 }
 
-/**
- * Identifies the real image type from its first bytes. The client's Content-Type is not trusted:
- * an HTML or SVG file labelled image/png would otherwise be pinned and served from our gateway.
- */
-export function sniffImage(buf: Buffer): string | undefined {
-  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)
-    return 'image/jpeg';
-  if (
-    buf.length >= 8 &&
-    buf
-      .subarray(0, 8)
-      .equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
-  )
-    return 'image/png';
-  if (
-    buf.length >= 6 &&
-    ['GIF87a', 'GIF89a'].includes(buf.subarray(0, 6).toString('ascii'))
-  )
-    return 'image/gif';
-  if (
-    buf.length >= 12 &&
-    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
-    buf.subarray(8, 12).toString('ascii') === 'WEBP'
-  )
-    return 'image/webp';
-  return undefined;
-}
+// The image check lives in image-check.ts; re-exported for callers of the old name.
+export { sniffImage } from './image-check';
 
 /** Throws the answer for a daily-budget refusal; returns for `ok`. */
 export function dailyRefusal(verdict: DailyVerdict): void {
@@ -303,12 +279,18 @@ export class FileController {
     if (!files?.length) {
       throw new BadRequestException('no file');
     }
+    const types: string[] = [];
     for (const file of files) {
       if (!file.size || !file.buffer?.length)
         throw new BadRequestException('empty file');
-      if (sniffImage(file.buffer) === undefined) {
-        throw new BadRequestException('only jpeg, png, webp or gif images');
+      // The whole file is checked, not only its first bytes (see image-check.ts).
+      const check = inspectImage(file.buffer);
+      if (check.ok === false) {
+        throw new BadRequestException(
+          `only jpeg, png, webp or gif images (${check.reason})`,
+        );
       }
+      types.push(`${check.type} ${check.width}x${check.height}`);
     }
     if (this.turnstile.enabled) {
       const token = body?.turnstileToken;
@@ -357,9 +339,7 @@ export class FileController {
     // Every upload is logged with its source so a takedown request can be traced.
     this.logger.log(
       `upload from ${ip} (${key}): ${files
-        .map(
-          (f, i) => `${names[i]} ${sniffImage(f.buffer)} ${f.buffer.length}B`,
-        )
+        .map((f, i) => `${names[i]} ${types[i]} ${f.buffer.length}B`)
         .join(', ')}`,
     );
     try {

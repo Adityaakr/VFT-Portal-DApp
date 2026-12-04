@@ -10,6 +10,7 @@ import {
   UploadGateInterceptor,
   UploadRateGuard,
 } from './file.controller';
+import { jpeg, png } from './__fixtures__/images';
 import { originAllowed } from './origin';
 import { contentName } from './pinata.service';
 import {
@@ -19,10 +20,8 @@ import {
   SlidingWindowLimiter,
 } from './upload-limits';
 
-const PNG = Buffer.concat([
-  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-  Buffer.alloc(92),
-]);
+// A real (tiny) PNG: the controller checks the whole file, not just the signature.
+const PNG = png(4, 4);
 const file = (buffer = PNG, originalname = 'evil\nname.png') =>
   ({ buffer, size: buffer.length, originalname, mimetype: 'image/png' }) as any;
 
@@ -228,6 +227,31 @@ describe('upload limits in the controller', () => {
     expect(limits.daily.usage()).toEqual({ count: 0, bytes: 0 });
     expect(logged.join('\n')).toContain('pin failed');
     expect(logged.join('\n')).not.toContain('SECRET-KEY');
+  });
+
+  it('P4B-10: refuses an image polyglot before anything is counted or pinned', async () => {
+    const { controller, pinata, limits } = setup();
+    const req = { ip: '203.0.113.7' };
+    for (const buf of [
+      // Signature-only files that the old 3-12 byte sniff accepted.
+      Buffer.concat([
+        Buffer.from([0xff, 0xd8, 0xff]),
+        Buffer.from('<html><script>x</script>'),
+      ]),
+      Buffer.concat([PNG.subarray(0, 8), Buffer.alloc(92)]),
+      Buffer.concat([jpeg(), Buffer.from('<html>')]),
+      png(30000, 30000),
+    ]) {
+      const r = await rejection(controller.upload([file(buf)], {}, req));
+      expect(r.status).toBe(400);
+      expect((r.body as any).message).toMatch(
+        /^only jpeg, png, webp or gif images \(/,
+      );
+    }
+    expect(pinata.uploadFile).not.toHaveBeenCalled();
+    expect(limits.daily.usage()).toEqual({ count: 0, bytes: 0 });
+    await controller.upload([file(jpeg(64, 64))], {}, req);
+    expect(logged.join('\n')).toContain('image/jpeg 64x64');
   });
 
   it('passes only the bytes to Pinata and never the client file name', async () => {
