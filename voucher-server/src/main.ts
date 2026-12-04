@@ -174,6 +174,8 @@ async function main() {
 						issuer: u8aToHex(issuer.publicKey),
 						keeperTickAgeMs,
 						issuing: store.ok && !paused,
+						// Balance, whether it can pay for its next message, launches it tracks.
+						keeper: keeper.status(),
 					},
 				}
 			},

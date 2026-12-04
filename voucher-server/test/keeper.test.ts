@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import type { HexString } from '@gear-js/api'
 import type { KeyringPair } from '@polkadot/keyring/types'
 
-import { Keeper, type KeeperOptions, type KeeperTx, type LaunchView, decide, isTerminal } from '../src/keeper.ts'
+import { Keeper, type KeeperOptions, type KeeperTx, type LaunchView, SpendMeter, decide, isTerminal } from '../src/keeper.ts'
 import { DailyBudget } from '../src/rate-limit.ts'
 
 const tok = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as HexString
@@ -26,7 +26,7 @@ export const base: LaunchView = {
 
 type Call = { token: HexString; fn: string; options?: { nonce?: number; tip?: bigint }; gas?: bigint; sent: boolean }
 /** What a call does: a reply (`{ ok }` / `{ err }`), a thrown panic, or a transaction that never lands. */
-type Outcome = { ok?: unknown; err?: unknown } | { panic: string } | 'stall' | { estimatePanic: string }
+type Outcome = { ok?: unknown; err?: unknown } | { panic: string } | 'stall' | { estimatePanic: string } | { chainError: unknown }
 
 /** A launchpad with launches in memory; every read and every message is recorded. */
 class MockLaunchpad {
@@ -72,6 +72,7 @@ class MockLaunchpad {
 			signAndSend: async () => {
 				call.sent = true
 				if (outcome === 'stall') return new Promise<never>(() => {})
+				if (typeof outcome === 'object' && 'chainError' in outcome) throw outcome.chainError
 				return {
 					response: async () => {
 						if (typeof outcome === 'object' && 'panic' in outcome) throw new Error(`panicked with '${outcome.panic}'`)
@@ -311,4 +312,64 @@ test('Stuck and other states the keeper does not drive get no message (contract 
 	for (let head = 1000; head < 1003; head++) assert.deepEqual(await keeper.tick(head), [])
 	assert.equal(lp.calls.length, 0)
 	assert.equal(logs.filter((l) => l.includes('"SomethingNew"')).length, 1, 'an unknown state is logged once')
+})
+
+test('a retry does not lock KEEPER_MAX_GAS: the estimate grows with our failures instead (P4A-09)', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Graduating' })
+	lp.outcome = () => ({ err: { graduationFailed: { step: 'WrapVara', reason: 'x', retryable: true } } })
+	const { keeper } = keeperFor(lp)
+	for (let head = 1000; head < 1004; head++) {
+		await keeper.tick(head)
+		await keeper.idle()
+	}
+	const est = (lp.estimate * 3n) / 2n
+	assert.deepEqual(
+		lp.calls.map((c) => c.gas),
+		[est, est * 2n, est * 4n, est * 8n]
+	)
+	assert.ok(lp.calls.every((c) => c.gas! < 700_000_000_000n), 'never the 700e9 ceiling while estimates work')
+})
+
+test('a keeper that cannot pay says so in its status and an ALERT, and sends nothing (P4A-09)', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Ready' })
+	// 71 VARA used to be "too little" for any message (700e9 gas); now the real need decides.
+	const { keeper, alerts } = keeperFor(lp, {}, VARA / 2n)
+	await keeper.tick(1000)
+	await keeper.idle()
+	assert.equal(lp.calls.filter((c) => c.sent).length, 0)
+	assert.equal(keeper.status().canSend, false)
+	assert.equal(keeper.status().balance, String(VARA / 2n))
+	assert.match(alerts()[0], /holds 500000000000 planck .* needs \d+\. Top it up/)
+
+	const rich = keeperFor(lp, {}, 100n * VARA)
+	await rich.keeper.tick(1000)
+	await rich.keeper.idle()
+	assert.equal(rich.keeper.status().canSend, true)
+	assert.equal(lp.calls.filter((c) => c.sent).length, 1, 'a modest balance is enough for an estimated message')
+})
+
+test('chain errors are logged readably and a non-retryable failure is an ALERT (P4A-09)', async () => {
+	const lp = new MockLaunchpad()
+	const a = lp.add(1, { state: 'Ready' })
+	const b = lp.add(2, { state: 'Failed', step: 'BurnLp', fail_retryable: false, failed_since: 990, fail_reason: 'pair refused' })
+	lp.outcome = () => ({ chainError: { method: 'InsufficientBalance', name: 'InsufficientBalance', docs: 'Not enough balance' } })
+	const { keeper, logs, alerts } = keeperFor(lp)
+	await keeper.tick(1000)
+	await keeper.idle()
+	const line = logs.find((l) => l.includes(`graduate ${a} failed`))!
+	assert.match(line, /InsufficientBalance: Not enough balance/)
+	assert.ok(!logs.some((l) => l.includes('[object Object]')))
+	assert.ok(alerts().some((l) => l.includes(b) && l.includes('cannot be retried')), 'non-retryable failure alerted')
+})
+
+test('the spend meter charges drops, credits gas refunds, and ignores top-ups', () => {
+	const m = new SpendMeter(5)
+	assert.equal(m.observe(1000n), 0n, 'first reading')
+	assert.equal(m.observe(900n), 100n, 'gas locked: charged')
+	assert.equal(m.observe(990n), -90n, 'unused gas back: credited')
+	assert.equal(m.observe(5000n), -10n, 'a top-up is credited only up to the recent charges')
+	assert.equal(m.observe(6000n), 0n)
+	assert.equal(m.observe(5990n), 10n)
 })

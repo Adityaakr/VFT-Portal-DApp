@@ -2,7 +2,7 @@ import type { HexString } from '@gear-js/api'
 import type { KeyringPair } from '@polkadot/keyring/types'
 
 import type { DailyBudget } from './rate-limit.ts'
-import { withTimeout } from './util.ts'
+import { describeError, withTimeout } from './util.ts'
 
 export { withTimeout }
 
@@ -220,6 +220,44 @@ export type Dispatched = { token: HexString; action: Exclude<KeeperAction, 'none
 
 type Place = 'fresh' | 'hot' | 'cold' | 'terminal'
 
+/**
+ * Turns balance readings into spending. A drop is charged. A rise within `windowReadings` of
+ * charges is a gas refund (gas is locked when a message is sent and its unused part comes back
+ * when it ends), so it is credited back up to what was charged in that window; anything beyond
+ * is a top-up and is not credited.
+ */
+export class SpendMeter {
+	private last?: bigint
+	private recent: bigint[] = []
+
+	constructor(private readonly windowReadings = 20) {}
+
+	/** Planck to charge (positive) or to credit back (negative) for this reading. */
+	observe(balance: bigint): bigint {
+		const before = this.last
+		this.last = balance
+		if (before === undefined) return 0n
+		let delta = before - balance
+		if (delta > 0n) {
+			this.recent.push(delta)
+		} else if (delta < 0n) {
+			let credit = 0n
+			let rise = -delta
+			while (rise > 0n && this.recent.length) {
+				const take = this.recent[this.recent.length - 1] < rise ? this.recent[this.recent.length - 1] : rise
+				credit += take
+				rise -= take
+				this.recent[this.recent.length - 1] -= take
+				if (this.recent[this.recent.length - 1] === 0n) this.recent.pop()
+			}
+			delta = -credit
+			this.recent.push(0n)
+		} else this.recent.push(0n)
+		if (this.recent.length > this.windowReadings) this.recent.shift()
+		return delta
+	}
+}
+
 /** Runs `f` over `items` with at most `limit` calls in flight. */
 async function mapLimit<T, R>(items: T[], limit: number, f: (t: T) => Promise<R>): Promise<R[]> {
 	const out: R[] = new Array(items.length)
@@ -279,6 +317,11 @@ export class Keeper {
 	private readonly seenFailure = new Map<HexString, string>()
 	private readonly unknownStates = new Set<string>()
 	private balance?: bigint
+	/** Planck held back for messages in flight (their gas and tip), not yet seen leaving the balance. */
+	private reserved = 0n
+	/** Whether the last attempt to send could be paid for; false means the account needs a top-up. */
+	private canSend = true
+	private readonly meter = new SpendMeter()
 	private readonly o: Required<Omit<KeeperOptions, 'budget'>> & { budget: DailyBudget }
 
 	constructor(
@@ -415,7 +458,7 @@ export class Keeper {
 					(i) => i as LaunchView | null,
 					(e) => {
 						// One unreadable launch must not hide the others.
-						this.log(`[keeper] cannot read ${t}: ${String(e)}`)
+						this.log(`[keeper] cannot read ${t}: ${describeError(e)}`)
 						return undefined
 					}
 				)
@@ -431,6 +474,12 @@ export class Keeper {
 				this.classify(token, info)
 				this.checkFailure(token, info)
 				let action = decide(info, this.lastHead)
+				if (info.state === 'Failed' && !info.fail_retryable && action === 'none') {
+					this.alert(
+						`stopped:${token}`,
+						`graduation of ${token} failed at ${info.step} and cannot be retried (${info.fail_reason ?? '?'}); it needs an operator`
+					)
+				}
 				// An unwind the contract keeps refusing must not park a launch that can still graduate.
 				if (action === 'unwind' && info.fail_retryable && !this.backoff.ready(`${token}:unwind`)) action = 'graduate'
 				if (action === 'none' || this.inflight.has(token)) continue
@@ -452,11 +501,12 @@ export class Keeper {
 		}
 	}
 
-	/** Charges the budget with what the account really lost since the last pass. */
+	/** Charges the budget with what the account really spent since the last pass (net of refunds). */
 	private async refreshBalance() {
-		const before = this.balance
 		this.balance = await this.read(this.chain.balance(), 'keeper balance')
-		if (before !== undefined && before > this.balance) this.o.budget.spend(before - this.balance)
+		const spent = this.meter.observe(this.balance)
+		if (spent > 0n) this.o.budget.spend(spent)
+		else if (spent < 0n) this.o.budget.refund(-spent)
 	}
 
 	/** Resolves when every message sent so far has its outcome. */
@@ -466,7 +516,7 @@ export class Keeper {
 
 	private dispatch(token: HexString, action: Exclude<KeeperAction, 'none'>) {
 		const job = this.send(token, action)
-			.catch((e) => this.log(`[keeper] ${action} ${token} crashed: ${String(e)}`))
+			.catch((e) => this.log(`[keeper] ${action} ${token} crashed: ${describeError(e)}`))
 			.finally(() => this.inflight.delete(token))
 		this.inflight.set(token, job)
 	}
@@ -490,28 +540,36 @@ export class Keeper {
 	private async send(token: HexString, action: Exclude<KeeperAction, 'none'>) {
 		const key = `${token}:${action}`
 		const name = FN[action]
-		const { maxGas, valuePerGas, keepAlivePlanck, budget } = this.o
-		// Spend guards: neither is the launch's fault, so neither counts as a failure.
-		if ((this.balance ?? 0n) < maxGas * valuePerGas + keepAlivePlanck) {
-			this.alert('balance', `keeper ${this.signer.address} holds ${this.balance} planck, too little to send; top it up`)
-			return
-		}
+		const { valuePerGas, keepAlivePlanck, budget } = this.o
 		const tip = this.tipFor(token)
 		const tx = this.svc.functions[name](token)
 		// nonce -1: the next nonce counting our transactions still in the pool, never a reused one.
 		tx.withAccount(this.signer, { nonce: -1, tip })
 		let gas: bigint
 		try {
-			gas = await this.gasFor(tx, name, this.backoff.failures(key) === 0)
+			gas = await this.gasFor(tx, name, this.backoff.failures(key))
 		} catch (e) {
 			if (e instanceof ContendedError) return this.contended(token, key, action, e.message)
 			throw e
 		}
+		// Spend guards: neither is the launch's fault, so neither counts as a failure.
 		const cost = gas * valuePerGas + tip
-		if (!budget.covers(cost)) {
+		const available = (this.balance ?? 0n) - this.reserved
+		if (available < cost + keepAlivePlanck) {
+			this.canSend = false
+			this.alert(
+				'balance',
+				`keeper ${this.signer.address} holds ${this.balance ?? '?'} planck (${this.reserved} held for messages in flight); ` +
+					`${action} ${token} needs ${cost + keepAlivePlanck}. Top it up: nothing is being sent`
+			)
+			return
+		}
+		if (!budget.covers(cost + this.reserved)) {
 			this.alert('budget', `daily keeper budget reached; not sending ${action} ${token}`)
 			return
 		}
+		this.canSend = true
+		this.reserved += cost
 		const sentAt = this.lastHead
 		try {
 			tx.withGas(gas)
@@ -524,33 +582,44 @@ export class Keeper {
 			this.streak.delete(token)
 			this.log(`[keeper] ${action} ${token} -> ${JSON.stringify(result)}`)
 		} catch (e) {
-			const message = String(e)
+			// Chain errors arrive as objects; log their name and docs, not "[object Object]" (P4A-09).
+			const message = describeError(e)
 			if (isContention(message)) return this.contended(token, key, action, message)
 			// Our own message failed the step (it may have stamped `failed_since`).
-			if (e instanceof ReplyError) this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
+			if (e instanceof ReplyError) {
+				this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
+				const failed = (e.err as { graduationFailed?: { retryable?: boolean; step?: unknown; reason?: unknown } })
+					?.graduationFailed
+				if (failed && failed.retryable === false) {
+					this.alert(`stopped:${token}`, `graduation of ${token} failed at ${String(failed.step)} and cannot be retried (${String(failed.reason)}); it needs an operator`)
+				}
+			}
 			this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
 			this.backoff.failed(key)
-			this.log(`[keeper] ${action} ${token} failed: ${message}`)
+			this.log(`[keeper] ${action} ${token} failed (gas ${gas}, tip ${tip}): ${message}`)
 			if (this.backoff.alerting(key)) {
 				this.alert(key, `${action} ${token} failed ${this.backoff.failures(key)} times; retrying hourly, needs an operator`)
 			}
+		} finally {
+			this.reserved -= cost
 		}
 	}
 
 	/**
-	 * Gas for one message: the node's estimate plus half, never above the ceiling. The ceiling
-	 * itself is used when estimation fails and on every retry, so a low estimate cannot keep
-	 * starving a step (a starved step counts as a failure towards the unwind timeout).
+	 * Gas for one message: the node's estimate plus half, doubled for each failure of ours in a
+	 * row (a step a low estimate starved gets more next time), never above the ceiling. The
+	 * ceiling itself is used only when the estimate fails, so a retry no longer locks
+	 * KEEPER_MAX_GAS (70 VARA at mainnet prices) every time (P4A-09).
 	 */
-	private async gasFor(tx: KeeperTx, what: string, estimate: boolean): Promise<bigint> {
+	private async gasFor(tx: KeeperTx, what: string, failures: number): Promise<bigint> {
 		const { maxGas } = this.o
-		if (!estimate) return maxGas
 		try {
 			await withTimeout(tx.calculateGas(), READ_MS, `${what} gas estimate`)
-			const gas = (BigInt(tx.gasInfo!.min_limit.toString()) * 3n) / 2n
+			const gas = ((BigInt(tx.gasInfo!.min_limit.toString()) * 3n) / 2n) << BigInt(Math.min(failures, 8))
 			return gas < maxGas ? gas : maxGas
 		} catch (e) {
-			if (isContention(String(e))) throw new ContendedError(String(e))
+			const message = describeError(e)
+			if (isContention(message)) throw new ContendedError(message)
 			return maxGas
 		}
 	}
@@ -561,6 +630,8 @@ export class Keeper {
 		return {
 			address: this.signer.address,
 			balance: this.balance?.toString() ?? null,
+			// False when the last message could not be paid for: the keeper is idle until topped up.
+			canSend: this.canSend,
 			inFlight: this.inflight.size,
 			launches: { driving: count('hot'), trading: count('cold'), new: count('fresh'), finished: count('terminal') },
 		}
