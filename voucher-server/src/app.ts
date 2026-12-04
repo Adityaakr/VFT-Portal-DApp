@@ -3,6 +3,7 @@ import { decodeAddress } from '@polkadot/util-crypto'
 
 import { ReplayGuard, SIGNATURE_WINDOW_MS, verifySponsorSignature } from './auth.ts'
 import { IssueLimiter, SlidingCap, clientIp, ipBucket, normaliseAddress, proxyWarning } from './rate-limit.ts'
+import { type LaunchFeeCheck, formatVara } from './launch-fee.ts'
 import { TURNSTILE_TOKEN_MAX, type TurnstileGate } from './turnstile.ts'
 
 /** Requests allowed to wait for the issuer at once; each can take a block or more. */
@@ -87,6 +88,8 @@ export type VoucherRoute = {
 	verifications: SlidingCap
 	/** Cloudflare Turnstile (M-20): checked last, right before issuing (see turnstile.ts). */
 	turnstile: TurnstileGate
+	/** Whether the wallet can pay the launch fee a voucher cannot carry (M-05, see launch-fee.ts). */
+	launchFee: (spender: `0x${string}`) => Promise<LaunchFeeCheck>
 	/** Requests waiting for the issuer right now. */
 	queued: () => number
 	/** Issues one voucher to `spender` (re-checks the wallet limit inside the issuer's queue). */
@@ -194,6 +197,29 @@ export function createHandler(deps: AppDeps) {
 			const request = { chain: v.genesis, launchpad: v.launchpad, address: spender, timestamp: timestamp as number }
 			if (!verifySponsorSignature(request, body.signature)) {
 				throw new HttpError(401, 'invalid signature')
+			}
+			// A voucher pays gas, never value: a wallet that cannot pay the launch fee would only get
+			// a failing Launch (M-05). After the signature, so only signed requests cost a balance
+			// read; before Turnstile and before any limit is taken, so the refusal uses up nothing.
+			let funds: LaunchFeeCheck
+			try {
+				funds = await v.launchFee(spender)
+			} catch (e) {
+				v.error('[voucher] cannot check the launch fee', e)
+				throw new HttpError(503, 'cannot check the launch fee right now, try again shortly', { code: 'LAUNCH_FEE_UNKNOWN' })
+			}
+			if (!funds.ok) {
+				throw new HttpError(
+					402,
+					`this wallet needs ${formatVara(funds.required)} VARA (the ${formatVara(funds.fee)} VARA launch fee plus the ` +
+						'existential deposit) to launch: a sponsored launch covers gas only',
+					{
+						code: 'LAUNCH_FEE_UNFUNDED',
+						launchFee: funds.fee.toString(),
+						required: funds.required.toString(),
+						balance: funds.balance.toString(),
+					}
+				)
 			}
 			// Last check before issuing: a request reaches Cloudflare only with a valid signature,
 			// unreplayed, from a wallet and a network under their limits, so it cannot be used to

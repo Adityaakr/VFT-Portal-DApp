@@ -16,6 +16,7 @@ import { isDevChain, isDevSeed, loadConfig } from './config.ts'
 import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
 import { Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
+import { LaunchFeeGate, launchFeeFromConfig } from './launch-fee.ts'
 import { turnstileGate } from './turnstile.ts'
 import { WVARA_IDL, WvaraMonitor, type WvaraRoleQueries, wvaraFromConfig } from './wvara.ts'
 
@@ -228,6 +229,12 @@ async function main() {
 
 		// Production without TURNSTILE_SECRET: issuing off and an ERROR now; the keeper is unaffected.
 		const turnstile = turnstileGate(cfg)
+		// The wallet itself pays the launch fee; the voucher only pays gas (M-05).
+		const launchFee = new LaunchFeeGate({
+			readFee: async () => launchFeeFromConfig(await read(launchpad.Config().call(), 'Config')),
+			balanceOf: async (address) => (await read(api.balance.findOut(address), 'wallet balance')).toBigInt(),
+			existentialDeposit: api.existentialDeposit.toBigInt(),
+		})
 
 		const route: VoucherRoute = {
 			genesis,
@@ -243,6 +250,7 @@ async function main() {
 			attempts,
 			verifications,
 			turnstile,
+			launchFee: (spender) => launchFee.check(spender),
 			queued: () => issuerService.queued,
 			issue: (spender) => issuerService.issue(spender),
 			ipTag,

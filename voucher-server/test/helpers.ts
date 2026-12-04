@@ -41,6 +41,7 @@ export function voucherRoute(over: Partial<VoucherRoute> = {}): VoucherRoute {
 		attempts: new SlidingCap(60_000, 1000),
 		verifications: new CountingCap(1000, 1000),
 		turnstile: { mode: 'off' },
+		launchFee: async () => ({ ok: true, fee: 0n }),
 		queued: () => 0,
 		// Like the issuer: the wallet's slot is taken once its voucher is issued.
 		issue: async (spender) => {
