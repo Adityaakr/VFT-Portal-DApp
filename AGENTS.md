@@ -25,8 +25,9 @@ is Classic only.
 - **Tested in the simulator and on one dev node.** The contract suite (gtest) and the service
   unit tests pass. On 2026-12-04 the full local run below passed on a Gear **2.1.1** dev node (the
   mainnet runtime): `deploy:local`, `smoke`, `gasless` with the voucher server and keeper, and a
-  graduation resumed after 60 underfunded calls. **Not** run on a node: the browser flows and
-  the indexer. The Docker images were not built.
+  graduation resumed after 60 underfunded calls. The gtests also pass against the mainnet
+  RivrDEX and wVARA binaries (`TOKENATOR_MAINNET_WASM=1`, M-14). **Not** run on a node: the
+  browser flows and the indexer. The Docker images were not built.
 - **One external audit, of the code before its fixes.** An external audit reviewed commit
   `d00963e` on 2026-12-03. `docs/audit-2026-12-03-fixes.md` lists every finding, its fix, the
   owners' decision of 2026-12-04 where there was one, and the test for it; the fixes themselves
@@ -100,6 +101,10 @@ Invariants that must always hold:
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
 cargo test --release                    # expect 92 tests, 0 failed
+# Same suite against the code that runs on Vara mainnet (RivrDEX factory and pair, wVARA).
+# Read-only fetch, no key: writes tests-wasm/mainnet_*.wasm after checking the code ids.
+pnpm -C ../../devnet install && pnpm -C ../../devnet fetch:mainnet-wasm
+TOKENATOR_MAINNET_WASM=1 cargo test --release   # expect the same count, 0 failed
 cargo clippy --release --all-targets    # expect no warnings
 ./scripts/wasm-hashes.sh --check        # needs binaryen 132 (wasm-opt); wasm matches wasm-hashes.txt
 
@@ -242,6 +247,10 @@ Turnstile.
   `scripts/wasm-hashes.sh`.
 - `frontend/src/lib/sails/vft.idl` and `indexer/assets/coin.idl` are the Classic token
   interface. Do not overwrite them with the curve token's.
+- A test that needs a wVARA or RivrDEX capability must pass both ways (`TOKENATOR_MAINNET_WASM`
+  unset and `=1`). Mainnet wVARA has one admin, minter, burner and pauser (`VftAdmin`), no
+  `AccessControl` and no `Test` service; use `Harness::set_wvara_paused` and
+  `Harness::force_wvara_balance`.
 - Never panic after an `await` in the launchpad: state changes before the await are kept and a
   trap leaves locks set. Return an error instead; `on_trap` hooks only release locks.
 - Keep the launchpad address in environment variables, never in code. Never commit seeds,
