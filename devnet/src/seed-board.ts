@@ -32,6 +32,7 @@ async function main() {
 	const d = readDeployed()
 	const { api, parser } = await connect()
 	const L = (await loadSails(api, parser, 'launchpad.idl', d.launchpad)).services.Launchpad
+	const launchFee = BigInt(((await L.queries.Config().call()) as any).launch_fee_vara)
 	const vftFor = async (token: HexString) => (await loadSails(api, parser, 'tokenator_vft.idl', token)).services.Vft
 
 	// 1. Traders, funded in one batch from //Alice.
@@ -64,7 +65,8 @@ async function main() {
 			discord: null,
 			tokenomics: null,
 		}
-		const res: any = await send(L.functions.Launch(meta, Array(32).fill(1), 0n), creator, vara(rand(2, 10)))
+		// The launch fee (M-05) plus a small first buy.
+		const res: any = await send(L.functions.Launch(meta, Array(32).fill(1), 0n), creator, launchFee + vara(rand(2, 10)))
 		if (!res.ok) {
 			console.log(`launch ${t.name} failed: ${JSON.stringify(res)}`)
 			continue

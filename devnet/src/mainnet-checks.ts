@@ -2,7 +2,8 @@
  * Pure checks for deploy-mainnet.ts, kept apart so they can be exercised without a chain.
  */
 import { createHash } from 'node:crypto'
-import { mnemonicValidate } from '@polkadot/util-crypto'
+import { createKeyMulti, decodeAddress, mnemonicValidate } from '@polkadot/util-crypto'
+import { u8aToHex } from '@polkadot/util'
 
 /** The public development phrase every Substrate node ships with: never a real key. */
 export const DEV_PHRASE = 'bottom drive obey lake curtain smoke basket hold race lonely fit walk'
@@ -72,6 +73,39 @@ export function wholeNumber(name: string, raw: string | undefined, fallback?: st
 	if (v === undefined) throw new Error(`set ${name}`)
 	if (!/^\d+$/.test(v)) throw new Error(`${name} must be a whole number, got "${v}"`)
 	return BigInt(v)
+}
+
+/** Signatories and threshold FINAL_ADMIN must be built from (audit 2026-12-03, M-22). */
+export const FINAL_ADMIN_SIGNATORIES = 3
+export const FINAL_ADMIN_THRESHOLD = 2
+
+/**
+ * Why `finalAdmin` (0x hex) is not the 2-of-3 multisig of `signatories` (SS58 or 0x hex), or
+ * undefined. The three signatories must be distinct and none may be the deployer (`deployer`,
+ * 0x hex) or a public dev account (`devAccounts`, 0x hex).
+ */
+export function multisigProblem(
+	finalAdmin: string,
+	signatories: string[],
+	deployer: string,
+	devAccounts: string[] = []
+): string | undefined {
+	let keys: string[]
+	try {
+		keys = signatories.map((s) => u8aToHex(decodeAddress(s.trim())))
+	} catch (e) {
+		return `FINAL_ADMIN_SIGNATORIES holds an invalid address (${String(e)})`
+	}
+	if (keys.length !== FINAL_ADMIN_SIGNATORIES) return `FINAL_ADMIN_SIGNATORIES must list exactly ${FINAL_ADMIN_SIGNATORIES} addresses, got ${keys.length}`
+	if (new Set(keys).size !== keys.length) return 'FINAL_ADMIN_SIGNATORIES lists the same account twice'
+	if (keys.includes(deployer.toLowerCase())) return 'the deployer hot key must not be a FINAL_ADMIN signatory'
+	const dev = keys.find((k) => devAccounts.map((d) => d.toLowerCase()).includes(k))
+	if (dev) return `FINAL_ADMIN signatory ${dev} is a public dev account`
+	const multi = u8aToHex(createKeyMulti(keys, FINAL_ADMIN_THRESHOLD))
+	if (multi !== finalAdmin.toLowerCase()) {
+		return `FINAL_ADMIN ${finalAdmin} is not the ${FINAL_ADMIN_THRESHOLD}-of-${FINAL_ADMIN_SIGNATORIES} multisig of FINAL_ADMIN_SIGNATORIES (that is ${multi})`
+	}
+	return undefined
 }
 
 /** Line for a mismatch between what the chain says and what was expected, or undefined. */

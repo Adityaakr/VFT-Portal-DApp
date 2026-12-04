@@ -6,7 +6,8 @@
     "deploy:local": "tsx src/deploy.ts",
     "smoke": "tsx src/smoke.ts",
     "gasless": "tsx src/gasless.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/*.test.ts"
   },
   "dependencies": {
     "@gear-js/api": "0.44.2",

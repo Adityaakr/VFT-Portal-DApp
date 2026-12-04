@@ -12,6 +12,14 @@ const GAS = {
 	gas_for_add_liquidity: 220_000_000_000n,
 }
 
+/** A whole number from the environment, or `fallback`. */
+function envNumber(name: string, fallback: bigint): bigint {
+	const raw = process.env[name]?.trim()
+	if (!raw) return fallback
+	if (!/^\d+$/.test(raw)) throw new Error(`${name} must be a whole number, got "${raw}"`)
+	return BigInt(raw)
+}
+
 async function main() {
 	const { api, parser } = await connect()
 	const admin = await alice()
@@ -77,9 +85,16 @@ async function main() {
 		launch_cooldown_blocks: 20,
 		graduation_creator_share_bps: 5_000,
 		max_launches_per_day: 500,
+		// Owner decisions 2026-12-04, small on a dev chain so the smoke test covers them: a launch
+		// fee (M-05), a short anti-snipe window with a per-buy cap and a creator cap (M-09).
+		launch_fee_vara: envNumber('LAUNCH_FEE_VARA', 1n) * UNITS,
+		snipe_window_blocks: Number(envNumber('SNIPE_WINDOW_BLOCKS', 20n)),
+		snipe_max_buy_bps: Number(envNumber('SNIPE_MAX_BUY_BPS', 1_000n)),
+		creator_max_bps: Number(envNumber('CREATOR_MAX_BPS', 1_000n)),
 		gas: GAS,
 	}
-	const launchpad = await deploy(lpSails.ctors.New.fromCode(wasm('launchpad.opt.wasm'), config), admin, DEPLOY_GAS)
+	// No nominee: //Alice stays admin on a dev chain.
+	const launchpad = await deploy(lpSails.ctors.New.fromCode(wasm('launchpad.opt.wasm'), config, null), admin, DEPLOY_GAS)
 	lpSails.setProgramId(launchpad)
 	await send(lpSails.services.Launchpad.functions.TopUpReserve(), admin, 50n * UNITS)
 	const free = await lpSails.services.Launchpad.queries.FreeBalance().call()

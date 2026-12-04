@@ -1,11 +1,12 @@
 import { GearKeyring, HexString } from '@gear-js/api'
 import { mnemonicGenerate } from '@polkadot/util-crypto'
-import { UNITS, alice, connect, ensureFunded, fmtVara, hexOf, loadSails, readDeployed, send, signedRequest } from './lib.js'
+import { UNITS, alice, connect, ensureFunded, fmtVara, hexOf, loadSails, readDeployed, send, signedRequest, waitForBlock } from './lib.js'
 
 /**
  * Gas sponsorship on the dev node, against a running voucher-server (MODE=both, or api + keeper):
- * 1. a fresh wallet with 0 VARA signs a sponsorship request, gets a voucher and launches a token
- *    (gas paid by the voucher);
+ * 1. a fresh wallet holding only the launch fee (0 VARA when the fee is 0) signs a sponsorship
+ *    request, gets a voucher and launches a token (gas paid by the voucher, fee by the wallet:
+ *    a voucher cannot carry value, M-05);
  * 2. an unsigned request is 400, the same signed request again is 409 (replay), a new signed
  *    request from the same wallet is 429 (one voucher per wallet);
  * 3. a separate funded wallet sells out the curve and the keeper graduates it unattended.
@@ -26,8 +27,11 @@ async function main() {
 	const L = lp.services.Launchpad
 
 	const fresh = await GearKeyring.fromMnemonic(mnemonicGenerate(), 'fresh')
+	assert((await api.balance.findOut(fresh.address)).toBigInt() === 0n, 'fresh wallet starts with 0 VARA')
+	// The launch fee comes from the wallet (plus the existential deposit that keeps it alive).
+	const fee = BigInt(((await L.queries.Config().call()) as any).launch_fee_vara)
+	if (fee > 0n) await ensureFunded(api, await alice(), fresh, fee + api.existentialDeposit.toBigInt())
 	const before = (await api.balance.findOut(fresh.address)).toBigInt()
-	assert(before === 0n, 'fresh wallet starts with 0 VARA')
 
 	// The service publishes what the text is bound to; it must be this chain and this launchpad.
 	const health = (await (await fetch(`${VOUCHER_API}/health`, { headers: { Origin: ORIGIN } })).json()) as {
@@ -69,6 +73,7 @@ async function main() {
 	}
 	const tx = L.functions.Launch(meta, Array(32).fill(1), 0n)
 	tx.withAccount(fresh)
+	if (fee > 0n) tx.withValue(fee)
 	tx.withVoucher(voucherId)
 	tx.withGas(110_000_000_000n)
 	const { response } = await tx.signAndSend()
@@ -77,9 +82,11 @@ async function main() {
 	const token = launched.ok as HexString
 	const after = (await api.balance.findOut(fresh.address)).toBigInt()
 	console.log('gasless launch', token, '| creator balance', fmtVara(before), '->', fmtVara(after))
-	assert(after === 0n, 'creator spent nothing')
+	assert(after === before - fee, 'creator paid the launch fee and no gas')
 	const info: any = await L.queries.LaunchInfo(token).call()
 	assert(info.creator === hexOf(fresh), 'creator recorded as the fresh wallet')
+	// Large buys wait for the anti-snipe window to end (M-09).
+	await waitForBlock(api, Number(info.snipe_until))
 
 	// Sell out with a wallet of its own, then wait for the keeper.
 	const buyer = await GearKeyring.fromMnemonic(mnemonicGenerate(), 'buyer')

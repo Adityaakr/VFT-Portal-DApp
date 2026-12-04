@@ -1,5 +1,5 @@
 import { HexString } from '@gear-js/api'
-import { UNITS, alice, bob, connect, ensureFunded, charlie, loadSails, readDeployed, send } from './lib.js'
+import { UNITS, alice, bob, connect, ensureFunded, charlie, loadSails, readDeployed, send, waitForBlock } from './lib.js'
 
 /** Creates one launch that stays on the curve (~25 % sold) for UI checks. */
 const d = readDeployed()
@@ -13,8 +13,11 @@ const meta = {
 	image: 'ipfs://demo',
 	website: null, telegram: null, twitter: null, discord: null, tokenomics: null,
 }
-const res: any = await send(L.functions.Launch(meta, Array(32).fill(7), 0n), creator, 20n * UNITS)
+// The launch fee, then a 20 VARA first buy; larger buys wait for the anti-snipe window (M-05, M-09).
+const fee = BigInt(((await L.queries.Config().call()) as any).launch_fee_vara)
+const res: any = await send(L.functions.Launch(meta, Array(32).fill(7), 0n), creator, fee + 20n * UNITS)
 const token = res.ok as HexString
+await waitForBlock(api, Number(((await L.queries.LaunchInfo(token).call()) as any).snipe_until))
 await ensureFunded(api, creator, await charlie(), 500n * UNITS)
 await send(L.functions.Buy(token, 0n, 4_294_967_295), await bob(), 40n * UNITS)
 await send(L.functions.Buy(token, 0n, 4_294_967_295), await charlie(), 25n * UNITS)

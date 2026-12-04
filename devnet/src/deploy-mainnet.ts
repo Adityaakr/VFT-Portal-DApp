@@ -4,9 +4,11 @@
  *
  *   NODE_ADDRESS=wss://rpc.vara.network CONFIRM_MAINNET=yes \
  *   ADMIN_SEED_FILE=./deployer.seed            # chmod 600; or ADMIN_SEED='…' (leaks into history)
- *   FINAL_ADMIN=<multisig or cold account>     # required: the admin after the handover
- *   TREASURY=<address> RAISE_TARGET_VARA=1414000 \
+ *   FINAL_ADMIN=<2-of-3 multisig address>      # required: the admin after the handover (M-22)
+ *   FINAL_ADMIN_SIGNATORIES=<a>,<b>,<c>        # required: its three signatories, checked against it
+ *   TREASURY=<address> RAISE_TARGET_VARA=1414000 LAUNCH_FEE_VARA=<0..100> \
  *   [GRADUATION_FEE_VARA=…] [RESERVE_VARA=5000] [MAX_LAUNCHES_PER_DAY=200] \
+ *   [SNIPE_WINDOW_BLOCKS=100] [SNIPE_MAX_BUY_BPS=100] [CREATOR_MAX_BPS=500] \
  *   [FINAL_ADMIN_WAIT_MINUTES=60] \
  *   npx tsx src/deploy-mainnet.ts
  *
@@ -16,13 +18,18 @@
  * 3. reads, without sending anything, the hard-coded wVARA (code id, name, symbol, decimals, not
  *    paused) and RivrDEX factory (code id, answers FeeTo), and the deployer's balance;
  * 4. prints the whole configuration and waits for the operator to type a confirmation;
- * 5. uploads the token code, deploys the launchpad and prints its program id at once (also
- *    written to deployed-mainnet.json before the deploy is sent);
- * 6. checks the deployed code and Config, tops up the reserve;
- * 7. nominates FINAL_ADMIN (`SetAdmin`), checks `PendingAdmin`, then waits until FINAL_ADMIN has
- *    called `AcceptAdmin` and `Admin()` returns it. Until then the deployer's hot key is still
- *    the admin: the script exits with status 2 and prints no frontend/indexer settings.
- *    RESUME_LAUNCHPAD=<program id> runs step 7 alone for a launchpad already deployed.
+ * 5. uploads the token code, deploys the launchpad with FINAL_ADMIN nominated in its constructor
+ *    and prints its program id at once (also written to deployed-mainnet.json before the deploy
+ *    is sent);
+ * 6. checks the deployed code, Config and `PendingAdmin`, tops up the reserve;
+ * 7. waits until FINAL_ADMIN has called `AcceptAdmin` and `Admin()` returns it. Until then the
+ *    deployer's hot key is still the admin: the script exits with status 2 and prints no
+ *    frontend/indexer settings. RESUME_LAUNCHPAD=<program id> runs step 7 alone for a launchpad
+ *    already deployed; if the nomination is gone, it queues one through the 24-hour admin
+ *    timelock (`QueueChange`) and, run again after the eta, applies it (H-03).
+ *
+ * FINAL_ADMIN must be the 2-of-3 multisig of FINAL_ADMIN_SIGNATORIES (owners' decision
+ * 2026-12-04, M-22): the script derives the multisig address itself and stops on any mismatch.
  */
 import { GearKeyring, HexString, generateCodeHash } from '@gear-js/api'
 import { decodeAddress } from '@polkadot/util-crypto'
@@ -34,6 +41,7 @@ import { type KeyringPair, LP_DEAD, ROOT, TOKEN, UNITS, VARA_MAINNET_GENESIS, co
 import {
 	DEPLOYED_WASM,
 	DEV_ACCOUNTS,
+	multisigProblem,
 	EXPECTED_FACTORY_CODE_ID,
 	EXPECTED_WVARA_CODE_ID,
 	mismatch,
@@ -118,9 +126,13 @@ async function main() {
 
 	const admin = await GearKeyring.fromSuri(adminSeed())
 	if (finalAdmin === hexOf(admin)) throw new Error('FINAL_ADMIN must not be the deployer: the deployer key is a hot key')
+	const devKeys: string[] = []
 	for (const dev of DEV_ACCOUNTS) {
-		if (finalAdmin === hexOf(await GearKeyring.fromSuri(dev))) throw new Error(`FINAL_ADMIN is the public dev account ${dev}`)
+		devKeys.push(hexOf(await GearKeyring.fromSuri(dev)))
+		if (finalAdmin === devKeys[devKeys.length - 1]) throw new Error(`FINAL_ADMIN is the public dev account ${dev}`)
 	}
+	const multisig = multisigProblem(finalAdmin, env('FINAL_ADMIN_SIGNATORIES').split(','), hexOf(admin), devKeys)
+	if (multisig) throw new Error(multisig)
 
 	// A new deployment must not overwrite the record of an earlier one.
 	if (!resume && existsSync(OUT_FILE)) {
@@ -155,6 +167,13 @@ async function main() {
 		: raise / 6n
 	const reserve = wholeNumber('RESERVE_VARA', process.env.RESERVE_VARA, '5000') * UNITS
 	const maxLaunchesPerDay = Number(wholeNumber('MAX_LAUNCHES_PER_DAY', process.env.MAX_LAUNCHES_PER_DAY, '200'))
+	// Owner decisions 2026-12-04: a small launch fee, chosen explicitly (M-05; the contract caps it
+	// at 100 VARA), and a short anti-snipe window with a per-buy cap and a creator cap (M-09).
+	const launchFee = wholeNumber('LAUNCH_FEE_VARA', process.env.LAUNCH_FEE_VARA) * UNITS
+	const snipeWindow = Number(wholeNumber('SNIPE_WINDOW_BLOCKS', process.env.SNIPE_WINDOW_BLOCKS, '100'))
+	const snipeMaxBuyBps = Number(wholeNumber('SNIPE_MAX_BUY_BPS', process.env.SNIPE_MAX_BUY_BPS, '100'))
+	const creatorMaxBps = Number(wholeNumber('CREATOR_MAX_BPS', process.env.CREATOR_MAX_BPS, '500'))
+	if (launchFee > 100n * UNITS) throw new Error('LAUNCH_FEE_VARA is capped at 100 by the contract')
 	if (raise === 0n || gradFee >= raise) throw new Error('RAISE_TARGET_VARA must be above 0 and above GRADUATION_FEE_VARA')
 	if (treasury === hexOf(admin)) console.warn('WARNING TREASURY is the deployer hot key')
 
@@ -202,7 +221,9 @@ async function main() {
 			`  final admin     ${finalAdmin}${finalAdminBalance === 0n ? '  (holds 0 VARA: it needs some to call AcceptAdmin)' : ''}`,
 			`  treasury        ${treasury}`,
 			`  raise target    ${raise / UNITS} VARA, graduation fee ${gradFee / UNITS} VARA, reserve ${reserve / UNITS} VARA`,
-			`  launches/day    ${maxLaunchesPerDay}`,
+			`  launches/day    ${maxLaunchesPerDay}, launch fee ${launchFee / UNITS} VARA`,
+			`  anti-snipe      ${snipeWindow} blocks, ${snipeMaxBuyBps / 100} % of the curve per buy; creator cap ${creatorMaxBps / 100} %`,
+			`  admin changes   wait ${DAY_BLOCKS} blocks (24 h) in the timelock; final admin nominated in the constructor`,
 			`  wVARA           ${WVARA} (code ${wvaraCode})`,
 			`  RivrDEX factory ${RIVR_FACTORY} (code ${factoryCode}, fee_to ${String(feeTo)})`,
 			...DEPLOYED_WASM.map((n) => `  ${n.padEnd(22)} sha256 ${sha256(files[n])}`),
@@ -231,9 +252,14 @@ async function main() {
 		launch_cooldown_blocks: DAY_BLOCKS,
 		graduation_creator_share_bps: 5_000,
 		max_launches_per_day: maxLaunchesPerDay,
+		launch_fee_vara: launchFee,
+		snipe_window_blocks: snipeWindow,
+		snipe_max_buy_bps: snipeMaxBuyBps,
+		creator_max_bps: creatorMaxBps,
 		gas: GAS,
 	}
-	const ctor = lpSails.ctors.New.fromCode(files['launchpad.opt.wasm'], config)
+	// FINAL_ADMIN is nominated by the constructor, so the handover needs no 24-hour wait.
+	const ctor = lpSails.ctors.New.fromCode(files['launchpad.opt.wasm'], config, finalAdmin)
 	const launchpad = (ctor as unknown as { programId: HexString }).programId
 	// Known before anything is sent: an interrupted run still tells the operator where to look.
 	console.log(`\nLAUNCHPAD PROGRAM ID ${launchpad} (deploying; not ready for use)\n`)
@@ -255,7 +281,12 @@ async function main() {
 		mismatch('Config.vft_code_id', onChain.vft_code_id, vftCode),
 		mismatch('Config.raise_target_vara', BigInt(onChain.raise_target_vara), raise),
 		mismatch('Config.graduation_fee_vara', BigInt(onChain.graduation_fee_vara), gradFee),
+		mismatch('Config.launch_fee_vara', BigInt(onChain.launch_fee_vara), launchFee),
+		mismatch('Config.snipe_window_blocks', onChain.snipe_window_blocks, snipeWindow),
+		mismatch('Config.snipe_max_buy_bps', onChain.snipe_max_buy_bps, snipeMaxBuyBps),
+		mismatch('Config.creator_max_bps', onChain.creator_max_bps, creatorMaxBps),
 		mismatch('Admin', await L.queries.Admin().call(), hexOf(admin)),
+		mismatch('PendingAdmin', await L.queries.PendingAdmin().call(), finalAdmin),
 	].filter(Boolean)
 	if (configProblems.length) throw new Error(`the deployed launchpad is not configured as sent:\n  ${configProblems.join('\n  ')}`)
 	await send(L.functions.TopUpReserve(), admin, reserve)
@@ -267,8 +298,10 @@ async function main() {
 }
 
 /**
- * Nominates `finalAdmin` and waits until it has accepted. Exits with status 2 while the deployer
- * is still the admin: a deployment is not finished until its hot key holds no rights (M-22).
+ * Waits until `finalAdmin` has accepted the nomination. If the nomination is gone, nominates it
+ * again through the admin timelock: queues `Admin(finalAdmin)`, and on a later run after the eta
+ * applies it. Exits with status 2 while the deployer is still the admin: a deployment is not
+ * finished until its hot key holds no rights (M-22, H-03).
  */
 async function handOver(
 	api: Awaited<ReturnType<typeof connectAny>>['api'],
@@ -282,11 +315,7 @@ async function handOver(
 	if (current !== finalAdmin) {
 		if (current !== hexOf(admin)) throw new Error(`the launchpad admin is ${current}: neither the deployer nor FINAL_ADMIN`)
 		const pending = (await L.queries.PendingAdmin().call()) as string | null
-		if (String(pending).toLowerCase() !== finalAdmin) {
-			await send(L.functions.SetAdmin(finalAdmin), admin)
-			const now = String(await L.queries.PendingAdmin().call()).toLowerCase()
-			if (now !== finalAdmin) throw new Error(`PendingAdmin is ${now} after SetAdmin, expected ${finalAdmin}`)
-		}
+		if (String(pending).toLowerCase() !== finalAdmin) await renominate(api, L, admin, finalAdmin, launchpad)
 		record({ stage: 'admin-nominated' })
 		console.log(`\nFINAL_ADMIN ${finalAdmin} is nominated. It must now call Launchpad.AcceptAdmin on ${launchpad}.`)
 		console.log(`Waiting up to ${waitMinutes} minutes for it...`)
@@ -316,6 +345,30 @@ async function handOver(
 	console.log(`\nAdmin of ${launchpad} is ${finalAdmin}; the deployer key holds no rights. Wrote deployed-mainnet.json.`)
 	console.log(`\nNEXT_PUBLIC_LAUNCHPAD_ADDRESS=${launchpad}\nLAUNCHPAD_PROGRAM=${launchpad}\nLAUNCHPAD_ADDRESS=${launchpad}`)
 	await api.disconnect()
+}
+
+/** Queues, or once its timelock has passed applies, `AdminChange::Admin(finalAdmin)`; exits 2 while it waits. */
+async function renominate(api: Awaited<ReturnType<typeof connectAny>>['api'], L: any, admin: KeyringPair, finalAdmin: HexString, launchpad: HexString) {
+	const isNomination = (c: any) => Object.entries(c.change ?? {}).some(([k, v]) => k.toLowerCase() === 'admin' && String(v).toLowerCase() === finalAdmin)
+	const queued = ((await L.queries.QueuedChanges().call()) as any[]).filter(isNomination)
+	const now = (await api.rpc.chain.getHeader()).number.toNumber()
+	const ready = queued.find((c) => now >= Number(c.eta) && now < Number(c.expires_at))
+	if (ready) {
+		await send(L.functions.ApplyChange(ready.id), admin)
+		const nominee = String(await L.queries.PendingAdmin().call()).toLowerCase()
+		if (nominee !== finalAdmin) throw new Error(`PendingAdmin is ${nominee} after ApplyChange, expected ${finalAdmin}`)
+		return
+	}
+	const waiting = queued.find((c) => now < Number(c.eta))
+	if (!waiting) await send(L.functions.QueueChange({ Admin: finalAdmin }), admin)
+	const eta = waiting ? Number(waiting.eta) : now + DAY_BLOCKS
+	record({ stage: 'admin-queued' })
+	console.error(
+		`\nThe nomination of ${finalAdmin} waits in the admin timelock until block ${eta} (now ${now}, about ` +
+			`${Math.ceil(((eta - now) * 3) / 3600)} h). Run again with RESUME_LAUNCHPAD=${launchpad} after that block.`
+	)
+	await api.disconnect()
+	process.exit(2)
 }
 
 main().catch((e) => {

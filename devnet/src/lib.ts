@@ -81,6 +81,20 @@ export async function send<T>(tx: TransactionBuilder<T>, signer: KeyringPair, va
 	return response()
 }
 
+/** Current best block number. */
+export async function blockNumber(api: GearApi): Promise<number> {
+	return (await api.rpc.chain.getHeader()).number.toNumber()
+}
+
+/** Waits until the chain reaches `block` (3 s blocks on a dev node). */
+export async function waitForBlock(api: GearApi, block: number, timeoutMs = 600_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs
+	while ((await blockNumber(api)) < block) {
+		if (Date.now() > deadline) throw new Error(`block ${block} not reached in ${timeoutMs / 1000} s`)
+		await new Promise((r) => setTimeout(r, 1500))
+	}
+}
+
 /** Deploys a program via a ctor TransactionBuilder and returns its program id. */
 export async function deploy(tx: TransactionBuilder<unknown>, signer: KeyringPair, gas: bigint, value = 0n): Promise<HexString> {
 	tx.withAccount(signer)

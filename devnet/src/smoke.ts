@@ -1,6 +1,6 @@
 import { HexString } from '@gear-js/api'
 import { ZERO_ADDRESS } from 'sails-js'
-import { UNITS, TOKEN, LP_DEAD, alice, bob, charlie, connect, ensureFunded, fmtTokens, fmtVara, hexOf, loadSails, readDeployed, send } from './lib.js'
+import { UNITS, TOKEN, LP_DEAD, alice, blockNumber, bob, charlie, connect, ensureFunded, fmtTokens, fmtVara, hexOf, loadSails, readDeployed, send, waitForBlock } from './lib.js'
 
 function assert(cond: unknown, msg: string): asserts cond {
 	if (!cond) throw new Error(`ASSERT: ${msg}`)
@@ -18,7 +18,10 @@ async function main() {
 	const factory = await loadSails(api, parser, 'rivr_factory.idl', d.rivrFactory)
 	const Launchpad = lp.services.Launchpad
 
-	// 1. Launch with a creator first buy of 10 VARA (voucher-less on devnet; creator pays gas).
+	// 1. Launch: the launch fee plus a creator first buy of 10 VARA (voucher-less on devnet;
+	// creator pays gas). The fee and the anti-snipe terms come from the deployed config (M-05, M-09).
+	const cfg: any = await Launchpad.queries.Config().call()
+	const fee = BigInt(cfg.launch_fee_vara)
 	const name = `Smoke ${Date.now().toString(36)}`
 	const meta = {
 		name,
@@ -32,10 +35,40 @@ async function main() {
 		tokenomics: null,
 	}
 	const termsHash = Array.from({ length: 32 }, () => 7)
-	const launched: any = await send(Launchpad.functions.Launch(meta, termsHash, 0n), creator, 10n * UNITS)
+	const launched: any = await send(Launchpad.functions.Launch(meta, termsHash, 0n), creator, fee + 10n * UNITS)
 	assert(launched.ok, `launch failed: ${JSON.stringify(launched)}`)
 	const token = launched.ok as HexString
-	console.log('launched', token)
+	console.log('launched', token, 'launch fee', fmtVara(fee))
+	const terms: any = await Launchpad.queries.LaunchInfo(token).call()
+	assert(BigInt(terms.launch_fee) === fee && BigInt(terms.protocol_fees) >= fee, 'launch fee booked to the treasury')
+	assert(Number(terms.snipe_until) === Number(terms.created_at) + Number(cfg.snipe_window_blocks), 'anti-snipe window frozen')
+	assert(BigInt(terms.creator_bought) > 0n && BigInt(terms.creator_bought) <= BigInt(terms.creator_max_tokens), 'creator buy within its cap')
+
+	// 1b. Inside the anti-snipe window a buy above the per-buy cap is refused (M-09).
+	if (Number(cfg.snipe_window_blocks) > 0) {
+		assert((await blockNumber(api)) < Number(terms.snipe_until), 'still inside the anti-snipe window')
+		const refused = await send(Launchpad.functions.Buy(token, 0n, 4_294_967_295), sniper, 1_000n * UNITS).then(
+			() => '',
+			(e) => String(e)
+		)
+		assert(refused.includes('SnipeLimit'), `large buy inside the window refused (got "${refused}")`)
+		console.log('anti-snipe: large buy refused until block', terms.snipe_until)
+	}
+
+	// 1c. Admin changes wait 24 h in the timelock (H-03): queue one, applying it now is refused,
+	// cancel it. //Alice deployed the dev launchpad, so she is its admin.
+	const id = await send(Launchpad.functions.QueueChange({ LaunchFee: fee }), creator)
+	const queued = ((await Launchpad.queries.QueuedChanges().call()) as any[]).find((c) => BigInt(c.id) === BigInt(id as any))
+	assert(queued && Number(queued.eta) - (await blockNumber(api)) > 28_000, `queued change waits a day (eta ${queued?.eta})`)
+	const early = await send(Launchpad.functions.ApplyChange(id), creator).then(
+		() => '',
+		(e) => String(e)
+	)
+	assert(early.includes('ChangeNotReady'), `applying before the eta refused (got "${early}")`)
+	await send(Launchpad.functions.CancelChange(id), creator)
+	assert(!((await Launchpad.queries.QueuedChanges().call()) as any[]).some((c) => BigInt(c.id) === BigInt(id as any)), 'change cancelled')
+	console.log('timelock: change', String(id), 'queued until block', queued.eta, 'refused early, cancelled')
+	await waitForBlock(api, Number(terms.snipe_until))
 	const vft = await loadSails(api, parser, 'tokenator_vft.idl', token)
 	const q = (fn: string, ...args: unknown[]) => vft.services.Vft.queries[fn](...args).withAddress(ZERO_ADDRESS).call()
 	assert(BigInt(await q('BalanceOf', hexOf(creator))) > 0n, 'creator got first-buy tokens')
@@ -83,6 +116,7 @@ async function main() {
 	info = await Launchpad.queries.LaunchInfo(token).call()
 	assert(info.state === 'Graduated', `state Graduated, got ${info.state}`)
 	assert(info.roles_renounced, 'roles renounced')
+	assert(!info.lp_burn_deferred, 'LP burned during graduation (not deferred)')
 
 	// 5. On-chain truth: the pair exists, holds the pool, LP sits at the dead address, roles gone.
 	const pair = (await factory.services.Factory.queries.GetPair(d.wvara, token).call()) as HexString
