@@ -39,14 +39,14 @@ impl LaunchpadProgram {
         LaunchpadService::new(&self.state)
     }
 
-    /// Replies to our own awaited calls are routed by gstd before this runs; here only the
-    /// replies to value sends matter, and a bounced one is re-credited as a pending payout.
+    /// Books the outcome of tracked value sends (a bounced one is re-credited as a pending payout)
+    /// and of wVARA mints and burns (a burn only with the value its reply carried).
     #[handle_reply]
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn on_reply(&self) {
         let (Ok(reply_to), Ok(code)) = (msg::reply_to(), msg::reply_code()) else {
             return;
         };
-        self.state.borrow_mut().on_reply(reply_to, code.is_error());
+        self.state.borrow_mut().on_reply(reply_to, code.is_error(), msg::value());
     }
 }

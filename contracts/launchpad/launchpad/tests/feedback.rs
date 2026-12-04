@@ -287,12 +287,10 @@ async fn fb_authorization_and_value_rejection() {
     h.buy(token, BUYER, vara(200)).await;
     let mut s = h.svc();
     let who = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(BUYER));
-    let bad = Addrs { rivr_factory: actor(BUYER), wvara: actor(BUYER), lp_dead: actor(BUYER), treasury: actor(BUYER) };
     let results = [
         ("set_raise_target", err_text(&s.set_raise_target(1).with_params(who).await)),
-        ("set_addresses", err_text(&s.set_addresses(bad).with_params(who).await)),
+        ("set_treasury", err_text(&s.set_treasury(actor(BUYER)).with_params(who).await)),
         ("set_gas", err_text(&s.set_gas(gas_config()).with_params(who).await)),
-        ("set_vft_code_id", err_text(&s.set_vft_code_id(CodeId::zero()).with_params(who).await)),
         ("set_fees", err_text(&s.set_fees(100, 50, vara(3)).with_params(who).await)),
         ("set_limits", err_text(&s.set_limits(0, 0, 0, 0).with_params(who).await)),
         ("set_admin", err_text(&s.set_admin(actor(BUYER)).with_params(who).await)),

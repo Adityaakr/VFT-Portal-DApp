@@ -4,8 +4,41 @@ mod common;
 
 use common::*;
 use launchpad_app::wire::encode_call;
-use launchpad_client::{launchpad::Launchpad as _, GradStep, LaunchState};
-use sails_rs::prelude::*;
+use launchpad_client::{
+    launchpad::{events::LaunchpadEvents, Launchpad as _},
+    GradStep, LaunchState,
+};
+use sails_rs::{client::Event as _, prelude::*};
+
+/// Sends one launchpad call, runs `blocks` blocks and returns the launchpad's events.
+fn call_events(h: &Harness, from: u64, method: &str, args: impl Encode, value: u128, blocks: u32) -> Vec<LaunchpadEvents> {
+    let system = h.system();
+    let mid = system
+        .get_program(h.launchpad_id)
+        .unwrap()
+        .send_bytes_with_value(from, encode_call("Launchpad", method, args), value);
+    let (mut events, mut ok) = (Vec::new(), false);
+    for _ in 0..blocks {
+        let res = system.run_next_block();
+        ok |= res.succeed.contains(&mid);
+        for log in res.log() {
+            if log.source() == h.launchpad_id && log.destination() == ActorId::zero() {
+                if let Ok(e) = LaunchpadEvents::decode_event("Launchpad", log.payload()) {
+                    events.push(e);
+                }
+            }
+        }
+    }
+    assert!(ok, "{method} failed");
+    events
+}
+
+/// Sends a launchpad call and reports whether the message failed.
+fn call_fails(h: &Harness, from: u64, payload: Vec<u8>) -> bool {
+    let system = h.system();
+    let mid = system.get_program(h.launchpad_id).unwrap().send_bytes(from, payload);
+    system.run_next_block().failed.contains(&mid)
+}
 
 async fn grad(h: &Harness, token: ActorId) -> Result<GradStep, String> {
     match h.svc().graduate(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await {
@@ -120,4 +153,58 @@ async fn c01_add_liquidity_refuses_a_wvara_shortfall() {
     let info = h.info(a).await;
     assert!(!info.liquidity_added && info.pre_add_balances.is_none());
     assert_eq!(wvara_held(&h), U256::from(expected - 1), "nothing was deposited");
+}
+
+// ------------------------------------------------------------------------------- C-03
+
+/// C-03: wVARA, the RivrDEX factory, the LP burn address and the token code are fixed at
+/// deployment. The old setters are gone, `SetTreasury` only reaches future launches, every config
+/// change is announced, and `Launched` publishes what the launch is bound to.
+#[tokio::test]
+async fn c03_dependencies_are_immutable_and_changes_are_announced() {
+    let h = setup().await;
+    let live = h.launch("Frozen Terms", "FZ").await;
+    let frozen = h.info(live).await.addrs;
+
+    // The removed setters are unknown routes now, whoever calls them.
+    let addrs = launchpad_client::Addrs { rivr_factory: actor(BUYER), wvara: actor(BUYER), lp_dead: actor(BUYER), treasury: actor(BUYER) };
+    assert!(call_fails(&h, ADMIN, encode_call("Launchpad", "SetAddresses", (addrs,))));
+    assert!(call_fails(&h, ADMIN, encode_call("Launchpad", "SetVftCodeId", (CodeId::from([9u8; 32]),))));
+
+    // The treasury can still move, for launches created afterwards, and the change is public.
+    let events = call_events(&h, ADMIN, "SetTreasury", (actor(BUYER2),), 0, 1);
+    let config = events
+        .into_iter()
+        .find_map(|e| match e {
+            LaunchpadEvents::ConfigUpdated { setter, config } if setter == "SetTreasury" => Some(config),
+            _ => None,
+        })
+        .expect("ConfigUpdated emitted");
+    assert_eq!(config.addrs.treasury, actor(BUYER2));
+    assert_eq!((config.addrs.wvara, config.addrs.rivr_factory, config.vft_code_id), (h.wvara, h.factory, h.vft_code));
+    assert_eq!(h.info(live).await.addrs, frozen, "a live launch keeps its treasury");
+
+    let events = call_events(&h, CREATOR, "Launch", (meta("Later Terms", "LT"), [7u8; 32], U256::zero()), 0, 4);
+    let (token, addrs, code) = events
+        .into_iter()
+        .find_map(|e| match e {
+            LaunchpadEvents::Launched { token, addrs, vft_code_id, .. } => Some((token, addrs, vft_code_id)),
+            _ => None,
+        })
+        .expect("Launched emitted");
+    assert_eq!(addrs, h.info(token).await.addrs);
+    assert_eq!(addrs.treasury, actor(BUYER2));
+    assert_eq!(code, h.vft_code);
+
+    for (method, args) in [("SetAdmin", actor(BUYER).encode()), ("SetPausedBuys", true.encode())] {
+        let mut payload = encode_call("Launchpad", method, ());
+        payload.extend(args);
+        let mid = h.system().get_program(h.launchpad_id).unwrap().send_bytes(ADMIN, payload);
+        let res = h.system().run_next_block();
+        assert!(res.succeed.contains(&mid), "{method}");
+        let announced = res.log().iter().any(|log| {
+            log.destination() == ActorId::zero() && LaunchpadEvents::decode_event("Launchpad", log.payload()).is_ok()
+        });
+        assert!(announced, "{method} emits an event");
+    }
 }

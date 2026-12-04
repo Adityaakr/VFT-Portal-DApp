@@ -177,6 +177,12 @@ pub fn meta(name: &str, symbol: &str) -> TokenMeta {
 }
 
 pub async fn setup() -> Harness {
+    setup_with(|_| {}).await
+}
+
+/// `setup` with a change to the constructor config (the program addresses and the token code
+/// can only be set there).
+pub async fn setup_with(edit: impl FnOnce(&mut Config)) -> Harness {
     let system = System::new();
     system.init_logger_with_default_filter("gwasm=debug,gtest=info,sails_rs=debug");
     for user in [ADMIN, CREATOR, BUYER, BUYER2, KEEPER] {
@@ -225,7 +231,11 @@ pub async fn setup() -> Harness {
     let env = GtestEnv::new(system, actor(ADMIN));
     let launchpad = env
         .deploy::<LaunchpadProgram>(launchpad_code, b"launchpad".to_vec())
-        .new(config(vft_code, factory_id, wvara_id))
+        .new({
+            let mut cfg = config(vft_code, factory_id, wvara_id);
+            edit(&mut cfg);
+            cfg
+        })
         .await
         .expect("launchpad deploys");
     let launchpad_id = launchpad.id();

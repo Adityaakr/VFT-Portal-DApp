@@ -88,12 +88,8 @@ async fn launch_refuses_when_operating_reserve_is_too_low() {
 
 #[tokio::test]
 async fn spawn_failure_releases_the_name_and_refunds_the_first_buy() {
-    let h = setup().await;
-    h.svc()
-        .set_vft_code_id(CodeId::from([9u8; 32]))
-        .with_params(|p| p.with_actor_id(actor(ADMIN)))
-        .await
-        .unwrap();
+    // A token code that was never uploaded: the spawn's create reply is an error.
+    let h = setup_with(|c| c.vft_code_id = CodeId::from([9u8; 32])).await;
     let before = h.balance(CREATOR);
     let res = h
         .svc()

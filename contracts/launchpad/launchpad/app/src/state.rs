@@ -318,7 +318,8 @@ impl State {
 
     /// Called from `handle_reply`: settles a tracked value send or wVARA operation. An error
     /// reply means the operation was reverted (and any value returned), so nothing is booked.
-    pub fn on_reply(&mut self, reply_to: MessageId, is_error: bool) {
+    /// `value` is the native value the reply carried.
+    pub fn on_reply(&mut self, reply_to: MessageId, is_error: bool, value: u128) {
         if let Some((token, to, amount)) = self.payouts_in_flight.remove(&reply_to) {
             if is_error {
                 self.credit_payout(token, to, amount);
@@ -326,12 +327,16 @@ impl State {
         }
         if let Some((token, op, amount)) = self.wvara_in_flight.remove(&reply_to) {
             if !is_error {
-                self.book_wvara_op(token, op, amount);
+                self.book_wvara_op(token, op, amount, value);
             }
         }
     }
 
-    fn book_wvara_op(&mut self, token: ActorId, op: WvaraOp, amount: u128) {
+    /// `received` is the value the wVARA reply carried. A burn is credited to the launch only
+    /// with the VARA that actually arrived, never with the amount the reply claims: the balance
+    /// is shared by every launch, so booking value that did not arrive would let one launch
+    /// pay out another's escrow (audit 2026-12-03, C-03, P2B-12).
+    fn book_wvara_op(&mut self, token: ActorId, op: WvaraOp, amount: u128, received: u128) {
         match op {
             WvaraOp::Wrap => {
                 self.wvara_expected += amount;
@@ -341,11 +346,12 @@ impl State {
                 l.escrow -= amount;
             }
             WvaraOp::Unwrap => {
+                let credited = received.min(amount);
                 self.wvara_expected = self.wvara_expected.saturating_sub(amount);
                 let l = self.launch_mut(&token);
                 l.wrapped = false;
-                l.escrow += amount;
-                self.owe(amount);
+                l.escrow += credited;
+                self.owe(credited);
             }
         }
     }
@@ -471,22 +477,49 @@ mod tests {
 
         st.wvara_in_flight.insert(failed, (token, WvaraOp::Wrap, 600));
         assert!(st.wvara_op_pending(&token));
-        st.on_reply(failed, true);
+        st.on_reply(failed, true, 0);
         assert!(!st.wvara_op_pending(&token) && !st.launch(&token).wrapped, "a reverted mint books nothing");
 
         st.wvara_in_flight.insert(mint, (token, WvaraOp::Wrap, 600));
-        st.on_reply(mint, false);
+        st.on_reply(mint, false, 0);
         let l = st.launch(&token);
         assert!(l.wrapped);
         assert_eq!((l.escrow, st.wvara_expected, st.total_liabilities), (400, 600, 400));
 
         st.wvara_in_flight.insert(burn, (token, WvaraOp::Unwrap, 600));
-        st.on_reply(burn, false);
+        st.on_reply(burn, false, 600);
         let l = st.launch(&token);
         assert!(!l.wrapped);
         assert_eq!((l.escrow, st.wvara_expected, st.total_liabilities), (1_000, 0, 1_000));
-        st.on_reply(burn, false);
+        st.on_reply(burn, false, 600);
         assert_eq!(st.total_liabilities, 1_000, "a reply is booked once");
+    }
+
+    /// C-03 / P2B-12: a burn reply that claims success but carries less VARA than burned (a
+    /// hostile or broken wVARA) credits the launch only with what arrived.
+    #[test]
+    fn c03_unwrap_is_booked_only_for_the_value_received() {
+        let token = ActorId::from(7u64);
+        let mut st = State::new(zeroed(), ActorId::zero());
+        let mut launch: Launch = zeroed();
+        launch.escrow = 400;
+        launch.wrapped = true;
+        st.launches.insert(token, launch);
+        st.owe(400);
+        st.wvara_expected = 600;
+        let burn = MessageId::from(9u64);
+        st.wvara_in_flight.insert(burn, (token, WvaraOp::Unwrap, 600));
+        st.on_reply(burn, false, 0);
+        let l = st.launch(&token);
+        assert!(!l.wrapped);
+        assert_eq!((l.escrow, st.wvara_expected, st.total_liabilities), (400, 0, 400), "nothing arrived, nothing booked");
+
+        let burn2 = MessageId::from(10u64);
+        st.launch_mut(&token).wrapped = true;
+        st.wvara_expected = 600;
+        st.wvara_in_flight.insert(burn2, (token, WvaraOp::Unwrap, 600));
+        st.on_reply(burn2, false, 250);
+        assert_eq!((st.launch(&token).escrow, st.total_liabilities), (650, 650), "only the 250 that arrived");
     }
 
     #[test]

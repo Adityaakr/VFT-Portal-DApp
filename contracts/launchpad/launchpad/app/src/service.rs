@@ -32,6 +32,13 @@ pub enum Event {
         fee_bps: u16,
         creator_fee_bps: u16,
         terms_hash: [u8; 32],
+        /// Everything else frozen into the launch at creation, so an indexer or a monitor can
+        /// see exactly which programs and terms it uses (audit 2026-12-03, C-03, P2C-13).
+        vft_code_id: CodeId,
+        addrs: Addrs,
+        graduation_fee_vara: u128,
+        graduation_creator_share_bps: u16,
+        graduation_timeout_blocks: u32,
     },
     Bought {
         token: ActorId,
@@ -102,6 +109,20 @@ pub enum Event {
         token: ActorId,
         to: ActorId,
         amount: u128,
+    },
+    /// An admin setter changed the configuration; `config` is the whole new configuration.
+    ConfigUpdated {
+        setter: String,
+        config: Config,
+    },
+    AdminNominated {
+        admin: Option<ActorId>,
+    },
+    AdminAccepted {
+        admin: ActorId,
+    },
+    BuysPausedSet {
+        paused: bool,
     },
 }
 
@@ -415,13 +436,6 @@ impl<'a> LaunchpadService<'a> {
         }
     }
 
-    /// Applies `change` to a copy of the config and stores it only if it validates.
-    fn update_config(&self, change: impl FnOnce(&mut Config)) {
-        let mut config = self.with_state(|st| st.config.clone());
-        change(&mut config);
-        validate_config(&config);
-        self.with_state_mut(|st| st.config = config);
-    }
 
     /// Pays out `amount`, which must no longer be on the books. A send the runtime refuses
     /// becomes a pending payout at once, and one that later bounces becomes one in
@@ -684,6 +698,11 @@ impl<'a> LaunchpadService<'a> {
             fee_bps: config.fee_bps,
             creator_fee_bps: config.creator_fee_bps,
             terms_hash,
+            vft_code_id: config.vft_code_id,
+            addrs: config.addrs.clone(),
+            graduation_fee_vara: config.graduation_fee_vara,
+            graduation_creator_share_bps: config.graduation_creator_share_bps,
+            graduation_timeout_blocks: config.graduation_timeout_blocks,
         })
         .expect("event");
 
@@ -1221,39 +1240,50 @@ impl<'a> LaunchpadService<'a> {
 
     // ------------------------------------------------------------------ admin
 
+    /// Applies `change` to a copy of the config and stores it only if it validates. The program
+    /// addresses and the token code are constructor-only: no setter may change them (C-03).
+    fn update_config(&mut self, setter: &str, change: impl FnOnce(&mut Config)) {
+        let mut config = self.with_state(|st| st.config.clone());
+        let frozen = |c: &Config| (c.vft_code_id, c.addrs.rivr_factory, c.addrs.wvara, c.addrs.lp_dead);
+        let before = frozen(&config);
+        change(&mut config);
+        if frozen(&config) != before {
+            panic!("ImmutableConfig")
+        }
+        validate_config(&config);
+        self.with_state_mut(|st| st.config = config.clone());
+        self.emit_event(Event::ConfigUpdated { setter: String::from(setter), config }).expect("event");
+    }
+
     #[export]
     pub fn set_raise_target(&mut self, raise_target_vara: u128) {
         ensure_no_value();
         self.ensure_admin();
-        self.update_config(|c| c.raise_target_vara = raise_target_vara);
+        self.update_config("SetRaiseTarget", |c| c.raise_target_vara = raise_target_vara);
     }
 
+    /// Treasury of launches created from now on; live launches keep the one frozen at creation.
+    /// wVARA, the RivrDEX factory, the LP burn address and the token code cannot be changed after
+    /// deployment: new dependencies need a new launchpad (audit 2026-12-03, C-03).
     #[export]
-    pub fn set_addresses(&mut self, addrs: Addrs) {
+    pub fn set_treasury(&mut self, treasury: ActorId) {
         ensure_no_value();
         self.ensure_admin();
-        self.update_config(|c| c.addrs = addrs);
+        self.update_config("SetTreasury", |c| c.addrs.treasury = treasury);
     }
 
     #[export]
     pub fn set_gas(&mut self, gas: GasConfig) {
         ensure_no_value();
         self.ensure_admin();
-        self.update_config(|c| c.gas = gas);
-    }
-
-    #[export]
-    pub fn set_vft_code_id(&mut self, code_id: CodeId) {
-        ensure_no_value();
-        self.ensure_admin();
-        self.update_config(|c| c.vft_code_id = code_id);
+        self.update_config("SetGas", |c| c.gas = gas);
     }
 
     #[export]
     pub fn set_fees(&mut self, fee_bps: u16, creator_fee_bps: u16, graduation_fee_vara: u128) {
         ensure_no_value();
         self.ensure_admin();
-        self.update_config(|c| {
+        self.update_config("SetFees", |c| {
             c.fee_bps = fee_bps;
             c.creator_fee_bps = creator_fee_bps;
             c.graduation_fee_vara = graduation_fee_vara;
@@ -1270,7 +1300,7 @@ impl<'a> LaunchpadService<'a> {
     ) {
         ensure_no_value();
         self.ensure_admin();
-        self.update_config(|c| {
+        self.update_config("SetLimits", |c| {
             c.min_trade_vara = min_trade_vara;
             c.min_free_balance = min_free_balance;
             c.graduation_timeout_blocks = graduation_timeout_blocks;
@@ -1282,7 +1312,7 @@ impl<'a> LaunchpadService<'a> {
     pub fn set_launch_policy(&mut self, graduation_creator_share_bps: u16, max_launches_per_day: u32) {
         ensure_no_value();
         self.ensure_admin();
-        self.update_config(|c| {
+        self.update_config("SetLaunchPolicy", |c| {
             c.graduation_creator_share_bps = graduation_creator_share_bps;
             c.max_launches_per_day = max_launches_per_day;
         });
@@ -1295,18 +1325,21 @@ impl<'a> LaunchpadService<'a> {
         ensure_no_value();
         self.ensure_admin();
         self.with_state_mut(|st| st.pending_admin = Some(admin));
+        self.emit_event(Event::AdminNominated { admin: Some(admin) }).expect("event");
     }
 
     #[export]
     pub fn accept_admin(&mut self) {
         ensure_no_value();
+        let admin = msg::source();
         self.with_state_mut(|st| {
-            if st.pending_admin != Some(msg::source()) {
+            if st.pending_admin != Some(admin) {
                 panic!("NotPendingAdmin")
             }
-            st.admin = msg::source();
+            st.admin = admin;
             st.pending_admin = None;
         });
+        self.emit_event(Event::AdminAccepted { admin }).expect("event");
     }
 
     #[export]
@@ -1314,6 +1347,12 @@ impl<'a> LaunchpadService<'a> {
         ensure_no_value();
         self.ensure_admin();
         self.with_state_mut(|st| st.paused_buys = paused);
+        self.emit_event(Event::BuysPausedSet { paused }).expect("event");
+    }
+
+    #[export]
+    pub fn paused_buys(&self) -> bool {
+        self.with_state(|st| st.paused_buys)
     }
 
     /// Accepts value to top up the operating reserve that pays child-program deposits.

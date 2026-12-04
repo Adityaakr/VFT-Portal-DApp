@@ -136,13 +136,7 @@ async fn bounced_payout_to_a_program_is_recredited_and_claimable() {
     let init = proxy.send_bytes(ADMIN, Vec::<u8>::new());
     assert!(system.run_next_block().succeed.contains(&init));
     let treasury = proxy.id();
-    let addrs = |treasury| launchpad_client::Addrs {
-        rivr_factory: h.factory,
-        wvara: h.wvara,
-        lp_dead: ActorId::from(LP_DEAD),
-        treasury,
-    };
-    h.svc().set_addresses(addrs(treasury)).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.svc().set_treasury(treasury).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
     let token = h.launch("Multisig Fees", "MF").await;
     h.buy(token, BUYER, vara(400)).await;
     let fees = h.info(token).await.protocol_fees;
@@ -170,7 +164,7 @@ async fn bounced_payout_to_a_program_is_recredited_and_claimable() {
     assert_eq!(system.balance_of(treasury), start + fees);
     assert_eq!(h.svc().pending_payout(token, treasury).await.unwrap(), 0);
     assert_eq!(h.liabilities().await, liabilities - fees);
-    h.svc().set_addresses(addrs(actor(TREASURY))).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
+    h.svc().set_treasury(actor(TREASURY)).with_params(|p| p.with_actor_id(actor(ADMIN))).await.unwrap();
 }
 
 /// Every setter validates the resulting config, and a live launch keeps the graduation timeout
