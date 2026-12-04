@@ -26,6 +26,8 @@ import { Mint } from '@/components/common/token-mint'
 import { CurveTokenSkeleton, CurveTokenView } from '@/components/sections/tokens/curve/curve-token-view'
 import { useLaunchInfo } from '@/lib/sails/use-launchpad'
 import { CURVE_ENABLED } from '@/lib/consts'
+import { CLASSIC_POWERS_NOTICE, classicPowers } from '@/lib/classic/powers'
+import { useClassicRoles } from '@/lib/sails/use-classic-roles'
 
 export interface IToken {
 	description: string
@@ -51,6 +53,44 @@ export interface IToken {
 
 type Props = {
 	token: IToken
+}
+
+/** The live powers over this token (audit M-12): read from the token program, or a static notice. */
+function CreatorPowers({
+	roles,
+	failed,
+	me,
+	creator,
+}: {
+	roles: ReturnType<typeof useClassicRoles>['data']
+	failed: boolean
+	me?: string
+	creator?: string
+}) {
+	const powers = roles ? classicPowers(roles) : []
+	const who = (holders: string[]) =>
+		holders
+			.slice(0, 3)
+			.map((h) => (h === me?.toLowerCase() ? 'you' : h === creator?.toLowerCase() ? `the creator (${prettyWord(h, 4)})` : prettyWord(h, 4)))
+			.join(', ') + (holders.length > 3 ? ` and ${holders.length - 3} more` : '')
+	return (
+		<div className="w-full rounded-xl border border-[#FFB547]/40 bg-[#FFB547]/[6%] p-4 text-[12px] leading-relaxed text-[#FDFDFD]/85">
+			<p className="mb-1 font-semibold text-[#FFB547]">Classic token: its roles are live</p>
+			{!roles ? (
+				<p>{failed ? CLASSIC_POWERS_NOTICE : 'Reading the token’s roles from the chain…'}</p>
+			) : powers.length === 0 ? (
+				<p>No account holds a mint, burn or admin role on this token: its supply and details can no longer be changed.</p>
+			) : (
+				<ul className="flex list-disc flex-col gap-1 pl-4">
+					{powers.map((p) => (
+						<li key={p.role}>
+							{p.role}: {who(p.holders)} {p.can}.
+						</li>
+					))}
+				</ul>
+			)}
+		</div>
+	)
 }
 
 /** `showHost` spells out where the link goes; used for websites, which may be any https host. */
@@ -80,6 +120,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 	// Curve tokens have a fixed supply and no roles to mint or burn; their stats live in the curve block.
 	const { data: launch, isLoading: launchLoading } = useLaunchInfo(id, CURVE_ENABLED)
 	const isCurve = !!launch
+	const { data: roles, isError: rolesError } = useClassicRoles(id, !launchLoading && !isCurve)
 
 	const onCopyLink = async () => {
 		if (window) {
@@ -226,6 +267,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 						)}
 					</div>
 				</div>
+				<CreatorPowers roles={roles} failed={rolesError} me={walletAccount?.decodedAddress} creator={token.createdBy} />
 				<dl className="grid w-full max-w-[520px] grid-cols-2 gap-x-6 gap-y-2 rounded-xl border border-[#2E3B55] bg-[#0F1B34]/50 p-4 text-[12px] sm:grid-cols-4 lg:w-auto">
 					{stats.map(([k, v]) => (
 						<div key={k} className="flex min-w-0 flex-col gap-0.5">
