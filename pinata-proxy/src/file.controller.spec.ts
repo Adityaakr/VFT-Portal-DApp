@@ -26,6 +26,8 @@ function setup(
     perIp?: number;
     dayCount?: number;
     dayBytes?: number;
+    softCount?: number;
+    afterSoft?: number;
     turnstile?: string;
     requireOrigin?: boolean;
   } = {},
@@ -33,7 +35,13 @@ function setup(
   const limits = {
     accepted: new SlidingWindowLimiter(opts.perIp ?? 2),
     attempts: new SlidingWindowLimiter(1000),
-    daily: new DailyCaps(opts.dayCount ?? 100, opts.dayBytes ?? 1_000_000),
+    daily: new DailyCaps({
+      softCount: opts.softCount ?? opts.dayCount ?? 100,
+      softBytes: opts.dayBytes ?? 1_000_000,
+      hardCount: opts.dayCount ?? 100,
+      hardBytes: opts.dayBytes ?? 1_000_000,
+      perClientAfterSoft: opts.afterSoft ?? 2,
+    }),
     gate: new ConcurrencyGate(1),
   } as any;
   const pinata = { uploadFile: jest.fn(async () => 'QmHash') };
@@ -129,7 +137,7 @@ describe('upload limits in the controller', () => {
     expect(guard.canActivate(ctx('2001:db8:1:3::1'))).toBe(true);
   });
 
-  it('rejects beyond the daily caps before pinning', async () => {
+  it('rejects beyond the hard daily ceiling before pinning', async () => {
     const byCount = setup({ perIp: 100, dayCount: 1 });
     await byCount.controller.upload([file()], {}, { ip: '203.0.113.1' });
     const r = await rejection(
@@ -154,6 +162,49 @@ describe('upload limits in the controller', () => {
     expect(byBytes.pinata.uploadFile).toHaveBeenCalledTimes(1);
     // The refused upload did not use up the other client's per-IP budget.
     expect(byBytes.limits.accepted.hasRoom('203.0.113.2')).toBe(true);
+  });
+
+  it('M-25: a used-up daily budget is no off switch for clients that have not uploaded', async () => {
+    let now = Date.UTC(2026, 0, 15, 1);
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    const { controller, guard, ctx, pinata } = setup({
+      perIp: 20,
+      softCount: 1000,
+      dayCount: 10_000,
+      afterSoft: 2,
+    });
+    // The audit's reproduction: 50 IPv6 /64s of one /56, 20 tiny "images" each.
+    const attacker = (b: number) => `2001:db8:0:${b.toString(16)}::1`;
+    for (let b = 0; b < 50; b++) {
+      for (let i = 0; i < 20; i++) {
+        expect(guard.canActivate(ctx(attacker(b)))).toBe(true);
+        await controller.upload([file()], {}, { ip: attacker(b) });
+      }
+    }
+    expect(pinata.uploadFile).toHaveBeenCalledTimes(1000);
+    // Before: every client got 503 DAILY_CAP_REACHED until 00:00 UTC.
+    const honest = { ip: '198.51.100.20' };
+    expect(guard.canActivate(ctx(honest.ip))).toBe(true);
+    await expect(controller.upload([file()], {}, honest)).resolves.toEqual([
+      { fileName: contentName(PNG), ipfsHash: 'QmHash' },
+    ]);
+    // An hour later the attacker's hourly limit is free again, its daily share is not.
+    now += 3600_000 + 1;
+    const g = (() => {
+      try {
+        guard.canActivate(ctx(attacker(7)));
+      } catch (e) {
+        return { status: e.getStatus(), code: e.getResponse().code };
+      }
+    })();
+    expect(g).toEqual({ status: 429, code: 'DAILY_CLIENT_LIMIT' });
+    const r = await rejection(
+      controller.upload([file()], {}, { ip: attacker(7) }),
+    );
+    expect(r.status).toBe(429);
+    expect((r.body as any).code).toBe('DAILY_CLIENT_LIMIT');
+    expect(pinata.uploadFile).toHaveBeenCalledTimes(1001);
+    expect(logged.join('\n')).toContain('upload from 198.51.100.20');
   });
 
   it('refunds the daily budget when the pin fails and logs the message only', async () => {

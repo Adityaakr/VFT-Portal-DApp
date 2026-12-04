@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import * as https from 'https';
+import { turnstileSecret } from './config';
 
 export const TURNSTILE_VERIFY_URL =
   'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -98,9 +99,12 @@ export async function verifyTurnstile(
 @Injectable()
 export class TurnstileService {
   private logger = new Logger(TurnstileService.name);
-  private readonly secret = process.env.TURNSTILE_SECRET?.trim() || undefined;
+  private readonly secret = turnstileSecret(process.env);
 
-  /** False when TURNSTILE_SECRET is unset: uploads are then accepted without a token. */
+  /**
+   * False when TURNSTILE_SECRET is unset (outside production, or with
+   * ALLOW_UPLOADS_WITHOUT_TURNSTILE=true): uploads are then accepted without a token.
+   */
   get enabled(): boolean {
     return this.secret !== undefined;
   }

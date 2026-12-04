@@ -95,3 +95,24 @@ export function boolEnv(env: Env, name: string, def: boolean): boolean {
 export function requireOrigin(env: Env): boolean {
   return boolEnv(env, 'REQUIRE_ORIGIN', isProduction(env));
 }
+
+/**
+ * The Cloudflare Turnstile secret, or undefined when uploads run without the check. Production
+ * refuses to start without it: the per-IP limits alone let anyone with a few dozen addresses use
+ * up the daily budget, so running unprotected must be an explicit choice
+ * (`ALLOW_UPLOADS_WITHOUT_TURNSTILE=true`).
+ */
+export function turnstileSecret(env: Env): string | undefined {
+  const secret = env.TURNSTILE_SECRET?.trim() || undefined;
+  if (
+    !secret &&
+    isProduction(env) &&
+    !boolEnv(env, 'ALLOW_UPLOADS_WITHOUT_TURNSTILE', false)
+  ) {
+    throw new ConfigError(
+      'TURNSTILE_SECRET must be set when NODE_ENV=production (and NEXT_PUBLIC_TURNSTILE_SITE_KEY ' +
+        'in the frontend). To run without the check anyway, set ALLOW_UPLOADS_WITHOUT_TURNSTILE=true.',
+    );
+  }
+  return secret;
+}

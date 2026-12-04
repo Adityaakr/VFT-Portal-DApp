@@ -9,6 +9,7 @@ import {
   describeProxyTrust,
   requireOrigin,
   trustProxyHops,
+  turnstileSecret,
 } from './config';
 
 // Time limits for a 5 MB upload: headers, then the whole request, then an idle socket (the last
@@ -26,9 +27,17 @@ async function bootstrap() {
   // upload guard); both values are validated before anything starts.
   const allowed = allowedOrigins(process.env);
   requireOrigin(process.env);
+  // Production refuses to start without Turnstile unless that is opted out explicitly.
+  const turnstile = turnstileSecret(process.env) !== undefined;
   const app = await NestFactory.create<NestExpressApplication>(AppModule);
   app.set('trust proxy', hops);
-  new Logger('Bootstrap').log(describeProxyTrust(hops));
+  const logger = new Logger('Bootstrap');
+  logger.log(describeProxyTrust(hops));
+  if (!turnstile) {
+    logger.warn(
+      'Turnstile is off (TURNSTILE_SECRET is empty): uploads are limited per IP only',
+    );
+  }
   app.enableCors({ origin: allowed });
   const server: Server = await app.listen(Number(process.env.PORT ?? 3000));
   server.headersTimeout = HEADERS_TIMEOUT_MS;

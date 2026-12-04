@@ -5,6 +5,7 @@ import {
   intEnv,
   MAX_TRUST_PROXY_HOPS,
   trustProxyHops,
+  turnstileSecret,
 } from './config';
 
 describe('trustProxyHops', () => {
@@ -71,5 +72,32 @@ describe('intEnv', () => {
     expect(() => intEnv({ X: '0' }, 'X', 7, 1)).toThrow(ConfigError);
     expect(intEnv({ X: '9' }, 'X', 7, 1, 9)).toBe(9);
     expect(() => intEnv({ X: '10' }, 'X', 7, 1, 9)).toThrow(ConfigError);
+  });
+});
+
+describe('turnstileSecret (M-25)', () => {
+  it('is mandatory in production unless the opt-out is explicit', () => {
+    expect(() => turnstileSecret({ NODE_ENV: 'production' })).toThrow(
+      /TURNSTILE_SECRET must be set when NODE_ENV=production/,
+    );
+    expect(() =>
+      turnstileSecret({ NODE_ENV: 'production', TURNSTILE_SECRET: '  ' }),
+    ).toThrow(ConfigError);
+    expect(
+      turnstileSecret({ NODE_ENV: 'production', TURNSTILE_SECRET: ' s3cret ' }),
+    ).toBe('s3cret');
+    expect(
+      turnstileSecret({
+        NODE_ENV: 'production',
+        ALLOW_UPLOADS_WITHOUT_TURNSTILE: 'true',
+      }),
+    ).toBeUndefined();
+    expect(() =>
+      turnstileSecret({
+        NODE_ENV: 'production',
+        ALLOW_UPLOADS_WITHOUT_TURNSTILE: 'yes please',
+      }),
+    ).toThrow(ConfigError);
+    expect(turnstileSecret({})).toBeUndefined();
   });
 });

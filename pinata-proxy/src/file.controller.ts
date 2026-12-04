@@ -25,7 +25,7 @@ import { clientKey } from './client-key';
 import { OriginPolicy } from './origin';
 import { contentName, PinataService } from './pinata.service';
 import { TurnstileService, TURNSTILE_TOKEN_MAX } from './turnstile';
-import { UploadLimits } from './upload-limits';
+import { DailyVerdict, UploadLimits } from './upload-limits';
 
 // Server-side mirrors of the create form's checks: the browser limits are advisory only.
 export const MAX_FILE_BYTES = 5 * 1024 * 1024;
@@ -79,6 +79,25 @@ export function sniffImage(buf: Buffer): string | undefined {
   return undefined;
 }
 
+/** Throws the answer for a daily-budget refusal; returns for `ok`. */
+export function dailyRefusal(verdict: DailyVerdict): void {
+  if (verdict === 'hard') {
+    throw reject(
+      HttpStatus.SERVICE_UNAVAILABLE,
+      'DAILY_CAP_REACHED',
+      'the daily upload limit of this service is reached, try again tomorrow',
+    );
+  }
+  if (verdict === 'client') {
+    // The shared budget is used up: only clients that uploaded little today still get a share.
+    throw reject(
+      HttpStatus.TOO_MANY_REQUESTS,
+      'DAILY_CLIENT_LIMIT',
+      'uploads from your network are limited for today, try again tomorrow',
+    );
+  }
+}
+
 /**
  * Cheap checks that run as a guard, i.e. before multer buffers the upload. First the browser
  * origin (see `originAllowed`), then the client's `clientKey` bucket of `req.ip` (which honours
@@ -114,13 +133,7 @@ export class UploadRateGuard implements CanActivate {
         'too many uploads, try again later',
       );
     }
-    if (this.limits.daily.exhausted()) {
-      throw reject(
-        HttpStatus.SERVICE_UNAVAILABLE,
-        'DAILY_CAP_REACHED',
-        'the daily upload limit of this service is reached, try again tomorrow',
-      );
-    }
+    dailyRefusal(this.limits.daily.check(key));
     return true;
   }
 }
@@ -261,13 +274,7 @@ export class FileController {
         'too many uploads, try again later',
       );
     }
-    if (!this.limits.daily.tryReserve(bytes, reservedAt)) {
-      throw reject(
-        HttpStatus.SERVICE_UNAVAILABLE,
-        'DAILY_CAP_REACHED',
-        'the daily upload limit of this service is reached, try again tomorrow',
-      );
-    }
+    dailyRefusal(this.limits.daily.tryReserve(key, bytes, reservedAt));
     this.limits.accepted.tryRecord(key, reservedAt);
     // The pin name is the content hash: the client's file name is neither logged nor forwarded.
     const names = files.map((file) => contentName(file.buffer));
@@ -291,7 +298,7 @@ export class FileController {
       });
     } catch (error) {
       // Nothing was stored, so the daily budget gets the reservation back (the per-IP count stays).
-      this.limits.daily.refund(bytes, reservedAt);
+      this.limits.daily.refund(key, bytes, reservedAt);
       // Message only: the SDK's error object can carry the API keys in `config.headers`.
       this.logger.error(
         `failed to upload ${names.join(', ')}: ${error?.message}`,
