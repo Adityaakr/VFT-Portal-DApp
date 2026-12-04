@@ -115,22 +115,22 @@ export const GRAD_STEP_INDEX: Record<string, number> = {
 }
 export const GRAD_STEPS_TOTAL = 11
 
-/** Steps after which the pool VARA is still ours to pull back (mirrors `GradStep::is_unwindable`). */
-const UNWINDABLE_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara']
+/** Steps before the deposit into the pair (mirrors `GradStep::is_before_deposit`). */
+const BEFORE_DEPOSIT_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara', 'AddLiquidity']
 
-/** Mirrors the contract's `unwind` precondition so the button only shows when it will work. The
- * timeout is the launch's own (frozen at creation); a failure must persist that long first. */
+/**
+ * Mirrors the contract's `unwind` precondition so the button only shows when it will work: a
+ * graduation that failed before any liquidity reached the pair (`Launch::is_unwindable`), and has
+ * stayed failed for the launch's own timeout (frozen at creation). A launch waiting in `Ready` is
+ * never unwound: anyone can call `graduate` instead.
+ */
 export const isUnwindableNow = (launch: Launch, headBlock?: number) => {
 	if (headBlock === undefined || lockHeld(launch, headBlock) || launch.busy) return false
-	const timeout = Number(launch.graduation_timeout_blocks)
-	if (launch.state === 'Failed')
-		return (
-			UNWINDABLE_STEPS.includes(String(launch.step)) &&
-			launch.failed_since !== null &&
-			headBlock >= Number(launch.failed_since) + timeout
-		)
-	if (launch.state === 'Ready') return headBlock >= Number(launch.ready_at) + timeout
-	return false
+	if (launch.state !== 'Failed') return false
+	if (!BEFORE_DEPOSIT_STEPS.includes(String(launch.step))) return false
+	if (launch.liquidity_added || launch.pre_add_balances !== null) return false
+	if (launch.failed_since === null || launch.failed_since === undefined) return false
+	return headBlock >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
 }
 
 export async function termsHash(version: string): Promise<number[]> {
