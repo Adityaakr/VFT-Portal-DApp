@@ -1,6 +1,8 @@
 # Launchpad (Tokenator Curve Launch): System Dossier
 
-Scope: `contracts/launchpad/launchpad/app/src/{lib.rs,state.rs,curve.rs,wire.rs,service.rs}` (2331 lines).
+> **Note (2026-12-04).** This dossier describes the code as it was in October 2026, when it was written. It is kept as a record and is not updated. The line count and every line number below are from that date; on 2026-12-04 the same five files have 3,630 lines. Since then the `AlignPrice` step, its swaps and its budgets were removed (graduation now has 11 steps plus `Done`), curve tokens are transfer-locked until graduation, a `Stuck` launch state was added, and the admin can no longer change wVARA, the RivrDEX factory, the LP burn address or the token code. Read it as background, not as a description of the current code or a list of what was checked. See `docs/audit/README.md` and `docs/audit-2026-12-03-fixes.md` (audit 2026-12-03 P2C-19 item 17, P2C-18).
+
+Scope: `contracts/launchpad/launchpad/app/src/{lib.rs,state.rs,curve.rs,wire.rs,service.rs}` (2331 lines in October 2026).
 This is a context model, not a findings list. It describes structure, invariants and assumptions. An
 "unenforced assumption" means nothing in the mapped code establishes it. It is not a claim that it is false.
 

@@ -1,3 +1,3 @@
 Third-party wasm used by the launchpad gtests (not committed; rebuild with `scripts/build-vendor-wasm.sh`):
-- rivr_factory.opt.wasm / rivr_pair.opt.wasm: gear-foundation/vara-amm master (awesome-sails pinned to rev 1ec7991), Rust 1.91.0
-- wvara.opt.wasm: gear-tech/awesome-sails rev 1ec7991 `tests/awesome-sails-test/app` (Vft + VftNativeExchange + VftMetadata), Rust 1.91.0
+- rivr_factory.opt.wasm / rivr_pair.opt.wasm: gear-foundation/vara-amm commit 262a01ae3f91edfda54706e10b9ab6bd3a42f917 (awesome-sails pinned to 1ec79913e969b75d016c63c4d78d8eb913eb13b9), Rust 1.91.0. These are built from public source, not read from mainnet (audit 2026-12-03, M-14).
+- wvara.opt.wasm: gear-tech/awesome-sails commit 1ec79913e969b75d016c63c4d78d8eb913eb13b9 `tests/awesome-sails-test/app` (Vft + VftNativeExchange + VftMetadata), Rust 1.91.0. A test stand-in: mainnet wVARA is the bridge token (audit 2026-12-03, P3-09, H-04).

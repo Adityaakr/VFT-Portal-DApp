@@ -1,7 +1,9 @@
 # Tokenator staging rollout (`stg.tokenator.club`)
 
 Status: prepared on local branch `staging` (main + PR #42). Nothing here has been pushed,
-deployed, or applied to production.
+deployed, or applied to production. Sections 2 to 8 were updated on 2026-12-04 with the service
+settings after the 2026-12-03 audit fixes (`docs/audit-2026-12-03-fixes.md`); every variable
+name below is one the code reads.
 
 ## 1. Current production setup (verified 2026-10-29)
 
@@ -25,9 +27,9 @@ Keep production projects/branches untouched; add parallel staging resources.
 | Frontend | **New** Vercel project `tokenator-stg`, root `frontend`, Production Branch `staging`, domain `stg.tokenator.club`. |
 | DNS | `stg.tokenator.club` is attached to `tokenator-stg` only. `tokenator.club` stays attached to `tokenator`. Vercel creates the specific overriding record; the wildcard remains for everything else. |
 | Indexer | New Railway service from `indexer/Dockerfile-indexer`, staging branch, pointed at a **new** Postgres. |
-| Explorer | New Railway service from `indexer/Dockerfile-explorer`, same staging Postgres. Expose as `explorer-stg.tokenator.club` (CNAME → Railway) or use the Railway URL. |
+| Explorer | New Railway service from `indexer/Dockerfile-explorer` (runs `serve:prod`: a gateway on `GQL_PORT` in front of the GraphQL server), same staging Postgres. Expose as `explorer-stg.tokenator.club` (CNAME → Railway) or use the Railway URL. |
 | pinata-proxy | New Railway service from `pinata-proxy/Dockerfile`, staging branch. Expose as `pinata-proxy-stg.tokenator.club` or use the Railway URL. |
-| voucher-server + keeper | New Railway service from `voucher-server/Dockerfile` (added on this branch), staging branch. |
+| voucher-server + keeper | **Two** new Railway services from the same `voucher-server/Dockerfile` image (`node:22-alpine`), staging branch: one with `MODE=api` (voucher API), one with `MODE=keeper`. Each has its own volume at `/data`. |
 | Launchpad contract | **Separate** program id with staging admin/treasury/issuer/keeper wallets. Never reuse production keys or the production factory. |
 | Classic VFT factory | Reuse factory B `0x729f…` (same address already baked into production) so the classic flow is a real regression test. |
 
@@ -38,6 +40,8 @@ Never paste these into `main`, the `tokenator` Vercel project, or production Rai
 ### Frontend — Vercel `tokenator-stg`
 
 All `NEXT_PUBLIC_*` values are inlined at **build** time. Changing them requires a new deployment.
+Docker builds no longer read a local `.env.local` (`frontend/.dockerignore` excludes `.env` and
+`.env.*`): pass each `NEXT_PUBLIC_*` value as a `--build-arg`.
 
 | Variable | Staging value |
 | --- | --- |
@@ -49,6 +53,18 @@ All `NEXT_PUBLIC_*` values are inlined at **build** time. Changing them requires
 | `NEXT_PUBLIC_LAUNCHPAD_ADDRESS` | **staging** launchpad program id (must be exactly 66 chars: `0x` + 64 hex). Empty disables all Curve UI. |
 | `NEXT_PUBLIC_VOUCHER_API` | staging voucher server URL (optional; empty = creators pay their own gas) |
 | `NEXT_PUBLIC_RIVRDEX_APP` | `https://app.rivrdex.io` (link only; there is no staging RivrDEX) |
+| `NEXT_PUBLIC_TURNSTILE_SITE_KEY` | site key of the Cloudflare Turnstile widget whose secret is the staging proxy's `TURNSTILE_SECRET` |
+
+Run-time, server-only variables (never `NEXT_PUBLIC_*`):
+
+| Variable | Staging value |
+| --- | --- |
+| `GQL_TRUSTED_CLIENT_TOKEN` | the same value as the staging explorer's `GQL_TRUSTED_CLIENT_TOKEN` (at least 32 characters). Server-rendered token pages send it as `x-api-key`, so they are not rate-limited together with browsers. |
+| `CSP_REPORT_URI` | optional https URL that receives Content-Security-Policy violation reports |
+
+The Content-Security-Policy is always enforced (`frontend/src/proxy.ts`, with a per-request
+nonce) on Vercel and under `next start` alike. There is no `CSP_ENFORCE` switch. The policy
+allows the origins of the build-time `NEXT_PUBLIC_*` values.
 
 ### Indexer — Railway staging
 
@@ -57,87 +73,158 @@ All `NEXT_PUBLIC_*` values are inlined at **build** time. Changing them requires
 | `DB_URL` (or `DB_HOST/DB_PORT/DB_NAME/DB_USER/DB_PASS`) | **staging** Postgres only |
 | `STATE_SCHEMA` | `memecoin_processor_stg` (must differ from production) |
 | `RPC_ENDPOINT` | same mainnet archive RPC as production |
-| `FACTORY_PROGRAM` | `0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3` |
+| `FACTORY_PROGRAM` | comma-separated list of every live Classic factory; for staging `0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3`. At startup the indexer compares it with the factory row in the database and refuses to start if a recorded factory is not listed. |
+| `FACTORY_PROGRAM_RETIRED` | factories dropped on purpose (empty for a new database) |
 | `MIN_BLOCK_NUMBER` | recent block, not genesis (fresh DB + full reindex is expensive) |
 | `RATE_LIMIT` | same as production |
-| `DNS_API_URL` / `DNS_PROGRAM_NAME` | leave unset: `FACTORY_PROGRAM` is authoritative and DNS is only used when it is missing |
+| `DNS_API_URL` / `DNS_PROGRAM_NAME` | leave unset. DNS is used only when `DNS_API_URL` is set and `FACTORY_PROGRAM` is not; `DNS_API_URL` must be https, and the first answer is pinned in the database |
 | `LAUNCHPAD_PROGRAM` | the launchpad id, set **before** the launchpad is used; the indexer records it and refuses to start with a different one |
 
 ### Explorer — Railway staging
 
-`DB_URL` (staging Postgres), `GQL_PORT`, and the usual squid GraphQL server settings.
+| Variable | Staging value |
+| --- | --- |
+| `DB_URL` | staging Postgres |
+| `GQL_PORT` | public port of the gateway |
+| `GQL_UPSTREAM_PORT` | default `GQL_PORT + 1`; the GraphQL server behind the gateway listens there. Never publish it. |
+| `GQL_TRUST_PROXY_HOPS` | **required**: `1` on Railway. `serve:prod` refuses to start without it. To check it, set `GQL_LOG_CLIENT_ADDRESS=yes`, send a request with `X-Forwarded-For: 198.51.100.1` and confirm the gateway's "POST from <address>" line shows your real address; then remove `GQL_LOG_CLIENT_ADDRESS`. |
+| `GQL_TRUSTED_CLIENT_TOKEN` | optional, at least 32 characters, same value as the frontend's. Requests that send it as `x-api-key` skip the per-client limits. |
+| `GQL_RATE_LIMIT_PER_MINUTE` 600, `GQL_RATE_LIMIT_BURST` 120, `GQL_MAX_CONCURRENT_PER_CLIENT` 4, `GQL_MAX_CONCURRENT` 16, `GQL_MAX_REQUEST_BYTES` 65536, `GQL_MAX_RESPONSE_BYTES` 8388608, `GQL_REQUEST_TIMEOUT_MS` 20000 | optional limits; the defaults are shown |
+| `GQL_DB_CONNECTION_POOL_SIZE` | default 5. Keep this pool + the processor's connections + 5 below Postgres `max_connections`. |
 
 ### pinata-proxy — Railway staging
 
 | Variable | Staging value |
 | --- | --- |
 | `PINATA_API_KEY` / `PINATA_SECRET_API_KEY` | separate keys preferred |
-| `ALLOWED_ORIGINS` | `https://stg.tokenator.club,http://localhost:3000` |
+| `NODE_ENV` | `production` (set by the image) |
+| `ALLOWED_ORIGINS` | every frontend origin that uploads: `https://stg.tokenator.club`, plus any preview host that must upload. An upload from an origin not listed is refused (403). |
+| `REQUIRE_ORIGIN` | on in production (the default when `NODE_ENV=production`) |
+| `TURNSTILE_SECRET` | **required** in production, with the frontend's `NEXT_PUBLIC_TURNSTILE_SITE_KEY` of the same widget. Without it the service refuses to start unless `ALLOW_UPLOADS_WITHOUT_TURNSTILE=true` is set knowingly. |
 | `UPLOADS_PER_IP_PER_HOUR` | `20` |
-| `TRUST_PROXY_HOPS` | `1` behind Railway's proxy (verify `req.ip` first) |
+| `MAX_UPLOADS_PER_DAY` / `MAX_UPLOAD_BYTES_PER_DAY` | daily soft cap (defaults 1000 uploads and 1 GiB) |
+| `UPLOADS_PER_IP_AFTER_DAILY_SOFT_CAP` | `2` |
+| `HARD_MAX_UPLOADS_PER_DAY` / `HARD_MAX_UPLOAD_BYTES_PER_DAY` | default 10 × the soft cap; cannot be lower than the soft cap |
+| `MAX_CONCURRENT_UPLOADS_PER_IP` | `2` |
+| `UPLOAD_BODY_TIMEOUT_MS` | `20000` |
+| `TRUST_PROXY_HOPS` | `1` behind Railway's proxy; required in production; a value above 5 is refused. Verify it: send an upload with `X-Forwarded-For: 198.51.100.1` and check that the "upload from <ip>" log line shows your real address. |
 | `PORT` | `3000` |
+
+Reaching `MAX_UPLOADS_PER_DAY` no longer stops uploads: it logs a warning and limits each client
+to `UPLOADS_PER_IP_AFTER_DAILY_SOFT_CAP` uploads for the rest of the UTC day; only the hard
+ceiling answers 503 to everyone.
 
 ### voucher-server / keeper — Railway staging
 
+Two services from the same image. Each holds one key only and has its own persistent volume at
+`/data`.
+
+`MODE=api` (voucher API):
+
 | Variable | Staging value |
 | --- | --- |
+| `MODE` | `api` |
 | `NODE_ADDRESS` | `wss://rpc.vara.network` |
-| `LAUNCHPAD_ADDRESS` | staging launchpad program id |
+| `LAUNCHPAD_ADDRESS` | staging launchpad program id (`0x` + 64 lowercase hex) |
 | `ISSUER_SEED` | **new** staging wallet, small balance |
-| `KEEPER_SEED` | **new** staging wallet, different from issuer, small balance |
 | `ALLOWED_ORIGINS` | `https://stg.tokenator.club` |
-| `STATE_FILE` | `/data/voucher-state.json` with a persistent Railway volume mounted at `/data` |
+| `STATE_FILE` | `/data/voucher-state.json` (the image default), on this service's volume |
+| `STATE_FILE_INIT` | `yes` on the very first start only, then remove it. With `NODE_ENV=production` (the image) a missing state file disables issuing. |
 | `PORT` | `4010` |
-| `TRUST_PROXY_HOPS` | `1` behind Railway's proxy (`TRUST_PROXY=true` still means 1) |
-| `DAILY_BUDGET_VARA`, `KEEPER_DAILY_BUDGET_VARA` | hard daily spend caps for the two wallets (default 2000 each) |
-| `MAX_VOUCHER_VARA`, `RESERVE_MARGIN_VARA`, `KEEPER_MAX_GAS` | defaults in `voucher-server/.env.example` |
-| `LAUNCH_GAS`, `VOUCHER_DURATION_BLOCKS`, `RATE_LIMIT_HOURS`, `KEEPER_INTERVAL_MS`, `PER_IP_PER_HOUR`, `GLOBAL_PER_HOUR`, `ISSUER_FLOOR_VARA` | copy from `voucher-server/.env.example` |
+| `TRUST_PROXY_HOPS` | `1` behind Railway's proxy (`TRUST_PROXY=true` still means 1). The service logs a one-time WARNING when the value does not match the proxies; check the logs after the first requests and correct it until the WARNING never appears. |
+| `DAILY_BUDGET_VARA` | hard daily cap on VARA put into vouchers (default 700) |
+| `MAX_VOUCHER_VARA`, `RESERVE_MARGIN_VARA`, `LAUNCH_GAS`, `VOUCHER_DURATION_BLOCKS`, `RATE_LIMIT_HOURS`, `PER_IP_PER_HOUR`, `GLOBAL_PER_HOUR`, `REQUESTS_PER_IP_PER_MINUTE`, `SIGNATURE_CHECKS_PER_SECOND`, `ISSUER_FLOOR_VARA` | copy from `voucher-server/.env.example` |
+
+`MODE=keeper`:
+
+| Variable | Staging value |
+| --- | --- |
+| `MODE` | `keeper` |
+| `NODE_ADDRESS`, `LAUNCHPAD_ADDRESS` | as for the API |
+| `KEEPER_SEED` | **new** staging wallet, different from the issuer, small balance |
+| `KEEPER_STATE_FILE` | `/data/keeper-state.json` (the image default), on this service's own volume |
+| `KEEPER_DAILY_BUDGET_VARA` | hard daily cap on the keeper's gas (default 2000) |
+| `KEEPER_TIP_VARA`, `KEEPER_MAX_TIP_VARA` | tip on every keeper transaction, doubled per failed or blocked attempt on a launch up to the maximum (defaults 0.01 and 1) |
+| `KEEPER_FAST_RETRIES` | the keeper's own failures retried in the next block before backoff starts (default 3) |
+| `WVARA_ADDRESS` | wVARA whose pause state is watched; empty = the launchpad's configured wVARA |
+| `KEEPER_INTERVAL_MS`, `KEEPER_MAX_GAS` | copy from `voucher-server/.env.example` |
+
+Each service answers `GET /health` with `ok` and `mode`; the keeper also reports
+`keeper.canSend`, `keeper.balance` and `wvara.paused`. Alert on every log line that contains
+`ALERT`.
+
+A sponsored launch needs a wallet signature over five lines (`voucher-server/src/auth.ts`):
+
+```
+Tokenator gas sponsorship
+chain: <genesis hash>
+launchpad: <launchpad program id>
+address: <0x + 64 hex public key>
+timestamp: <unix ms>
+```
+
+`POST /voucher` takes `{ address, timestamp, signature }`; the service fills in its own chain
+and launchpad, which `/health` returns as `genesis` and `launchpad`.
 
 ### Contracts — staging launchpad
 
-Deploy with `contracts/launchpad` config: staging `treasury` and admin, `vft_code_id`
-(uploaded `tokenator_vft.opt.wasm` or the live factory code id), mainnet `rivr_factory`,
-mainnet `wvara`, `lp_dead = 0x0101…01`, plus the runbook values in
-`docs/audit/runbook.md`. Record the program id; it goes into `LAUNCHPAD_PROGRAM` and
+Build the deployable wasm with `cargo build --release --locked` and binaryen 132:
+`contracts/launchpad/scripts/wasm-hashes.sh --check` does that build and compares
+`launchpad.opt.wasm`, `tokenator_vft.opt.wasm` and the `Cargo.lock` hash with
+`contracts/launchpad/wasm-hashes.txt`. Deploy with `devnet/src/deploy-mainnet.ts` (see
+`docs/audit/runbook.md`): it checks the wasm against `wasm-hashes.txt`, uploads
+`tokenator_vft.opt.wasm` as the token code, uses the mainnet RivrDEX factory and wVARA and
+`lp_dead = 0x0101…01`, takes a staging `TREASURY`, `RAISE_TARGET_VARA` and `FINAL_ADMIN`, tops up
+the reserve, and does not finish until `FINAL_ADMIN` has accepted the admin role. Record the
+program id; it goes into `LAUNCHPAD_PROGRAM`, `LAUNCHPAD_ADDRESS` and
 `NEXT_PUBLIC_LAUNCHPAD_ADDRESS`.
 
 ## 4. Deployment order (staging)
 
-1. **Branch** — `staging` exists locally (main + PR #42 fast-forward). Push and protect it
+1. **Branch**: `staging` exists locally (main + PR #42 fast-forward). Push and protect it
    only after approval. Do not merge PR #42 into `main`.
-2. **Contracts** — external audit sign-off first. Build and hash-check, upload the VFT code,
-   deploy the launchpad, `TopUpReserve`, `SetAdmin` to the staging multisig. Record ids.
-3. **Indexer + explorer** — create staging Postgres, deploy indexer so migration
-   `1792413001821-Data.js` runs on the staging DB only, then explorer. Verify the new
+2. **Contracts**: external audit sign-off first. Build and hash-check, then run
+   `deploy-mainnet.ts`: it uploads the VFT code, deploys the launchpad, tops up the reserve and
+   nominates `FINAL_ADMIN`, and finishes only after `FINAL_ADMIN` has called `AcceptAdmin`.
+   Record ids.
+3. **Indexer + explorer**: create staging Postgres, deploy indexer so the migrations from
+   `1792413001821-Data.js` on run on the staging DB only, then explorer. Verify the new
    `curveLaunch`/`curveTrade`/`curveCandle` queries and `coin.kind`.
-4. **voucher-server / keeper** — deploy with the staging wallets and volume. Confirm it sees
-   the staging launchpad and that only `https://stg.tokenator.club` gets CORS.
-5. **pinata-proxy** — deploy staging; confirm browser uploads from `stg` work.
-6. **Frontend** — create Vercel `tokenator-stg`, set the env above, deploy from `staging`,
-   attach `stg.tokenator.club`, verify production project/domain are unchanged.
+4. **voucher-server / keeper**: deploy the `MODE=api` and `MODE=keeper` services with the
+   staging wallets and their volumes (`STATE_FILE_INIT=yes` on the API's first start only).
+   Confirm both `/health` answers name the staging launchpad, that only
+   `https://stg.tokenator.club` gets CORS, and that the `TRUST_PROXY_HOPS` WARNING does not
+   appear.
+5. **pinata-proxy**: deploy staging; confirm browser uploads from `stg` work.
+6. **Frontend**: create Vercel `tokenator-stg`, set the env above (build-time
+   `NEXT_PUBLIC_*` and run-time `GQL_TRUSTED_CLIENT_TOKEN`), deploy from `staging`, attach
+   `stg.tokenator.club`, verify production project/domain are unchanged.
 
 Indexer must be live before the frontend is pointed at it; the frontend reads the new fields.
 
 ## 5. Build commands
 
 ```bash
-# Contracts (68 tests; wasm hashes)
+# Contracts (92 tests; wasm hashes)
 cd contracts/launchpad
-cargo test
-./scripts/wasm-hashes.sh --check
+./scripts/build-vendor-wasm.sh     # once: RivrDEX and wVARA wasm for the tests (pinned commits)
+cargo test --release
+./scripts/wasm-hashes.sh --check   # cargo build --release --locked, binaryen 132
 
 # Indexer
 cd indexer
 npm ci
 npm run build
-npm run migrations:apply   # staging DB only
+npm run migrations:apply   # staging DB only (npm start also applies them)
 npm start
+GQL_TRUST_PROXY_HOPS=1 npm run serve:prod   # explorer: refuses to start without GQL_TRUST_PROXY_HOPS
 
 # voucher-server
 cd voucher-server
 pnpm install
 pnpm typecheck
 pnpm test
+pnpm start:api              # MODE=api; pnpm start:keeper for MODE=keeper
 
 # Frontend (no Curve, production-like)
 cd frontend
@@ -147,9 +234,12 @@ NEXT_PUBLIC_LAUNCHPAD_ADDRESS= pnpm build
 # Frontend (Curve enabled — use the real staging address, 66 chars)
 NEXT_PUBLIC_LAUNCHPAD_ADDRESS=0x… NEXT_PUBLIC_VOUCHER_API=https://… pnpm build
 
+# Frontend Docker image: every NEXT_PUBLIC_* value as a build arg (.env files are not copied)
+docker build --build-arg NEXT_PUBLIC_LAUNCHPAD_ADDRESS=0x… --build-arg NEXT_PUBLIC_EXPLORER=https://… .
+
 # Devnet full lifecycle (local gear --dev --tmp only)
 cd devnet
-pnpm install && pnpm deploy && pnpm smoke
+pnpm install && pnpm run deploy:local && pnpm smoke
 ```
 
 ## 6. Smoke tests
@@ -162,7 +252,8 @@ Classic flow (must be unchanged):
 Curve flow:
 1. Launch a token on the staging launchpad with a small raise target; confirm progress/quote.
 2. Buy and sell; confirm `curveTrade`, candles and `coin.kind` in staging explorer.
-3. Let the keeper graduate it; verify RivrDEX pair, LP burned, VFT roles renounced.
+3. Let the keeper graduate it; verify RivrDEX pair, LP burned, VFT roles renounced. Check both
+   voucher-server `/health` answers (`keeper.canSend` true, `wvara.paused` false).
 4. Claim creator fees; check the `curveLaunch` status transitions.
 5. Repeat with `NEXT_PUBLIC_LAUNCHPAD_ADDRESS` empty in a preview build: all Curve surfaces must disappear and classic creation must still work.
 
@@ -178,12 +269,17 @@ Production regression:
 - **Vercel:** create `tokenator-stg` (root `frontend`, Node 24), set staging env vars, add
   `stg.tokenator.club`; leave `tokenator` and `tokenator.club` untouched.
 - **Vercel DNS:** optional CNAMEs `explorer-stg` / `pinata-proxy-stg` → Railway targets.
-- **Railway:** create the staging environment, Postgres, and the four services; set vars and
-  a volume for the voucher state. Ensure production services track `main` only.
+- **Railway:** create the staging environment, Postgres, and the five services (indexer,
+  explorer, pinata-proxy, voucher API, keeper); set vars and one volume each for the voucher
+  API and the keeper. Ensure production services track `main` only.
 - **Pinata:** create staging API keys (or consciously reuse production keys).
+- **Cloudflare Turnstile:** create a widget for `stg.tokenator.club`; its site key goes to the
+  frontend, its secret to the proxy.
 - **Wallets:** create and fund staging admin/treasury/issuer/keeper; store seeds only in the
   Railway secret store.
-- **Contracts:** external audit sign-off, mainnet deploy, `TopUpReserve`, `SetAdmin`.
+- **Contracts:** external audit sign-off, mainnet deploy with `deploy-mainnet.ts` (it tops up
+  the reserve and nominates `FINAL_ADMIN`), then `AcceptAdmin` from `FINAL_ADMIN`. Whether
+  `FINAL_ADMIN` is a multisig is an operations decision.
 
 ## 8. Risks
 
@@ -195,16 +291,21 @@ Production regression:
   attaching it to `tokenator` would serve production there.
 - **Accidental prod rollout:** keep PR #42 off `main`. Ensure Vercel `tokenator` has no Git
   branch that points at `staging`, and Railway production services do not watch `staging`.
-- **Migrations:** `1792413001821` is additive but performs `ALTER TABLE coin`. Run it only on
-  the staging database.
-- **pinata-proxy:** the PR replaces permissive CORS with an allowlist and adds rate limits.
-  Shipping it to production without the production origin would break uploads; test on staging.
-- **Keeper:** without it, filled curves stay stuck. Run it in staging or trigger graduation
-  manually.
+- **Migrations:** `1792413001821` is additive but performs `ALTER TABLE coin`; the later ones
+  (`1796256000000`, `1796400000000`, `1796400000001`) also alter tables and add indexes. Run
+  them only on the staging database.
+- **pinata-proxy:** the PR replaces permissive CORS with an allowlist and adds rate limits; in
+  production it also requires an Origin header and a Turnstile token. Shipping it to production
+  without the production origin in `ALLOWED_ORIGINS` and the Turnstile keys on both sides would
+  break uploads; test on staging.
+- **Keeper:** without it, sold-out curves wait in `Ready` (they are never unwound by time)
+  until someone calls `Graduate`. Run it in staging or trigger graduation manually.
 - **Legacy k8s:** the old `staging` branch workflows deploy `tokenator-stg` to EKS and assume
   DNS points at an ingress. They conflict with the Vercel DNS setup; do not enable them.
-- **Docker path:** the PR's frontend Dockerfile did not pass the three new `NEXT_PUBLIC_*`
-  args; that is patched on this branch so Curve is not silently disabled in a container build.
+- **Docker path:** the frontend Dockerfile takes every `NEXT_PUBLIC_*` value as a build arg and
+  the build no longer reads a local `.env.local`. A missing build arg silently disables Curve
+  in a container build; a missing `NEXT_PUBLIC_TURNSTILE_SITE_KEY` removes the widget, and a
+  proxy that requires Turnstile then refuses every upload.
 
 ## 9. What was changed on this branch
 
