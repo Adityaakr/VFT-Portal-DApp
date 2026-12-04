@@ -73,16 +73,12 @@ function parseAmount(side: Side, raw: string, decimals: number | undefined): big
 	}
 }
 
-/** What a redemption is, per state. Amounts always come from the contract's own `quote_sell`. */
-const REDEEM_TEXT: Record<string, string> = {
-	Aborted:
-		'Graduation was unwound and buying is closed. Redeeming returns your share of the VARA this launch holds, in proportion to the tokens you hand back, with no fee.',
-	Stuck:
-		'The RivrDEX pair kept this launch’s pool VARA without creating the pool, so graduation cannot finish and buying is closed. Redeeming returns your share of the VARA this launch still holds, in proportion to the tokens you hand back, with no fee. After the graduation timeout anyone can unwind to recover what RivrDEX returns.',
-}
+/** What a redemption is. Amounts always come from the contract's own `quote_sell`. */
+const REDEEM_TEXT =
+	'Graduation was unwound and buying is closed. Redeeming returns your share of the VARA this launch holds, in proportion to the tokens you hand back, with no fee.'
 
 export function TradePanel({ token, launch, symbol }: Props) {
-	// Sell-only: an unwound or stuck launch, where selling is a fee-free pro-rata redemption.
+	// Sell-only: an unwound launch, where selling is a fee-free pro-rata redemption.
 	const aborted = isRedeemState(launch)
 	const [side, setSide] = useState<Side>(aborted ? 'sell' : 'buy')
 	const [amount, setAmount] = useState('')
@@ -132,6 +128,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 		blocker = `Graduating · step ${GRAD_STEP_INDEX[launch.step] ?? 1}/${GRAD_STEPS_TOTAL}`
 	else if (launch.busy) blocker = 'A trade is settling, try again in a moment'
 	else if (launch.state === 'Failed') blocker = 'Graduation paused'
+	else if (String(launch.state) === 'Stuck') blocker = 'Graduation stuck: unwindable after the timeout'
 	else if (!tradable) blocker = 'Trading is closed on this curve'
 	else if (parsed === undefined) blocker = side === 'buy' ? 'Enter a VARA amount' : `Enter a ${symbol} amount`
 	else if (side === 'buy' && amountUnits > ZERO && amountUnits < minTrade)
@@ -232,7 +229,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				]}
 			/>
 			{aborted && (
-				<p className="text-[12px] text-[#FDFDFD]/80">{REDEEM_TEXT[String(launch.state)] ?? REDEEM_TEXT.Aborted}</p>
+				<p className="text-[12px] text-[#FDFDFD]/80">{REDEEM_TEXT}</p>
 			)}
 
 			<Input
@@ -365,8 +362,8 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				</>
 			)}
 			{isUnwindableNow(launch, config?.headBlock) &&
-				actionButton('Unwind and reopen sells', onUnwind, true)}
-			{!['Ready', 'Failed', 'Graduating'].includes(launch.state) && (
+				actionButton('Unwind and open redemptions', onUnwind, true)}
+			{!['Ready', 'Failed', 'Graduating', 'Stuck'].includes(String(launch.state)) && (
 				<button
 					type="button"
 					onClick={onSubmit}

@@ -58,10 +58,10 @@ export const isTradable = (launch: Launch | null | undefined, headBlock?: number
 
 /**
  * States in which `sell` is a fee-free, pro-rata redemption of the VARA the launch still holds:
- * an unwound graduation (`Aborted`) and one whose pool VARA a pair kept (`Stuck`). The contract
- * prices it; the UI always shows the on-chain `quote_sell`.
+ * an unwound graduation (`Aborted`). The contract prices it; the UI always shows the on-chain
+ * `quote_sell`. A `Stuck` launch (the pair kept the pool) has no exit until it is unwound.
  */
-const REDEEM_STATES = ['Aborted', 'Stuck']
+const REDEEM_STATES = ['Aborted']
 export const isRedeemState = (launch: Launch | null | undefined) => !!launch && REDEEM_STATES.includes(String(launch.state))
 
 export const canSell = (launch: Launch | null | undefined, headBlock?: number) =>
@@ -140,8 +140,7 @@ const BEFORE_DEPOSIT_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'A
 export const isUnwindableNow = (launch: Launch, headBlock?: number) => {
 	if (headBlock === undefined || lockHeld(launch, headBlock) || launch.busy) return false
 	// `Stuck` (the pair kept the pool VARA): unwind takes back what RivrDEX returned once the
-	// launch's graduation timeout has passed since the failure. Provisional until the contract's
-	// rule is published in the IDL; gas estimation refuses a call that would fail before signing.
+	// launch's graduation timeout has passed since the failure (contract `unwind`, ff648b4).
 	if (String(launch.state) === 'Stuck')
 		return launch.failed_since !== null && headBlock >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
 	if (launch.state !== 'Failed') return false

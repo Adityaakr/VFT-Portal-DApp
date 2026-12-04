@@ -37,6 +37,7 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	TransfersLocked: 'Curve tokens cannot be sent between wallets before the token graduates.',
 	// Graduation, unwind, reconcile
 	GraduationInProgress: 'A graduation step is already running for this token. Try again in a minute.',
+	WvaraBusy: 'The launchpad is busy with another launch’s wVARA step. Nothing was changed; try again shortly.',
 	NotGraduating: 'This token is not graduating.',
 	NotRetryable: 'This graduation step cannot be retried.',
 	NotUnwindable: 'This graduation cannot be unwound: only a graduation that failed before the deposit can be, after its timeout.',

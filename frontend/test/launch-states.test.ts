@@ -4,7 +4,8 @@ import { canGraduateNow, canSell, isRedeemState, isTradable, isUnwindableNow, st
 import type { Launch } from '@/lib/sails/launchpad'
 import { makeLaunch } from './fixtures/launch'
 
-// The contract adds `Stuck`, and makes selling on Aborted/Stuck launches a pro-rata redemption.
+// The contract adds `Stuck` (the pair kept the pool: no trading, unwindable after the timeout) and
+// makes selling on Aborted launches a fee-free pro-rata redemption.
 const withState = (state: string, over: Partial<Launch> = {}) => makeLaunch({ ...over, state: state as Launch['state'] })
 
 describe('launch states the UI did not know about', () => {
@@ -15,15 +16,21 @@ describe('launch states the UI did not know about', () => {
 		expect(statusLabel(undefined)).toBe('Closed')
 	})
 
-	it('treats Aborted and Stuck as redeem-only: no buys, sells allowed', () => {
-		for (const state of ['Aborted', 'Stuck']) {
-			const l = withState(state)
-			expect(isRedeemState(l)).toBe(true)
-			expect(canSell(l, 10)).toBe(true)
-			expect(isTradable(l, 10)).toBe(false)
-			expect(canGraduateNow(l, 10)).toBe(false)
-		}
+	it('treats Aborted as redeem-only: no buys, sells allowed', () => {
+		const l = withState('Aborted')
+		expect(isRedeemState(l)).toBe(true)
+		expect(canSell(l, 10)).toBe(true)
+		expect(isTradable(l, 10)).toBe(false)
+		expect(canGraduateNow(l, 10)).toBe(false)
 		expect(isRedeemState(withState('Trading'))).toBe(false)
+	})
+
+	it('shows Stuck as closed, not as live trading: no buys, no sells, no graduate', () => {
+		const l = withState('Stuck')
+		expect(isRedeemState(l)).toBe(false)
+		expect(canSell(l, 10)).toBe(false)
+		expect(isTradable(l, 10)).toBe(false)
+		expect(canGraduateNow(l, 10)).toBe(false)
 	})
 
 	it('closes everything on an unknown state', () => {

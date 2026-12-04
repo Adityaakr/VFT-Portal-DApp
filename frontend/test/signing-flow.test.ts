@@ -29,7 +29,7 @@ describe('P4C-15: the upload proxy cannot put ipfs://undefined on chain', () => 
 
 describe('P4C-15: contract error keys become readable text', () => {
 	it('maps panic text, including the new keys', () => {
-		for (const key of ['BadLink', 'SymbolTaken', 'NameTaken', 'InsufficientGas', 'TransfersLocked', 'DailyLaunchLimit']) {
+		for (const key of ['BadLink', 'SymbolTaken', 'NameTaken', 'InsufficientGas', 'TransfersLocked', 'DailyLaunchLimit', 'WvaraBusy']) {
 			const text = explainContractError(`Panic occurred: panicked with '${key}'`)
 			expect(text).toBe(CONTRACT_ERRORS[key])
 			expect(text).not.toContain(key)

@@ -664,8 +664,9 @@ export function CurveTokenView({ token, meta: rawMeta }: { token: HexString; met
 			)}
 			{String(launch.state) === 'Stuck' && (
 				<p className="rounded-xl border border-[#FF4F4F]/50 bg-[#FF4F4F]/[8%] px-4 py-3 text-[13px] text-[#FF4F4F]">
-					Graduation is stuck: the RivrDEX pair kept the pool VARA without creating the pool. Holders can redeem their
-					tokens for the VARA the launch still holds; after the graduation timeout anyone can unwind it.
+					Graduation is stuck: the RivrDEX pair kept the pool VARA without creating the pool. Trading is closed. Once
+					the graduation timeout has passed, anyone can unwind it from the trade panel; holders can then redeem their
+					tokens for the VARA the launch holds, including whatever RivrDEX returned.
 				</p>
 			)}
 			<div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:grid-rows-[auto_1fr] xl:grid-cols-[300px_minmax(0,1fr)_360px]">
