@@ -225,7 +225,8 @@ async function main() {
 		fee_bps: 100,
 		creator_fee_bps: 50,
 		min_trade_vara: 1n * UNITS,
-		min_free_balance: 5n * UNITS,
+		// The launchpad refuses a floor below the existential deposit (each spawn costs one).
+		min_free_balance: bigMax(5n * UNITS, api.existentialDeposit.toBigInt()),
 		graduation_timeout_blocks: DAY_BLOCKS,
 		launch_cooldown_blocks: DAY_BLOCKS,
 		graduation_creator_share_bps: 5_000,
@@ -321,3 +322,7 @@ main().catch((e) => {
 	console.error(e instanceof Error ? e.message : e)
 	process.exit(1)
 })
+
+function bigMax(a: bigint, b: bigint): bigint {
+	return a > b ? a : b
+}

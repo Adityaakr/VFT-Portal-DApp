@@ -402,6 +402,9 @@ pub fn validate_config(c: &Config) {
     };
     check(c.creator_fee_bps <= c.fee_bps && (c.fee_bps as u128) < curve::BPS, "fees");
     check(c.graduation_fee_vara >= c.pair_creation_fee_vara, "graduation fee below pair fee");
+    // Every spawn costs the reserve the new program's existential deposit; below this floor it
+    // would be paid out of buyers' escrow (audit 2026-12-03, M-08, P2C-08).
+    check(c.min_free_balance >= wire::existential_deposit(), "reserve floor below the existential deposit");
     check(!c.curve_supply.is_zero() && c.curve_supply < c.total_supply, "supplies");
     check(c.min_trade_vara > 0, "min trade");
     check(c.graduation_creator_share_bps as u128 <= curve::BPS, "creator share");

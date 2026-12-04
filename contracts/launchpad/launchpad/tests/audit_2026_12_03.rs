@@ -584,3 +584,36 @@ async fn p2a02_the_pair_fee_never_comes_out_of_the_reserve() {
     grad_to_done(&h, listed).await;
     assert_eq!(free_reserve(&h).await, reserve, "a listed launch paid its own pair fee");
 }
+
+// ------------------------------------------------------------------------------- M-08
+
+/// M-08 (P2C-08): `min_free_balance = 0` was accepted, and each spawn's existential deposit was
+/// then paid out of buyers' escrow (balance 299 VARA against liabilities 300). The floor must
+/// cover at least one spawn; at that floor, launching until `LowReserve` keeps the books whole.
+#[tokio::test]
+async fn m08_the_reserve_floor_covers_a_spawn() {
+    let h = setup().await;
+    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    let zero = h.svc().set_limits(vara(1), 0, 1_000, 0).with_params(admin).await;
+    assert!(err_text(&zero).contains("reserve floor"), "{}", err_text(&zero));
+    let ed = vara(1);
+    h.svc().set_limits(vara(1), ed, 1_000, 0).with_params(admin).await.unwrap();
+    // Launch at the floor until the reserve refuses; every launch has a buyer with escrow.
+    let mut launched = 0;
+    for i in 0..40u32 {
+        let name = format!("Floor {i}");
+        let res = h
+            .svc()
+            .launch(meta(&name, &format!("F{i}")), [i as u8; 32], U256::zero())
+            .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(vara(10)))
+            .await;
+        if err_text(&res).contains("LowReserve") {
+            break;
+        }
+        assert!(matches!(res, Ok(Ok(_))), "{}", err_text(&res));
+        launched += 1;
+        assert!(h.program_balance() >= h.liabilities().await, "launch {i} spent escrow");
+    }
+    assert!(launched > 0);
+    assert_solvent(&h).await;
+}
