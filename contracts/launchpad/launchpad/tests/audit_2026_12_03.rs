@@ -739,3 +739,73 @@ async fn p2c11_12_links_and_descriptions_are_plain() {
     .await;
     assert_eq!(ok, "accepted");
 }
+
+// ------------------------------------------------------------------------------- P2C-09
+
+/// Sends `Launch` for `name` with `gas`; returns whether it was recorded.
+fn launch_with_gas(h: &Harness, name: &str, symbol: &str, gas: u64) -> bool {
+    let system = h.system();
+    let program = system.get_program(h.launchpad_id).unwrap();
+    let payload = encode_call("Launchpad", "Launch", (meta(name, symbol), [0u8; 32], U256::zero()));
+    program.send_bytes_with_gas(CREATOR, payload, gas, 0);
+    system.run_to_block(system.block_height() + 3);
+    false
+}
+
+/// Scans the gas of a launch upwards. Returns (least gas at which the token is spawned, least
+/// gas at which the launch is recorded); between the two the token is spawned and the launch
+/// starves recording it, which costs the reserve a deposit.
+async fn launch_gas_window(h: &Harness, name: &str, symbol: &str) -> (u64, u64) {
+    let count = h.svc().launch_count().await.unwrap();
+    let mut spawned_at = None;
+    let mut gas = 60 * GIGA;
+    loop {
+        let free = h.program_balance() as i128 - h.liabilities().await as i128;
+        launch_with_gas(h, name, symbol, gas);
+        if h.svc().launch_count().await.unwrap() > count {
+            return (spawned_at.unwrap_or(gas), gas);
+        }
+        if spawned_at.is_none() && h.program_balance() as i128 - h.liabilities().await as i128 != free {
+            spawned_at = Some(gas);
+        }
+        gas += GIGA / 2;
+        assert!(gas < 400 * GIGA);
+    }
+}
+
+/// P2C-09: the launch table rehashes when the launch after a boundary (896, 1 792, ...) is
+/// recorded. That insert came after the spawn await, so the gas window in which a launch
+/// spawns its token and then starves recording it widened by the whole rehash at every
+/// boundary: launches sent with the usual gas paid a token deposit from the reserve for
+/// nothing, until someone paid for the rehash. The table now grows before the spawn, so the
+/// window at a boundary is as narrow as anywhere else.
+#[tokio::test]
+async fn p2c09_a_launch_never_starves_after_its_spawn_at_a_table_boundary() {
+    let h = setup().await;
+    let system = h.system();
+    let admin = |p: sails_rs::client::GtestParams| p.with_actor_id(actor(ADMIN));
+    h.svc().set_launch_policy(5_000, u32::MAX).with_params(admin).await.unwrap();
+    system.mint_to(ADMIN, vara(20_000));
+    h.svc().top_up_reserve().with_params(|p| p.with_actor_id(actor(ADMIN)).with_value(vara(5_000))).await.unwrap();
+    system.mint_to(CREATOR, vara(50_000));
+    // Letters no look-alike rule maps, so every name and symbol has its own key.
+    const ABC: &[u8] = b"cdfghjkpqxyz";
+    let tag = |i: u32| -> String { [i / 1728, i / 144 % 12, i / 12 % 12, i % 12].iter().map(|&d| ABC[d as usize] as char).collect() };
+    let label = |i: u32| (format!("Grow {}", tag(i)), format!("G{}", tag(i).to_ascii_uppercase()));
+    // Launches #1..=#1 791: the table holds 1 792 before it must grow.
+    for i in 0..1_791u32 {
+        let (name, symbol) = label(i);
+        h.launch(&name, &symbol).await;
+    }
+    let (n, s) = label(1_791);
+    let (spawn_a, record_a) = launch_gas_window(&h, &n, &s).await;
+    let (n, s) = label(1_792);
+    let (spawn_b, record_b) = launch_gas_window(&h, &n, &s).await;
+    let (wa, wb) = (record_a - spawn_a, record_b - spawn_b);
+    println!(
+        "P2C-09 launch #1 792: spawns from {} Ggas, recorded from {} Ggas; launch #1 793 (table grows): spawns from {} Ggas, recorded from {} Ggas",
+        spawn_a / GIGA, record_a / GIGA, spawn_b / GIGA, record_b / GIGA
+    );
+    assert!(wb <= wa + GIGA, "the boundary launch can spawn and then starve over a wider gas range ({wb} vs {wa})");
+    assert_solvent(&h).await;
+}

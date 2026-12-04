@@ -749,6 +749,11 @@ impl<'a> LaunchpadService<'a> {
             }
             st.names.insert(name_key.clone());
             st.symbols.insert(symbol_key.clone());
+            // Grow the launch tables now, in the part of the message that is paid before the
+            // spawn: an insert after the await that has to rehash could starve a normal launch
+            // after its token was spawned (audit 2026-12-03, P2C-09).
+            st.launches.reserve(1);
+            st.launch_order.reserve(1);
             let init = wire::VftInit {
                 name: meta.name.clone(),
                 symbol: meta.symbol.clone(),
