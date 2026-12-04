@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Guide for any agent (or person) reviewing, testing or attacking this branch. Read it before
-running anything. Everything here is about the `tokenator-v2` branch.
+running anything. Everything here is about the Curve Launch code on this branch.
 
 ## What this is
 
@@ -23,8 +23,10 @@ is Classic only.
   The full flow on a real node, the browser flows, the indexer's database migration and the
   Docker images were **not** run after the December 2026 changes. Treat every script in
   `devnet/` as unverified against the current contract until you have run it.
-- **No external audit.** `docs/audit/audit-2026-12.md` is an internal AI-assisted review. It
-  lists each finding, its fix and its test, and the risks accepted on purpose.
+- **One external audit, of the code before its fixes.** An external audit reviewed commit
+  `d00963e` on 2026-12-03. `docs/audit-2026-12-03-fixes.md` lists every finding, its fix or
+  open decision, and the test for it; the fixes themselves have not been re-audited.
+  `docs/audit/audit-2026-12.md` is an earlier internal AI-assisted review.
 - **Never use real keys.** Local testing needs only the node's built-in dev accounts
   (`//Alice`, `//Bob`, `//Charlie`). Do not put a mainnet seed in any file or command here.
 
@@ -56,9 +58,10 @@ is Classic only.
 4. **AddLiquidity** deposits only into an empty pair, at exactly `pool_vara / pool_tokens`.
 5. **Settle** splits what the pool did not take (the graduation fee, less the 1 VARA pair fee)
    between the creator and the treasury.
-6. A graduation that keeps failing can be **unwound** after `graduation_timeout_blocks`; the
-   pool VARA comes back and holders sell back on the curve. A launch waiting in Ready is never
-   unwound by time.
+6. A graduation that keeps failing before the deposit, or a launch whose pair kept the pool
+   (`Stuck`), can be **unwound** `graduation_timeout_blocks` after its first failure; the pool
+   VARA comes back and holders redeem the escrow pro-rata, without a fee. A launch waiting in
+   Ready is never unwound by time, and a Graduate that only ran out of gas is not a failure.
 
 Invariants that must always hold:
 
@@ -75,18 +78,17 @@ Invariants that must always hold:
 # Contracts. First time only: build the RivrDEX and wVARA wasm the tests load (not committed).
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
-cargo test --release                    # expect 66 tests, 0 failed
+cargo test --release                    # expect 92 tests, 0 failed
 cargo clippy --release --all-targets    # expect no warnings
-./scripts/wasm-hashes.sh --check        # deployable wasm matches wasm-hashes.txt
+./scripts/wasm-hashes.sh --check        # needs binaryen 132 (wasm-opt); wasm matches wasm-hashes.txt
 
-cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 22 pass
-cd ../indexer && npm ci && npm test                                      # 33 pass, 2 todo
-cd ../pinata-proxy && npm ci && npm run build && npm test                # 30 pass
-cd ../frontend && pnpm install && npx tsc --noEmit && pnpm build
+cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 69 pass
+cd ../indexer && npm ci && npm test                                      # 66 pass
+cd ../pinata-proxy && npm ci && npm run build && npm test                # 64 pass
+cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 110 pass
 ```
 
-`frontend`'s `pnpm lint` is broken on this branch (the Tailwind ESLint plugin does not load
-under Tailwind 4); `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
+In `frontend`, `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
 gtest logs are very noisy: filter with `| grep -E "^test result|FAILED|panicked"`.
 
 ## Full local run (the test that still has to be done)
@@ -95,7 +97,7 @@ Needs the `gear` node binary 1.10.x, Node 22, pnpm, and Postgres if you run the 
 
 ```bash
 # 1. Build the deployable wasm and give the scripts their artifacts.
-cd contracts/launchpad && cargo build --release
+cd contracts/launchpad && cargo build --release --locked
 mkdir -p ../../devnet/wasm
 cp target/wasm32-gear/release/{launchpad,tokenator_vft}.opt.wasm ../../devnet/wasm/
 cp tests-wasm/*.opt.wasm ../../devnet/wasm/
@@ -105,7 +107,7 @@ gear --dev --tmp --rpc-port 9944 --rpc-cors all
 
 # 3. Deploy wVARA, the RivrDEX factory, the token code and the launchpad as //Alice.
 cd devnet && pnpm install
-pnpm run deploy        # writes devnet/deployed.json and frontend/.env.local
+pnpm run deploy:local  # writes devnet/deployed.json and frontend/.env.local
 
 # 4. One launch end to end: launch → buy → sell → sell out → graduate → on-chain asserts.
 pnpm smoke             # must print SMOKE OK
@@ -118,7 +120,8 @@ Then the services, each in its own terminal:
 cd voucher-server && cp .env.example .env
 #   LAUNCHPAD_ADDRESS=<launchpad from devnet/deployed.json>
 #   ISSUER_SEED=//Bob        KEEPER_SEED=//Charlie      (must be two different accounts)
-pnpm start             # GET http://localhost:4010/health → ok:true after the first keeper tick
+pnpm start             # reads .env; MODE=both by default (start:api / start:keeper run one each)
+                       # GET http://localhost:4010/health → ok:true after the first keeper tick
 
 # Frontend, already pointed at the local node by step 3.
 cd frontend && pnpm dev   # http://localhost:3000, connect a wallet that holds //Alice
@@ -131,10 +134,12 @@ run: it records that id and refuses to start with a different one. Running it ag
 
 Known gaps in the local tooling, so you do not lose time on them:
 
-- `devnet`'s `pnpm keeper` points at a file that does not exist. Use `voucher-server`.
-- `devnet/src/gasless.ts` still posts the old unsigned voucher request; the server now wants
-  `{ address, timestamp, signature }` and will answer 400. The message to sign is
-  `Tokenator gas sponsorship\naddress: <0x + 64 hex public key>\ntimestamp: <unix ms>`.
+- The keeper runs from `voucher-server`; `devnet` has no keeper script.
+- `devnet`'s `pnpm gasless` asks the voucher API for a sponsored launch. The request body is
+  `{ address, timestamp, signature }`, and the message to sign is
+  `Tokenator gas sponsorship\nchain: <genesis hash>\nlaunchpad: <launchpad id>\naddress: <0x + 64 hex public key>\ntimestamp: <unix ms>`
+  (`/health` publishes `genesis` and `launchpad`).
+- The `devnet` scripts refuse any chain that is not a dev chain.
 - `devnet/src/deploy-mainnet.ts` is for mainnet only and refuses any other chain. Do not run it.
 
 ## What to verify by hand on the local node
@@ -150,14 +155,15 @@ Known gaps in the local tooling, so you do not lose time on them:
 | `ClaimCreatorFees` after graduation | Pays trade fees plus the creator's half of the graduation fee |
 | `POST /voucher` without a signature, with a stale timestamp, replayed, twice for one wallet | 400, 400, 409, 429 |
 | Sponsored launch from a wallet with 0 VARA | Launch succeeds; the expired voucher is revoked by the sweeper later |
-| `Launch` with a NUL byte in the description or a non-https link | Rejected (`BadDescription` / `LinkTooLong`) |
-| More than `max_launches_per_day` launches in one day | `DailyLaunchLimit`; low-gas failed launches do not use up the limit |
+| `Launch` with a NUL byte in the description or a non-https link | Rejected (`BadDescription` / `BadLink`) |
+| More than `max_launches_per_day` launches within `DAY_BLOCKS` blocks | `DailyLaunchLimit`; a launch whose spawn was never sent (too little gas) does not use up the limit |
 
 ## Where to attack
 
-Past findings and their regression tests are in `docs/audit/audit-2026-12.md`,
-`contracts/launchpad/launchpad/tests/audit2_poc.rs`, `hardening.rs` and `feedback.rs`. Good
-places to push harder:
+Past findings and their regression tests are in `docs/audit-2026-12-03-fixes.md` (external
+audit), `docs/audit/audit-2026-12.md`, and `contracts/launchpad/launchpad/tests/`
+(`audit_2026_12_03.rs`, `audit2_poc.rs`, `hardening.rs`, `feedback.rs`). Good places to push
+harder:
 
 - **Message ordering and timeouts.** Every cross-program call can time out and its reply can
   arrive later; `handle_reply` books wVARA mints and burns. Two guards have no reproducing
@@ -178,8 +184,9 @@ places to push harder:
 
 Risks already known and accepted (do not report them as new): a day's free launch quota can be
 used up by many wallets; curve tokens cannot be sent between wallets before graduation;
-RivrDEX's pair admin can call `migrate_all_liquidity`; someone paying gas every block for the
-whole timeout can force a graduation to fail and be unwound.
+RivrDEX's pair admin can call `migrate_all_liquidity`; someone paying gas every block can
+delay a graduation for as long as they pay (since the 2026-12-03 fixes this no longer fails or
+unwinds it); with gas sponsorship on, the operator also pays the gas of free-quota abuse.
 
 ## Rules for changing this repo
 
