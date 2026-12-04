@@ -250,6 +250,9 @@ impl<'a> VftService<'a> {
                     .balance_of(from)
                     .checked_sub(total)
                     .unwrap_or_else(|| panic!("InsufficientBalance"));
+                // Debit first: a sender listed among the recipients keeps its own share
+                // (audit 2026-12-03, P3-10).
+                st.set_balance(from, new_from);
                 for user in &to {
                     let new_to = st
                         .balance_of(*user)
@@ -257,7 +260,6 @@ impl<'a> VftService<'a> {
                         .unwrap_or_else(|| panic!("NumericOverflow"));
                     st.set_balance(*user, new_to);
                 }
-                st.set_balance(from, new_from);
                 true
             }
         };

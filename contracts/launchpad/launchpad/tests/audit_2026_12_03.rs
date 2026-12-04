@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use launchpad_app::wire::encode_call;
+use launchpad_app::wire::{decode_reply, encode_call};
 use launchpad_client::{
     launchpad::{events::LaunchpadEvents, Launchpad as _},
     GradStep, LaunchState,
@@ -994,4 +994,25 @@ async fn p2b03b_a_pair_left_busy_before_graduation_ends_unwindable() {
     h.sell(token, BUYER, held).await;
     assert!(h.balance(BUYER) > before, "the holder redeems");
     assert_solvent(&h).await;
+}
+
+/// P3-10: the curve token's `TransferToUsers` credited the recipients, then set the sender's
+/// balance to "balance minus total", so a sender listed among the recipients lost its own share.
+#[tokio::test]
+async fn p3_10_transfer_to_users_keeps_the_senders_own_share() {
+    let h = setup().await;
+    let system = h.system();
+    let token = ready_launch(&h, "Self Send", "SLF").await;
+    grad_to_done(&h, token).await;
+    let (mine, theirs) = (vft_balance(system, token, actor(BUYER)), vft_balance(system, token, actor(BUYER2)));
+    let reply = call_raw(
+        system,
+        token,
+        BUYER,
+        encode_call("Vft", "TransferToUsers", (vec![actor(BUYER), actor(BUYER2)], tokens(10))),
+        0,
+    );
+    assert!(decode_reply::<bool>("Vft", "TransferToUsers", &reply).unwrap());
+    assert_eq!(vft_balance(system, token, actor(BUYER)), mine - tokens(10), "only the share sent to others leaves");
+    assert_eq!(vft_balance(system, token, actor(BUYER2)), theirs + tokens(10));
 }
