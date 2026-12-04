@@ -16,3 +16,6 @@ target/
 
 # third-party sources built locally for tests (vara-amm, awesome-sails)
 /vendor
+
+# macOS folder metadata (audit 2026-12-03, L0-05)
+.DS_Store
