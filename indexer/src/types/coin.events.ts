@@ -3,6 +3,20 @@ import { getFnNamePrefix, getServiceNamePrefix, Sails } from "sails-js";
 import { readFileSync } from "fs";
 import { HexString } from ".";
 import { SailsIdlParser } from "sails-js-parser";
+import {
+  sanitizeDescription,
+  sanitizeOptionalUrl,
+  sanitizeUrl,
+} from "../sanitize";
+
+interface ExternalLinks {
+  image: string;
+  website: string | null;
+  telegram: string | null;
+  twitter: string | null;
+  discord: string | null;
+  tokenomics: string | null;
+}
 
 let instance: CoinEventsParser | undefined;
 
@@ -14,13 +28,19 @@ export async function getCoinEventsParser(): Promise<CoinEventsParser> {
   return instance;
 }
 
+/**
+ * Token events the index applies. `Approval` (no balance change) and `TransfersUnlocked` (Curve
+ * tokens) are ignored. The token emits no event for admin, minter or burner role changes.
+ */
 export enum CoinEventType {
   Transferred = "Transferred",
   TransferredToUsers = "TransferredToUsers",
-  AdminAdded = "AdminAdded",
-  AdminRemoved = "AdminRemoved",
   Minted = "Minted",
   Burned = "Burned",
+  DescriptionChanged = "DescriptionChanged",
+  ImageLinkChanged = "ImageLinkChanged",
+  ExternalLinksChanged = "ExternalLinksChanged",
+  Killed = "Killed",
 }
 
 export type TransferEvent = {
@@ -49,23 +69,41 @@ export type TransferredToUsersEvent = {
   amount: bigint;
 };
 
-export type AdminAddedEvent = {
-  type: CoinEventType.AdminAdded;
-  admin: string;
+export type DescriptionChangedEvent = {
+  type: CoinEventType.DescriptionChanged;
+  description: string;
 };
 
-export type AdminDeletedEvent = {
-  type: CoinEventType.AdminRemoved;
-  admin: string;
+export type ImageLinkChangedEvent = {
+  type: CoinEventType.ImageLinkChanged;
+  image: string;
+};
+
+/** Links are already sanitized: `null` for an absent or refused optional link. */
+export type ExternalLinksChangedEvent = {
+  type: CoinEventType.ExternalLinksChanged;
+  image: string;
+  website: string | null;
+  telegram: string | null;
+  twitter: string | null;
+  discord: string | null;
+  tokenomics: string | null;
+};
+
+export type KilledEvent = {
+  type: CoinEventType.Killed;
+  inheritor: string;
 };
 
 export type CoinEvent =
   | TransferEvent
   | TransferredToUsersEvent
-  | AdminAddedEvent
-  | AdminDeletedEvent
   | MintedEvent
-  | BurnedEvent;
+  | BurnedEvent
+  | DescriptionChangedEvent
+  | ImageLinkChangedEvent
+  | ExternalLinksChangedEvent
+  | KilledEvent;
 
 export class CoinEventsParser {
   private sails?: Sails;
@@ -138,6 +176,40 @@ export class CoinEventsParser {
           from: event.from.toString(),
           to: event.to.map((t) => t.toString()),
           amount: safeUnwrapToBigInt(event.value)!,
+        };
+      }
+      case "DescriptionChanged": {
+        const event = ev as { new_description: string };
+        return {
+          type: CoinEventType.DescriptionChanged,
+          description: sanitizeDescription(event.new_description),
+        };
+      }
+      case "ImageLinkChanged": {
+        const event = ev as { new_image_link: string };
+        return {
+          type: CoinEventType.ImageLinkChanged,
+          image: sanitizeUrl(event.new_image_link),
+        };
+      }
+      case "ExternalLinksChanged": {
+        const links = (ev as { new_external_links: ExternalLinks })
+          .new_external_links;
+        return {
+          type: CoinEventType.ExternalLinksChanged,
+          image: sanitizeUrl(links.image),
+          website: sanitizeOptionalUrl(links.website),
+          telegram: sanitizeOptionalUrl(links.telegram),
+          twitter: sanitizeOptionalUrl(links.twitter),
+          discord: sanitizeOptionalUrl(links.discord),
+          tokenomics: sanitizeOptionalUrl(links.tokenomics),
+        };
+      }
+      case "Killed": {
+        const event = ev as { inheritor: `0x${string}` | Uint8Array };
+        return {
+          type: CoinEventType.Killed,
+          inheritor: event.inheritor.toString(),
         };
       }
     }

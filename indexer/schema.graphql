@@ -26,6 +26,7 @@ type Coin @entity {
   description: String!
   image: String
   screenshots: [String!]!
+  "Admin at creation (and none once a Curve token renounced its roles); role grants and revocations emit no event"
   admins: [String!]!
   distributed: BigInt!
   minted: BigInt!
@@ -42,6 +43,10 @@ type Coin @entity {
   "Addresses whose balances are not holders (the launchpad, then the RivrDEX pair)"
   excludedHolders: [String!]!
   curveLaunch: CurveLaunch @derivedFrom(field: "coin")
+  "Time of the Killed event: the token program has exited and its balances are gone with it"
+  killedAt: DateTime
+  "Account the killed program's value went to"
+  killedInheritor: String
 }
 
 enum CoinKind {

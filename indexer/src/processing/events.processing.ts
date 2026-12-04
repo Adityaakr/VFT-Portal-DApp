@@ -14,8 +14,13 @@ import {
 } from "../types/coin.events";
 import { MemeCreatedHandler } from "./factory/meme-created.handler";
 import { IFactoryEventHandler } from "./factory/factory.handler";
-import { AdminDeletedHandler } from "./coin/admin-deleted.handler";
-import { AdminAddedHandler } from "./coin/admin-added.handler";
+import { MemeRemovedHandler } from "./factory/meme-removed.handler";
+import {
+  DescriptionChangedHandler,
+  ExternalLinksChangedHandler,
+  ImageLinkChangedHandler,
+  KilledHandler,
+} from "./coin/metadata.handler";
 import { TransferredHandler } from "./coin/transferred.handler";
 import { TransferredToUsersHandler } from "./coin/transferred-to-users.handler";
 import { BurnedHandler } from "./coin/burned.handler";
@@ -29,18 +34,22 @@ const factoryEventsToHandler: Partial<
   Record<FactoryEventType, IFactoryEventHandler>
 > = {
   [FactoryEventType.MemeCreated]: new MemeCreatedHandler(),
+  // The factory admin took the token off the factory's list: the explorer drops it too.
+  [FactoryEventType.MemeRemoved]: new MemeRemovedHandler(),
 };
 
 const coinEventsToHandler: Record<
   CoinEventType,
   ICoinEventHandler | undefined
 > = {
-  [CoinEventType.AdminRemoved]: new AdminDeletedHandler(),
-  [CoinEventType.AdminAdded]: new AdminAddedHandler(),
   [CoinEventType.Transferred]: new TransferredHandler(),
   [CoinEventType.TransferredToUsers]: new TransferredToUsersHandler(),
   [CoinEventType.Burned]: new BurnedHandler(),
   [CoinEventType.Minted]: new MintedHandler(),
+  [CoinEventType.DescriptionChanged]: new DescriptionChangedHandler(),
+  [CoinEventType.ImageLinkChanged]: new ImageLinkChangedHandler(),
+  [CoinEventType.ExternalLinksChanged]: new ExternalLinksChangedHandler(),
+  [CoinEventType.Killed]: new KilledHandler(),
 };
 
 type EventKind = "factory" | "coin" | "launchpad";

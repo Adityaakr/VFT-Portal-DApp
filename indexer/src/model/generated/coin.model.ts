@@ -63,6 +63,9 @@ export class Coin {
     @StringColumn_({array: true, nullable: false})
     screenshots!: (string)[]
 
+    /**
+     * Admin at creation (and none once a Curve token renounced its roles); role grants and revocations emit no event
+     */
     @StringColumn_({array: true, nullable: false})
     admins!: (string)[]
 
@@ -113,4 +116,16 @@ export class Coin {
 
     @OneToOne_(() => CurveLaunch, e => e.coin)
     curveLaunch!: CurveLaunch | undefined | null
+
+    /**
+     * Time of the Killed event: the token program has exited and its balances are gone with it
+     */
+    @DateTimeColumn_({nullable: true})
+    killedAt!: Date | undefined | null
+
+    /**
+     * Account the killed program's value went to
+     */
+    @StringColumn_({nullable: true})
+    killedInheritor!: string | undefined | null
 }

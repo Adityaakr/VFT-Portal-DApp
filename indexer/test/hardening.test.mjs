@@ -15,7 +15,8 @@ const { BurnedHandler } = await import('../lib/processing/coin/burned.handler.js
 const { MemeCreatedHandler } = await import('../lib/processing/factory/meme-created.handler.js')
 const { EventsProcessing, LaunchpadDecodeError } = await import('../lib/processing/events.processing.js')
 const { getLaunchpadEventsParser } = await import('../lib/types/launchpad.events.js')
-const { getCoinEventsParser } = await import('../lib/types/coin.events.js')
+const { getCoinEventsParser, CoinEventType } = await import('../lib/types/coin.events.js')
+const { getMemeFactoryEventsParser } = await import('../lib/types/factory.events.js')
 const { DnsService } = await import('../lib/dns/dns.service.js')
 const { Coin, CurveLaunch, AccountBalance, Factory, Transfer, MemcoinFactoryEvent } = await import('../lib/model/index.js')
 
@@ -50,7 +51,7 @@ class FakeStore {
   copy(r) { return Object.assign(Object.create(Object.getPrototypeOf(r)), r) }
   async findOne(cls, { where }) { this.queries.push(cls.name); const r = [...this.t(cls).values()].find((r) => this.match(r, where)); return r ? this.copy(r) : undefined }
   async find(cls, { where = {} } = {}) { this.queries.push(cls.name); return [...this.t(cls).values()].filter((r) => this.match(r, where)).map((r) => this.copy(r)) }
-  async remove() {}
+  async remove(x) { for (const e of Array.isArray(x) ? x : [x]) this.t(e.constructor).delete(e.id) }
 }
 
 async function mk(store = new FakeStore()) {
@@ -328,6 +329,94 @@ test('events from programs that are not coins cost no coin query; known, new and
     await svc.removeCoin(coin)
     assert.equal(await s.storage.getCoin(NEW), undefined) // removed in this batch: its row is still stored
   }))
+})
+
+const optStr = (v) => (v === null ? Buffer.from([0]) : Buffer.concat([Buffer.from([1]), str(v)]))
+const classic = (address, memeId) => ({ type: 'MemeCreated', address, memeId, config: { name: 'C', symbol: 'C', decimals: 12, description: 'old', initialSupply: 100n, maxSupply: 100n, admin: A, initialCapacity: 100n, image: 'ipfs://old', twitter: 'https://x.com/old', telegram: null, discord: null, website: null, tokenomics: null } })
+
+test('metadata changes and Killed from the token are indexed (P4B-16)', async () => {
+  const s = await mk()
+  const coinParser = await getCoinEventsParser()
+  const lines = await silent(async () => {
+    await s.batch(async (svc) => { await new MemeCreatedHandler().handle(classic(TOKEN, '1'), info(1, FACTORY), svc) })
+    await s.batch(async (svc) => {
+      const p = new EventsProcessing(svc, undefined, coinParser)
+      for (const payload of [
+        hex(Buffer.concat([str('Vft'), str('DescriptionChanged'), str('new\u200B text\u0000')])),
+        hex(Buffer.concat([str('Vft'), str('ImageLinkChanged'), str('ipfs://new')])),
+      ]) assert.ok(await p.handleCoinEvent(payload, info(2)))
+      assert.equal(p.logSummary(2, 2), 0)
+    })
+  })
+  assert.equal(lines.error.length, 0)
+  let c = await coinOf(s)
+  assert.deepEqual([c.description, c.image, c.twitter], ['new text', 'ipfs://new', 'https://x.com/old'])
+
+  await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, undefined, coinParser)
+    // ExternalLinks { image, website, telegram, twitter, discord, tokenomics }
+    await p.handleCoinEvent(hex(Buffer.concat([str('Vft'), str('ExternalLinksChanged'), str('https://img.example/a.png'), optStr('https://site.example'), optStr(null), optStr('javascript:alert(1)'), optStr('https://discord.gg/x'), optStr(null)])), info(3))
+  }))
+  c = await coinOf(s)
+  assert.deepEqual([c.image, c.website, c.telegram, c.twitter, c.discord, c.tokenomics], ['https://img.example/a.png', 'https://site.example', null, null, 'https://discord.gg/x', null])
+
+  // a refused image link replaces the old one with nothing rather than keeping a stale image
+  await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, undefined, coinParser)
+    await p.handleCoinEvent(hex(Buffer.concat([str('Vft'), str('ImageLinkChanged'), str('data:text/html,x')])), info(4))
+    await p.handleCoinEvent(hex(Buffer.concat([str('Vft'), str('Killed'), bytes32(B)])), info(5))
+  }))
+  c = await coinOf(s)
+  assert.equal(c.image, '')
+  assert.equal(c.killedInheritor, B)
+  assert.equal(c.killedAt.getTime(), info(5).timestamp.getTime())
+  assert.equal(await balanceOf(s, A), 100n) // history and balances stay
+})
+
+test('MemeRemoved from the factory removes the coin, also one created in the same batch (P4B-16)', async () => {
+  const s = await mk()
+  const factoryParser = await getMemeFactoryEventsParser()
+  const removed = (id) => hex(Buffer.concat([str('MemeFactory'), str('MemeRemoved'), bytes32(A), u(id, 8)]))
+  const OTHER = addr(0x77)
+  await silent(() => s.batch(async (svc) => {
+    await new MemeCreatedHandler().handle(classic(TOKEN, '1'), info(1, FACTORY), svc)
+    await new MemeCreatedHandler().handle(classic(OTHER, '2'), info(1, FACTORY), svc)
+    await toUsers(svc, 1, A, [B], 10n)
+  }))
+  assert.equal(s.store.t(Transfer).size, 1)
+  const lines = await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, factoryParser, undefined)
+    assert.equal((await p.handleFactoryEvent(removed(1), info(2, FACTORY)))?.type, 'MemeRemoved')
+    // the coin is gone for the rest of the batch already
+    assert.equal(await svc.getCoin(TOKEN), undefined)
+    assert.equal(p.logSummary(2, 2), 0)
+  }))
+  assert.equal(lines.error.length, 0)
+  assert.equal(await coinOf(s), undefined)
+  assert.equal(s.store.t(Transfer).size, 0)
+  assert.equal([...s.store.t(AccountBalance).values()].filter((b) => b.coin.id === TOKEN).length, 0)
+  assert.ok(await s.store.findOne(Coin, { where: { id: OTHER } }))
+
+  const NEW = addr(0x88)
+  await silent(() => s.batch(async (svc) => {
+    const p = new EventsProcessing(svc, factoryParser, undefined)
+    await new MemeCreatedHandler().handle(classic(NEW, '3'), info(3, FACTORY), svc)
+    await p.handleFactoryEvent(removed(3), info(3, FACTORY))
+  }))
+  assert.equal(await s.store.findOne(Coin, { where: { id: NEW } }), undefined)
+})
+
+test('every event of coin.idl is applied or knowingly ignored; no dead admin handlers (P4B-16)', async () => {
+  const coinParser = await getCoinEventsParser()
+  const declared = Object.keys(coinParser.sails.services.Vft.events).sort()
+  const ignored = ['Approval'] // allowances are not indexed
+  const applied = { Transfer: 'Transferred' }
+  for (const name of declared) {
+    if (ignored.includes(name)) continue
+    assert.ok(Object.values(CoinEventType).includes(applied[name] ?? name), `${name} is neither applied nor ignored`)
+  }
+  assert.equal('AdminAdded' in CoinEventType, false)
+  assert.equal('AdminRemoved' in CoinEventType, false)
 })
 
 test('launchpad id: recorded on first run, kept, and a change refuses to start', async () => {
