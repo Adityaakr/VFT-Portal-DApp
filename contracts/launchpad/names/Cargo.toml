@@ -1,0 +1,13 @@
+[package]
+name = "tokenator-names"
+version.workspace = true
+license.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# Launch metadata rules shared by the launchpad and the Classic factory: one copy of the
+# look-alike keys, the reserved names and the text and link checks (audit 2026-12-03, M-07).
+[dependencies]
+
+[lints]
+workspace = true

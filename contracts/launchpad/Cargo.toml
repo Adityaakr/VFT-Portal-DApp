@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["launchpad", "launchpad/app", "launchpad/client", "vft", "vft/app", "test-programs/proxy"]
+members = ["launchpad", "launchpad/app", "launchpad/client", "names", "vft", "vft/app", "test-programs/proxy"]
 
 [workspace.package]
 version = "0.1.0"

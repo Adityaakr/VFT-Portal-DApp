@@ -80,3 +80,22 @@ async fn p3_14_curve_token_announces_its_initial_mint_and_role_changes() {
     );
     let _ = grad(&h, token).await;
 }
+
+// ------------------------------------------------------------------------------- M-07
+
+/// M-07 (reviewed 2026-12-04): the tokens bridged to Vara, more major tickers and the
+/// platform's organisations are reserved, and `9` / `2` / `6` fold like the other look-alikes.
+#[tokio::test]
+async fn m07_bridged_tokens_and_organisations_are_reserved() {
+    let h = setup().await;
+    for (name, symbol) in [("Wrapped Coin", "WUSDC"), ("Bridged", "W3TH"), ("Gear Foundation Fan", "GFF"), ("Supporters DAO Club", "SDC"), ("Ninth", "9EAR")] {
+        let res = h
+            .svc()
+            .launch(meta(name, symbol), [7u8; 32], U256::zero())
+            .with_params(|p| p.with_actor_id(actor(CREATOR)))
+            .await;
+        assert!(err_text(&res).contains("ReservedName"), "{name} / {symbol}: {}", err_text(&res));
+    }
+    // An ordinary name with a short ticker inside it still launches.
+    h.launch("Solar Cat", "SOLCAT").await;
+}
