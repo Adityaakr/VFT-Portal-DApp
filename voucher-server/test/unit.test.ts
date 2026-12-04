@@ -399,7 +399,7 @@ test('a corrupt state file disables issuing instead of crashing or resetting', (
 	}
 	const logs: string[] = []
 	assert.equal(new StateFile(join(tmpdir(), 'no-such-dir-voucher', 'state.json'), (m) => logs.push(m)).ok, false)
-	assert.equal(logs.length, 1, 'an unwritable path is caught at startup')
+	assert.equal(logs.filter((l) => l.includes('ALERT')).length, 1, 'an unwritable path is caught at startup')
 })
 
 test('config fails closed', () => {
@@ -476,4 +476,32 @@ test('hot-wallet seeds must be real mnemonics or 32-byte hex (P4A-10)', () => {
 	for (const weak of ['changeme', 'TODO', 'a'.repeat(32), 'correct horse battery staple', `0x${'ab'.repeat(16)}`]) {
 		assert.match(seedProblem(weak) ?? '', /mnemonic/, weak)
 	}
+})
+
+test('a missing state file is reported, and in production disables issuing until initialised (P4A-05)', () => {
+	const dir = mkdtempSync(join(tmpdir(), 'voucher-state-'))
+	const file = join(dir, 'state.json')
+	const logs: string[] = []
+	const prod = new StateFile(file, (m) => logs.push(m), { requireExisting: true })
+	assert.equal(prod.ok, false, 'fails closed')
+	assert.equal(prod.missing, true)
+	assert.match(logs[0], /ALERT .*does not exist.*STATE_FILE_INIT=yes/)
+	assert.deepEqual(readdirSync(dir), [], 'nothing was created behind the operator')
+	assert.throws(() => prod.save(), /unusable/)
+
+	const first = new StateFile(file, (m) => logs.push(m))
+	assert.equal(first.ok, true, 'the first start (or dev) goes on')
+	assert.match(logs[1], /WARNING .*does not exist/)
+	assert.deepEqual(readdirSync(dir), ['state.json'])
+
+	const later = new StateFile(file, (m) => logs.push(m), { requireExisting: true })
+	assert.equal(later.ok, true, 'an existing file is fine in production')
+	assert.equal(later.missing, false)
+	assert.equal(logs.length, 2, 'and is not reported')
+
+	const base = { LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`, ISSUER_SEED: ISSUER_WORDS, KEEPER_SEED: KEEPER_WORDS }
+	assert.equal(loadConfig({ ...base, NODE_ENV: 'production' }).production, true)
+	assert.equal(loadConfig(base).production, false)
+	assert.equal(loadConfig({ ...base, STATE_FILE_INIT: 'yes' }).stateFileInit, true)
+	assert.throws(() => loadConfig({ ...base, STATE_FILE_INIT: 'true' }), /yes or no/)
 })

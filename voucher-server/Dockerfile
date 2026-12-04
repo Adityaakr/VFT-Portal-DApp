@@ -15,7 +15,9 @@ COPY src ./src
 COPY idl ./idl
 
 # The service holds two hot-wallet seeds: run it unprivileged. Only /data is writable; mount a
-# volume there so the limits, the budget and the voucher records survive a redeploy.
+# volume there (writable by uid 1000, `node`) so the limits, the budget and the voucher records
+# survive a redeploy. A missing state file disables issuing in production: set STATE_FILE_INIT=yes
+# for the first start of a new deployment only.
 RUN mkdir -p /data && chown node:node /data
 VOLUME /data
 

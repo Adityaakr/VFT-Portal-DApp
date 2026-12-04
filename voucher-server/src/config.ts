@@ -28,6 +28,12 @@ function vara(env: Env, key: string, fallback: string, min: number, max: number)
 	return BigInt(Math.round(num(env, key, fallback, min, max, false) * 1e6)) * (PLANCK_PER_VARA / 10n ** 6n)
 }
 
+function yesNo(env: Env, key: string): boolean {
+	const v = str(env, key, 'no')
+	if (v !== 'yes' && v !== 'no') throw new Error(`${key} must be yes or no`)
+	return v === 'yes'
+}
+
 function origins(env: Env): string[] {
 	return str(env, 'ALLOWED_ORIGINS', 'http://localhost:3000')
 		.split(',')
@@ -103,6 +109,9 @@ export function loadConfig(env: Env) {
 		origins: origins(env),
 		port: num(env, 'PORT', '4010', 1, 65535),
 		stateFile: env.STATE_FILE?.trim() || undefined,
+		// In production a missing state file disables issuing, except on the first start (P4A-05).
+		production: env.NODE_ENV?.trim() === 'production',
+		stateFileInit: yesNo(env, 'STATE_FILE_INIT'),
 		keeperMs: num(env, 'KEEPER_INTERVAL_MS', '6000', 1000, 600_000),
 		keeperMaxGas: BigInt(num(env, 'KEEPER_MAX_GAS', '700000000000', 1e9, 750e9)),
 		keeperDailyBudgetPlanck: vara(env, 'KEEPER_DAILY_BUDGET_VARA', '2000', 0.001, 1e9),

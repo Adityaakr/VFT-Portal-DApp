@@ -63,7 +63,9 @@ async function main() {
 	console.log(`[voucher] ${chain}: ${valuePerGas} planck/gas -> voucher ${VOUCHER_PLANCK} planck for ${cfg.launchGas} gas`)
 
 	// An unusable state file disables issuing (503) but must not stop the keeper.
-	const store = new StateFile(cfg.stateFile ?? join(ROOT, 'voucher-state.json'))
+	const store = new StateFile(cfg.stateFile ?? join(ROOT, 'voucher-state.json'), console.error, {
+		requireExisting: cfg.production && !cfg.stateFileInit,
+	})
 	const saveQuietly = () => {
 		try {
 			store.save()

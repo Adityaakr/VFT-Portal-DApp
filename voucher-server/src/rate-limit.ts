@@ -53,18 +53,41 @@ function parseState(text: string): State {
  * The JSON file behind the limits, the budget and the voucher records. A restart must not reset
  * them (the spam they guard against is cheap to retry), so a file that cannot be read or written
  * leaves `ok` false and the caller stops issuing rather than starting from an empty state.
+ *
+ * A file that does not exist is the same danger in disguise: a redeploy without its volume
+ * resets every limit and budget and forgets the vouchers to revoke (P4A-05). It is always
+ * reported, and with `requireExisting` (production, unless STATE_FILE_INIT=yes for the very
+ * first start) it disables issuing like a corrupt file does.
  */
 export class StateFile {
 	data = emptyState()
 	ok = true
+	/** The file was absent at startup. */
+	missing = false
 
 	constructor(
 		private readonly file?: string,
-		log: (msg: string) => void = console.error
+		log: (msg: string) => void = console.error,
+		opts: { requireExisting?: boolean } = {}
 	) {
 		if (!file) return
 		try {
 			if (existsSync(file)) this.data = parseState(readFileSync(file, 'utf8'))
+			else {
+				this.missing = true
+				if (opts.requireExisting) {
+					this.ok = false
+					log(
+						`[voucher] ALERT state file ${file} does not exist: is its persistent volume mounted? Voucher issuing is ` +
+							'disabled. For the very first start of a new deployment, set STATE_FILE_INIT=yes once, then remove it.'
+					)
+					return
+				}
+				log(
+					`[voucher] WARNING state file ${file} does not exist; starting with empty limits, budgets and voucher ` +
+						'records. Expected only on the first start: keep it on a persistent volume.'
+				)
+			}
 			this.save()
 		} catch (e) {
 			this.ok = false
