@@ -1,3 +1,4 @@
+import path from "node:path";
 import { GATEWAY_DEFAULTS, GatewayOptions } from "./gateway";
 
 /** Limits of squid-graphql-server itself (see src/server-extension/check.ts for the rest). */
@@ -75,6 +76,26 @@ export function loadServeConfig(env: NodeJS.ProcessEnv): ServeConfig {
   };
 }
 
+/**
+ * Arguments and environment of the squid-graphql-server process (`bin`: its run.js). It
+ * listens on the gateway's upstream host and port only: upstream-bind.js is preloaded because
+ * the server has no host option of its own (review 2026-12-04, R-13).
+ */
+export function upstreamProcess(
+  c: ServeConfig,
+  bin: string,
+  env: NodeJS.ProcessEnv
+): { args: string[]; env: NodeJS.ProcessEnv } {
+  return {
+    args: ["--require", path.join(__dirname, "upstream-bind.js"), bin, ...SERVER_FLAGS],
+    env: {
+      ...env,
+      GQL_PORT: String(c.gateway.upstreamPort),
+      GQL_UPSTREAM_HOST: c.gateway.upstreamHost,
+    },
+  };
+}
+
 export function describeServeConfig(c: ServeConfig): string {
   const g = c.gateway;
   const via =
@@ -82,7 +103,7 @@ export function describeServeConfig(c: ServeConfig): string {
       ? "the socket address (X-Forwarded-For ignored)"
       : `X-Forwarded-For entry ${g.trustProxyHops} from the right`;
   return (
-    `[gateway] public port ${c.publicPort} -> 127.0.0.1:${g.upstreamPort}; client = ${via}; ` +
+    `[gateway] public port ${c.publicPort} -> ${g.upstreamHost}:${g.upstreamPort}; client = ${via}; ` +
     `${g.requestsPerMinute}/min (burst ${g.burst}), ${g.maxConcurrentPerClient} in flight per ` +
     `client, ${g.maxConcurrent} in total; request <= ${g.maxRequestBytes} B, response <= ` +
     `${g.maxResponseBytes} B; error details ${g.exposeErrorDetails ? "EXPOSED" : "hidden"}; ` +

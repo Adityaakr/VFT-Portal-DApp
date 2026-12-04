@@ -222,3 +222,39 @@ test('the new CurveLaunch fields (M-05, M-09, P3-04) are served and cheap', asyn
   assert.ok((await estimate(pending)) <= MAX_NODES * 0.8)
   assert.equal(await check(pending), true)
 })
+
+test('a fragment spread many times counts its arguments every time (review 2026-12-04, R-12)', async () => {
+  // 50 input fields per field: 3 in F, and H (1 field) spread twice through G: 250, over 200.
+  const where = `{ OR: [${Array.from({ length: 49 }, () => '{ holders_gt: 1 }').join(', ')}] }`
+  const spreads = Array.from({ length: 5 }, (_, i) => `c${i}: coins(limit: 1, where: ${where}) { id }`)
+  const once = `query Q { ...F } fragment F on Query { ${spreads[0]} }`
+  assert.equal(await check(once), true)
+  const fragmentQuery = `query Q { ...F ...G } fragment F on Query { ${spreads.slice(0, 3).join(' ')} } fragment G on Query { ...H ...H } fragment H on Query { ${spreads[3]} }`
+  assert.deepEqual(validate(schema, parse(fragmentQuery)).map((e) => e.message), [])
+  assert.match(await check(fragmentQuery), /more than 200 fields/)
+})
+
+test('variable defaults are checked like supplied variables (review 2026-12-04, R-12)', async () => {
+  // Sent with no variables, execution applies the defaults: the check must see them too.
+  const refused = [
+    [`query Q($w: MemcoinFactoryEventWhereInput = { raw_containsInsensitive: "x" }) { memcoinFactoryEvents(limit: 10, where: $w) { id } }`, /MemcoinFactoryEvent.raw cannot be filtered on/],
+    [`query Q($o: [MemcoinFactoryEventOrderByInput!] = [raw_ASC]) { memcoinFactoryEvents(limit: 10, orderBy: $o) { id } }`, /cannot sort on raw/],
+    [`query Q($w: TransferWhereInput = { from_containsInsensitive: "a" }) { transfers(limit: 1, where: $w) { id } }`, /not served on Transfer/],
+    [`query Q($w: CoinWhereInput = { OR: [${Array.from({ length: 201 }, () => '{ holders_gt: 1 }').join(', ')}] }) { coins(limit: 1, where: $w) { id } }`, /more than 200 fields/],
+  ]
+  for (const [query, message] of refused) {
+    assert.deepEqual(validate(schema, parse(query)).map((e) => e.message), [], query)
+    assert.match(await check(query), message, query)
+    assert.match(await check(query, {}), message, query)
+  }
+  // a supplied value (null included) replaces the default, as in execution
+  const defaulted = refused[0][0]
+  assert.equal(await check(defaulted, { w: { type_eq: 'MemeCreated' } }), true)
+  assert.equal(await check(defaulted, { w: null }), true)
+  // an allowed default still works
+  const search = `query Q($limit: Int = 50, $w: CoinWhereInput = { name_containsInsensitive: "pepe" }, $o: [CoinOrderByInput!] = [id_ASC]) { coins(limit: $limit, where: $w, orderBy: $o) { id name } }`
+  assert.ok((await estimate(search)) <= MAX_NODES * 0.8)
+  assert.equal(await check(search), true)
+  // a supplied variable that is refused is still refused when another one has a default
+  assert.match(await check(search, { w: { description_contains: 'x' } }), /description cannot be filtered on/)
+})

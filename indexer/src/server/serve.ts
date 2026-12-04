@@ -3,15 +3,15 @@ import path from "node:path";
 import { createGateway } from "./gateway";
 import {
   GatewayConfigError,
-  SERVER_FLAGS,
   describeServeConfig,
   loadServeConfig,
+  upstreamProcess,
 } from "./config";
 
 /**
  * `serve:prod`: squid-graphql-server on an internal port, with the gateway (rate limits, byte
  * caps, error bodies without stack traces) on the public port GQL_PORT. The internal port
- * (GQL_UPSTREAM_PORT, default GQL_PORT + 1) must not be published.
+ * (GQL_UPSTREAM_PORT, default GQL_PORT + 1) listens on 127.0.0.1 only and must not be published.
  */
 function main() {
   let config;
@@ -28,10 +28,11 @@ function main() {
 
   const root = path.resolve(__dirname, "../..");
   const bin = require.resolve("@subsquid/graphql-server/bin/run.js", { paths: [root] });
-  const child: ChildProcess = spawn(process.execPath, [bin, ...SERVER_FLAGS], {
+  const upstream = upstreamProcess(config, bin, process.env);
+  const child: ChildProcess = spawn(process.execPath, upstream.args, {
     cwd: root,
     stdio: "inherit",
-    env: { ...process.env, GQL_PORT: String(config.gateway.upstreamPort) },
+    env: upstream.env,
   });
 
   const gateway = createGateway({ ...config.gateway, log: (m) => console.warn(m) });

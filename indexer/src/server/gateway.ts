@@ -1,6 +1,11 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
+// The parser body-parser itself uses (no type package): see `utf8Body`.
+// eslint-disable-next-line @typescript-eslint/no-require-imports
+const contentType: {
+  parse(req: http.IncomingMessage): { type: string; parameters: Record<string, string | undefined> };
+} = require("content-type");
 
 /**
  * The public front of the GraphQL API (audit 2026-12-03, M-24 / P4B-08 and the stack-trace Low).
@@ -185,6 +190,23 @@ export function sanitizeError(error: GraphQLErrorJson): GraphQLErrorJson {
   return out;
 }
 
+/**
+ * Whether the body is UTF-8 as the GraphQL server's body parser will read it: no content type,
+ * or one that the `content-type` module (the parser's own) reads with no charset or UTF-8.
+ */
+export function utf8Body(req: { headers: http.IncomingHttpHeaders }): boolean {
+  if (req.headers["content-type"] === undefined) return true;
+  try {
+    const charset = contentType.parse(req as http.IncomingMessage).parameters.charset;
+    return charset === undefined || /^utf-?8$/i.test(charset);
+  } catch {
+    return false;
+  }
+}
+
+/** JSON whitespace and a UTF-8 byte order mark: what may come before a body's first value. */
+const LEADING_BYTES = new Set([0x20, 0x09, 0x0a, 0x0d, 0xef, 0xbb, 0xbf]);
+
 /** Rewrites the `errors` of a GraphQL JSON body; anything that is not such a body is unchanged. */
 export function sanitizeBody(body: Buffer): Buffer {
   if (!body.includes('"errors"')) return body;
@@ -272,6 +294,13 @@ export function createGateway(options: GatewayOptions): http.Server {
     if (!privileged && (active.get(key) ?? 0) >= o.maxConcurrentPerClient) {
       return refuse(res, 429, "PARALLEL_LIMIT", "Too many parallel requests", 1000);
     }
+    // The batch check below reads bytes as UTF-8; the server's body parser decodes UTF-16 and
+    // UTF-7 too and would see an array the check missed (R-17). The charset is read with the
+    // module that parser uses, so both see the same one; a header it cannot parse is refused.
+    // The frontend sends UTF-8 JSON only.
+    if (!utf8Body(req)) {
+      return refuse(res, 415, "UNSUPPORTED_CHARSET", "Send the request body as UTF-8");
+    }
     const declared = Number(req.headers["content-length"] ?? 0);
     if (declared > o.maxRequestBytes) {
       return refuse(res, 413, "REQUEST_TOO_LARGE", `Request larger than ${o.maxRequestBytes} bytes`);
@@ -321,6 +350,11 @@ export function createGateway(options: GatewayOptions): http.Server {
     });
 
     let received = 0;
+    // Apollo runs a JSON array body as a batch, each operation checked on its own: one request
+    // would carry hundreds of queries past the per-request limits and past the concurrency caps,
+    // which count HTTP requests (review 2026-12-04, R-17). The frontend never batches. Refused
+    // before the array itself reaches the server.
+    let sniffing = true;
     req.on("data", (chunk: Buffer) => {
       received += chunk.length;
       if (received > o.maxRequestBytes) {
@@ -328,6 +362,20 @@ export function createGateway(options: GatewayOptions): http.Server {
         req.destroy();
         refuse(res, 413, "REQUEST_TOO_LARGE", `Request larger than ${o.maxRequestBytes} bytes`);
         return;
+      }
+      if (sniffing) {
+        const first = chunk.findIndex((b) => !LEADING_BYTES.has(b));
+        if (first >= 0) {
+          sniffing = false;
+          // `[` starts a batch; a NUL or a UTF-16/32 byte order mark is a body in another
+          // encoding, which a parser might still decode.
+          if (chunk[first] === 0x5b || chunk[first] === 0x00 || chunk[first] === 0xfe || chunk[first] === 0xff) {
+            upstream.destroy();
+            req.resume();
+            refuse(res, 400, "BATCH_REFUSED", "Batched requests are not served: send one operation per request");
+            return;
+          }
+        }
       }
       upstream.write(chunk);
     });

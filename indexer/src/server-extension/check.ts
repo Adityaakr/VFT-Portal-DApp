@@ -86,6 +86,8 @@ interface Cost {
   depth: number;
   introspectionDepth: number;
   introspection: number;
+  /** Input object fields in arguments: part of the cost, so a fragment spread N times counts N times. */
+  inputFields: number;
 }
 
 /**
@@ -104,9 +106,9 @@ export function checkOperation(
   const root = schema.getQueryType();
   if (!root) throw new QueryRefused("no query type");
 
+  const values = withDefaults(operation, variables);
   const memo = new Map<string, Cost>();
   const inFlight = new Set<string>();
-  const inputBudget = { fields: 0 };
 
   const visitSet = (
     set: SelectionSetNode,
@@ -114,7 +116,14 @@ export function checkOperation(
     depth: number,
     introspection: boolean
   ): Cost => {
-    const total: Cost = { selections: 0, aliases: 0, depth: 0, introspectionDepth: 0, introspection: 0 };
+    const total: Cost = {
+      selections: 0,
+      aliases: 0,
+      depth: 0,
+      introspectionDepth: 0,
+      introspection: 0,
+      inputFields: 0,
+    };
     for (const sel of set.selections) {
       let c: Cost;
       if (sel.kind === Kind.FIELD) {
@@ -166,18 +175,24 @@ export function checkOperation(
       depth: isIntrospection ? 0 : depth,
       introspectionDepth: isIntrospection ? depth : 0,
       introspection: !introspection && isIntrospection ? 1 : 0,
+      inputFields: 0,
     };
     const def =
       parent && (isObjectType(parent) || isInterfaceType(parent))
         ? parent.getFields()[name]
         : undefined;
     if (def) {
+      // Counted per field and carried in the cost, not in one running total: a fragment's cost
+      // is memoised, so a running total would count its arguments once however often it is
+      // spread (review 2026-12-04, R-12).
+      const budget = { fields: 0 };
       for (const arg of field.arguments ?? []) {
         const argDef = def.args.find((a) => a.name === arg.name.value);
         if (!argDef) continue;
-        const value = valueFromASTUntyped(arg.value, variables);
-        checkInput(argDef.type, value, 1, inputBudget);
+        const value = valueFromASTUntyped(arg.value, values);
+        checkInput(argDef.type, value, 1, budget);
       }
+      own.inputFields = budget.fields;
     }
     if (field.selectionSet) {
       const type = def ? getNamedType(def.type) : undefined;
@@ -196,6 +211,9 @@ export function checkOperation(
   if (cost.introspection > 1) {
     throw new QueryRefused("at most one __schema or __type field per request");
   }
+  if (cost.inputFields > LIMITS.maxInputFields) {
+    throw new QueryRefused(`arguments have more than ${LIMITS.maxInputFields} fields`);
+  }
   if (cost.aliases > LIMITS.maxAliases) {
     throw new QueryRefused(`query uses ${cost.aliases} aliases; the limit is ${LIMITS.maxAliases}`);
   }
@@ -207,10 +225,31 @@ export function checkOperation(
   return cost;
 }
 
+/**
+ * The variables execution sees: the supplied ones over the defaults of the operation's
+ * variable definitions. A variable the client leaves out takes its default, so the default is
+ * checked like a supplied value (review 2026-12-04, R-12). A supplied null stays null.
+ */
+function withDefaults(
+  operation: OperationDefinitionNode,
+  variables: Record<string, unknown> | undefined
+): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const def of operation.variableDefinitions ?? []) {
+    if (def.defaultValue) values[def.variable.name.value] = valueFromASTUntyped(def.defaultValue);
+  }
+  for (const [name, value] of Object.entries(variables ?? {})) {
+    if (value !== undefined) values[name] = value;
+  }
+  return values;
+}
+
 function add(total: Cost, c: Cost) {
   total.selections += c.selections;
   total.aliases += c.aliases;
   total.introspection += c.introspection;
+  total.inputFields += c.inputFields;
+  if (!Number.isFinite(total.inputFields) || total.inputFields > 1e9) total.inputFields = Infinity;
   total.depth = Math.max(total.depth, c.depth);
   total.introspectionDepth = Math.max(total.introspectionDepth, c.introspectionDepth);
   if (!Number.isFinite(total.selections) || total.selections > 1e9) total.selections = Infinity;

@@ -3,7 +3,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import http from 'node:http'
-import { readFileSync } from 'node:fs'
+import { readFileSync, existsSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 
 const { SERVER_FLAGS, loadServeConfig, describeServeConfig, GatewayConfigError } = await import('../lib/server/config.js')
 const { createGateway, clientKey, sanitizeError, sanitizeBody, RateLimiter, GATEWAY_DEFAULTS } = await import('../lib/server/gateway.js')
@@ -22,7 +23,7 @@ async function withGateway(options, handler, fn) {
   const url = `http://127.0.0.1:${gw.address().port}/graphql`
   try { return await fn(url) } finally { gw.close(); up.close(); gw.closeAllConnections?.(); up.closeAllConnections?.() }
 }
-const post = (url, body, headers = {}) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) })
+const post = (url, body, headers = {}) => fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' || body instanceof Uint8Array ? body : JSON.stringify(body) })
 const graphql = (res, json) => { res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(json)) }
 
 // The body squid-graphql-server sends for a failed SQL statement (captured from 4.12.2).
@@ -77,6 +78,41 @@ test('gateway: request byte cap, declared or streamed (M-24)', async () => {
     assert.equal((await post(url, { query: '{ a }' })).status, 200)
   })
   assert.ok(reached <= 2)
+})
+
+test('gateway: a batched request (JSON array) is refused before it reaches the server (review 2026-12-04, R-17)', async () => {
+  let reached = 0
+  await withGateway({}, (req, res) => { reached++; req.resume(); req.on('end', () => graphql(res, { data: {} })) }, async (url) => {
+    const batch = Array.from({ length: 300 }, () => ({ query: '{ meta }' }))
+    for (const body of [JSON.stringify(batch), `  \n\t${JSON.stringify(batch)}`, `\ufeff${JSON.stringify(batch)}`]) {
+      const res = await post(url, body)
+      assert.equal(res.status, 400)
+      assert.equal((await res.json()).errors[0].extensions.code, 'BATCH_REFUSED')
+    }
+    // chunked, the array starting in a later chunk after whitespace
+    const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode('   ')); c.enqueue(new TextEncoder().encode('[{"query":"{ meta }"}]')); c.close() } }), duplex: 'half' })
+    assert.equal(res.status, 400)
+    // Another encoding, declared or only shown by a byte order mark (re-review).
+    const utf16 = (le) => { const b = Buffer.from(JSON.stringify(batch), 'utf16le'); if (!le) b.swap16(); return b }
+    assert.equal((await post(url, utf16(false), { 'content-type': 'application/json; charset=utf-16be' })).status, 415)
+    assert.equal((await post(url, utf16(true), { 'content-type': 'application/json; charset="UTF-16LE"' })).status, 415)
+    assert.equal((await post(url, Buffer.concat([Buffer.from([0xff, 0xfe]), utf16(true)]))).status, 400)
+    assert.equal((await post(url, Buffer.concat([Buffer.from([0xfe, 0xff]), utf16(false)]))).status, 400)
+    assert.equal((await post(url, utf16(false))).status, 400, 'UTF-16BE without a mark starts with a NUL')
+    // UTF-7 (a batch starts with "+"), hidden behind a first charset only a loose reading sees
+    const utf7 = '+AFs-' + JSON.stringify(batch).slice(1)
+    for (const type of [
+      'application/json; charset=utf-7',
+      'application/json; charset=utf-8; charset=utf-7',
+      'application/json; x="; charset=utf-8"; charset=utf-7',
+      'application/json; charset=',
+      'application/json;;',
+    ]) assert.equal((await post(url, utf7, { 'content-type': type })).status, 415, type)
+    assert.equal((await post(url, { query: '{ meta }' }, { 'content-type': 'application/json; charset=utf-8' })).status, 200)
+    assert.equal(reached, 1, 'no batch reached the server')
+    assert.equal((await post(url, { query: '{ meta }' })).status, 200, 'a single operation is served')
+  })
+  assert.equal(reached, 2)
 })
 
 test('gateway: per-client rate and concurrency limits; a trusted server token skips them (M-24)', async () => {
@@ -154,4 +190,30 @@ test('serve:prod runs the gateway; GQL_TRUST_PROXY_HOPS must be set (M-24)', () 
     assert.ok(SERVER_FLAGS.includes(flag), flag)
   // test/graphql-limits.test.mjs checks the frontend's queries against this value
   assert.equal(SERVER_FLAGS[SERVER_FLAGS.indexOf('--max-response-size') + 1], '120000')
+})
+
+test('the upstream GraphQL server listens on the gateway\'s upstream host only (review 2026-12-04, R-13)', async () => {
+  const { upstreamProcess } = await import('../lib/server/config.js')
+  const { withListenHost } = await import('../lib/server/listen-host.js')
+  const c = loadServeConfig({ GQL_PORT: '4350', GQL_TRUST_PROXY_HOPS: '1' })
+  assert.equal(c.gateway.upstreamHost, '127.0.0.1')
+  const p = upstreamProcess(c, '/x/bin/run.js', { PATH: process.env.PATH, GQL_UPSTREAM_HOST: '0.0.0.0' })
+  assert.equal(p.env.GQL_PORT, '4351')
+  assert.equal(p.env.GQL_UPSTREAM_HOST, '127.0.0.1') // the gateway's host, not the environment's
+  assert.deepEqual(p.args.slice(-SERVER_FLAGS.length - 1), ['/x/bin/run.js', ...SERVER_FLAGS])
+  const preload = p.args.slice(0, p.args.indexOf('/x/bin/run.js'))
+  assert.equal(preload[0], '--require')
+  assert.ok(existsSync(preload[1]), preload[1])
+  // squid-graphql-server listens with a port and a callback only, which binds every interface
+  const script = `require('node:http').createServer().listen(0, function () { console.log(this.address().address); this.close() })`
+  const run = (args, env) => execFileSync(process.execPath, [...args, '-e', script], { env, encoding: 'utf8' }).trim()
+  assert.notEqual(run([], { PATH: process.env.PATH }), '127.0.0.1')
+  assert.equal(run(preload, p.env), '127.0.0.1')
+  const cb = () => {}
+  assert.deepEqual(withListenHost([4351, cb], '127.0.0.1'), [4351, '127.0.0.1', cb])
+  assert.deepEqual(withListenHost([4351, 511, cb], '127.0.0.1'), [4351, '127.0.0.1', 511, cb])
+  assert.deepEqual(withListenHost([cb], '127.0.0.1'), [0, '127.0.0.1', cb])
+  assert.deepEqual(withListenHost([{ port: 4351 }, cb], '127.0.0.1'), [{ port: 4351, host: '127.0.0.1' }, cb])
+  assert.deepEqual(withListenHost([4351, '::1', cb], '127.0.0.1'), [4351, '::1', cb]) // a host given is kept
+  assert.deepEqual(withListenHost(['/tmp/gql.sock', cb], '127.0.0.1'), ['/tmp/gql.sock', cb]) // a socket path too
 })
