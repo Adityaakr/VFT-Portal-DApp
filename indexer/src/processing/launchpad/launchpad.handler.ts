@@ -230,7 +230,9 @@ export class LaunchpadHandler {
   private async onFailed(event: GraduationFailedEvent, info: EventInfo, store: EntitiesService) {
     const launch = await store.getCurveLaunch(event.token);
     if (!launch) return;
-    launch.status = CurveStatus.FAILED;
+    // The launchpad emits retryable = false only when it parks the launch in LaunchState::Stuck
+    // (the pair kept the pool); every other failure can be retried.
+    launch.status = event.retryable ? CurveStatus.FAILED : CurveStatus.POOL_STUCK;
     launch.gradStep = event.step;
     launch.failReason = sanitizeReason(event.reason);
     launch.updatedAt = info.timestamp;

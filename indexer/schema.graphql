@@ -61,6 +61,11 @@ enum CoinKind {
   CURVE
 }
 
+# STUCK: trading, with a trade whose token transfer timed out (TradeStuck; Reconcile clears it).
+# FAILED: a graduation step failed and can be retried; unwindable after the timeout.
+# POOL_STUCK: the launchpad's LaunchState::Stuck: the RivrDEX pair kept the pool's wVARA without
+# minting liquidity (GraduationFailed with retryable = false). No trading and no retry; after the
+# timeout Unwind takes back what RivrDEX returned and the launch becomes ABORTED.
 enum CurveStatus {
   TRADING
   STUCK
@@ -69,6 +74,7 @@ enum CurveStatus {
   GRADUATED
   FAILED
   ABORTED
+  POOL_STUCK
 }
 
 type CurveLaunch @entity {

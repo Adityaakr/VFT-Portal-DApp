@@ -112,6 +112,25 @@ test('a NUL byte in launched token metadata is stripped before it reaches Postgr
   assert.equal(JSON.parse(row.raw).name, 'Doge')
 })
 
+test('a graduation the pair left stuck (LaunchState::Stuck) is POOL_STUCK, then ABORTED by Unwind; a retryable failure stays FAILED', async () => {
+  const parser = await getLaunchpadEventsParser()
+  const failed = (retryable) => hex(Buffer.concat([str('Launchpad'), str('GraduationFailed'), bytes32(TOKEN), Buffer.from([4]), str("the pair kept the pool's wVARA without minting liquidity"), Buffer.from([retryable ? 1 : 0])]))
+  const unwound = hex(Buffer.concat([str('Launchpad'), str('Unwound'), bytes32(TOKEN), u(7n, 16)]))
+  const statusAfter = async (payloads) => {
+    const s = await mk()
+    await silent(() => s.batch(async (svc) => {
+      const p = new EventsProcessing(svc, undefined, undefined, parser, lp)
+      await p.handleLaunchpadEvent(launchedPayload('N', 'd'), info(1, LP))
+      for (const [i, payload] of payloads.entries()) assert.ok(await p.handleLaunchpadEvent(payload, info(2 + i, LP)))
+    }))
+    return s.store.findOne(CurveLaunch, { where: { id: TOKEN } })
+  }
+  const stuck = await statusAfter([failed(false)])
+  assert.deepEqual([stuck.status, stuck.gradStep, stuck.failReason], ['POOL_STUCK', 'AddLiquidity', "the pair kept the pool's wVARA without minting liquidity"])
+  assert.equal((await statusAfter([failed(false), unwound])).status, 'ABORTED')
+  assert.equal((await statusAfter([failed(true)])).status, 'FAILED')
+})
+
 test('handlers sanitize even an event that did not come through the parser', async () => {
   const s = await mk()
   await silent(() => s.batch(async (svc) => {

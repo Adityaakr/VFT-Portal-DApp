@@ -6,4 +6,5 @@ export enum CurveStatus {
     GRADUATED = "GRADUATED",
     FAILED = "FAILED",
     ABORTED = "ABORTED",
+    POOL_STUCK = "POOL_STUCK",
 }
