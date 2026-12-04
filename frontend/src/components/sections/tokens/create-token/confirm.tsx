@@ -1,6 +1,6 @@
 'use client'
 
-import React, { useRef, useState } from 'react'
+import React, { useState } from 'react'
 import dynamic from 'next/dynamic'
 import Image from 'next/image'
 import { useAtom } from 'jotai'
@@ -55,7 +55,7 @@ export const ConfirmCreate = ({ data }: Props) => {
 	const [turnstileToken, setTurnstileToken] = useState('')
 	const [turnstileRound, setTurnstileRound] = useState(0)
 	// The image already pinned in this session, so a retried signature does not upload it again.
-	const uploaded = useRef<{ file: File; url: string } | undefined>(undefined)
+	const [uploaded, setUploaded] = useState<{ file: File; url: string } | undefined>(undefined)
 
 	const onCreate = async () => {
 		if (!data) return
@@ -66,12 +66,12 @@ export const ConfirmCreate = ({ data }: Props) => {
 		setIsPending(true)
 
 		try {
-			let ipfsUrl = uploaded.current && uploaded.current.file === data.image ? uploaded.current.url : undefined
+			let ipfsUrl = uploaded && uploaded.file === data.image ? uploaded.url : undefined
 			if (!ipfsUrl) {
 				;[ipfsUrl] = await uploadToIpfs([data.image], turnstileToken || undefined).finally(() => {
 					if (Turnstile) setTurnstileRound((n) => n + 1)
 				})
-				uploaded.current = { file: data.image, url: ipfsUrl }
+				setUploaded({ file: data.image, url: ipfsUrl })
 			}
 			const linkIPFSImage = getGatewayUrl(ipfsUrl)
 			setImageLink(linkIPFSImage)
@@ -152,7 +152,7 @@ export const ConfirmCreate = ({ data }: Props) => {
 	// A curve launch waits for the launchpad's on-chain config: fees and supply shown here come from it.
 	const canConfirm =
 		!isPending &&
-		(!Turnstile || !!turnstileToken || uploaded.current?.file === data?.image) &&
+		(!Turnstile || !!turnstileToken || uploaded?.file === data?.image) &&
 		(!curve || (acceptTerms && !firstBuyError && canWrite && !!curveConfig))
 	const pct = (bps: number) => (bps / 100).toFixed(1).replace(/\.0$/, '')
 

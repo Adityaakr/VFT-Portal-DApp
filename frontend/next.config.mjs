@@ -8,10 +8,6 @@ const withBundleAnalyzer = BundleAnalyzer({
 
 const require = createRequire(import.meta.url)
 
-const gatewayUrl = process.env.NEXT_PUBLIC_IPFS_GETAWAY
-	? new URL(process.env.NEXT_PUBLIC_IPFS_GETAWAY)
-	: null
-
 // ---------------------------------------------------------------- security headers
 // Defaults mirror src/lib/consts.ts; keep the two in step.
 const env = (name, fallback) => (process.env[name] && process.env[name].trim() ? process.env[name].trim() : fallback)
@@ -108,17 +104,16 @@ const nextConfig = {
 		return config
 	},
 
+	// The image optimizer only resizes our own bundled images. Token logos are rendered with
+	// `unoptimized` straight from the IPFS gateway, so `/_next/image` never fetches or decodes a
+	// remote, attacker-chosen file (no remotePatterns), and only these local paths are accepted.
 	images: {
-		remotePatterns: gatewayUrl
-			? [
-					{
-						protocol: gatewayUrl.protocol.replace(':', ''),
-						hostname: gatewayUrl.hostname,
-						port: gatewayUrl.port || undefined,
-						pathname: `${gatewayUrl.pathname.replace(/\/$/, '') || ''}/**`,
-					},
-				]
-			: [],
+		remotePatterns: [],
+		localPatterns: [
+			{ pathname: '/_next/static/media/**', search: '' },
+			{ pathname: '/images/**', search: '' },
+		],
+		dangerouslyAllowSVG: false,
 	},
 }
 

@@ -8,7 +8,8 @@
 		"analyze": "ANALYZE=true && next build --webpack",
 		"start": "next start --webpack",
 		"serve": "next build && next start --webpack",
-		"lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0"
+		"lint": "eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
+		"test": "vitest run"
 	},
 	"dependencies": {
 		"@gear-js/api": "0.44.2",
@@ -35,19 +36,19 @@
 		"jotai": "2.18.0",
 		"lightweight-charts": "5.1.0",
 		"lucide-react": "0.576.0",
-		"next": "16.1.6",
+		"next": "16.5.0",
 		"react": "19.2.4",
 		"react-dom": "19.2.4",
 		"react-hook-form": "7.71.2",
 		"sails-js": "0.5.1",
 		"sass": "1.97.3",
-		"sharp": "0.34.5",
+		"sharp": "0.35.6",
 		"zod": "4.3.6"
 	},
 	"devDependencies": {
 		"@eslint/eslintrc": "^3.3.4",
 		"@eslint/js": "^9.39.3",
-		"@next/bundle-analyzer": "16.1.6",
+		"@next/bundle-analyzer": "16.5.0",
 		"@tailwindcss/forms": "0.5.11",
 		"@tailwindcss/postcss": "4.2.1",
 		"@tailwindcss/typography": "0.5.19",
@@ -57,7 +58,7 @@
 		"@typescript-eslint/eslint-plugin": "8.56.1",
 		"@typescript-eslint/parser": "8.56.1",
 		"eslint": "9.39.3",
-		"eslint-config-next": "16.1.6",
+		"eslint-config-next": "16.5.0",
 		"eslint-config-prettier": "10.1.8",
 		"eslint-plugin-react": "7.37.5",
 		"eslint-plugin-tailwindcss": "4.4.0",
@@ -71,7 +72,8 @@
 		"tailwindcss": "4.2.1",
 		"tailwindcss-animate": "1.0.7",
 		"tailwindcss-radix": "4.0.2",
-		"typescript": "5.9.3"
+		"typescript": "5.9.3",
+		"vitest": "5.1.2"
 	},
 	"pnpm": {
 		"onlyBuiltDependencies": [
