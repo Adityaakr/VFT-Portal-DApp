@@ -1,6 +1,7 @@
 import BundleAnalyzer from '@next/bundle-analyzer'
 
 import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
 
 const withBundleAnalyzer = BundleAnalyzer({
 	enabled: process.env.ANALYZE === 'true',
@@ -52,10 +53,13 @@ const nextConfig = {
 		]
 	},
 	webpack: (config) => {
-		// fix for:
-		// Module parse failed: 'import' and 'export' may appear only with 'sourceType: module'
-		config.resolve.alias['@varan-wallet/varan-connect$'] =
-			require.resolve('@varan-wallet/varan-connect')
+		// The CommonJS build: the ESM one fails with "'import' and 'export' may appear only with
+		// 'sourceType: module'". @gear-js/react-hooks gets a guard instead, which injects the Varan
+		// wallet only inside a real Telegram WebView, not for any link with a #tgWebApp… hash (P4C-07).
+		config.resolve.alias['@varan-wallet/varan-connect-real$'] = require.resolve('@varan-wallet/varan-connect')
+		config.resolve.alias['@varan-wallet/varan-connect$'] = fileURLToPath(
+			new URL('./src/lib/wallet/varan-connect-guard.ts', import.meta.url)
+		)
 
 		return config
 	},
