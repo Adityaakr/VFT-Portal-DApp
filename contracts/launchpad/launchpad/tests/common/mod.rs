@@ -1,6 +1,15 @@
 //! Shared gtest harness: deploys the real RivrDEX Factory + Pair code, a wVARA program, the
 //! ported Tokenator VFT code and the launchpad, then exposes raw-message helpers for the
 //! programs we have no generated client for.
+//!
+//! Which RivrDEX and wVARA code (audit 2026-12-03, M-14):
+//! - default: `tests-wasm/{rivr_factory,rivr_pair,wvara}.opt.wasm`, built from public source by
+//!   `scripts/build-vendor-wasm.sh` (wVARA is the awesome-sails test app);
+//! - `TOKENATOR_MAINNET_WASM=1`: `tests-wasm/mainnet_{rivr_factory,rivr_pair,wvara}.wasm`, the
+//!   code that runs on Vara mainnet behind the launchpad's addresses, fetched read-only with
+//!   `pnpm fetch:mainnet-wasm` in `devnet/`. Each blob must hash to its mainnet code id. Every
+//!   test runs both ways; the one wVARA capability the mainnet code lacks (the test app's
+//!   unauthenticated `Test.Set`) is replaced by its admin burn (`Harness::force_wvara_balance`).
 #![allow(dead_code)]
 
 use launchpad_app::wire::{decode_reply, encode_call};
@@ -42,6 +51,8 @@ pub struct Harness {
     pub factory: ActorId,
     pub wvara: ActorId,
     pub vft_code: CodeId,
+    /// The code the RivrDEX factory instantiates for every pair.
+    pub pair_code: CodeId,
 }
 
 fn wasm_dir() -> PathBuf {
@@ -52,6 +63,64 @@ fn read_wasm(name: &str) -> Vec<u8> {
     let path = wasm_dir().join(name);
     std::fs::read(&path).unwrap_or_else(|e| core::panic!("missing {} ({e}); see tests-wasm/README.md", path.display()))
 }
+
+/// Code ids on Vara mainnet, read 2026-12-04 (`devnet/src/mainnet-wasm.ts` holds the same):
+/// wVARA 0x29c42c66…9d17, the RivrDEX factory 0x943b74e9…3f21, and the one code all 18 pairs of
+/// that factory run.
+pub const MAINNET_WVARA_CODE_ID: &str = "5b3bbfc1b40940103431bea530de275b4255820aad88b5876657f4d9e3a77af7";
+pub const MAINNET_FACTORY_CODE_ID: &str = "c30c5aacde3745a04922b9aa04986d963e68036449c50c133e08ae9c8e3e723f";
+pub const MAINNET_PAIR_CODE_ID: &str = "8c0c03e478a0d73be8bfa6396cb2ba94eb06438d48d71a8416b7b3e17384d715";
+
+/// True when `TOKENATOR_MAINNET_WASM=1`: the harness deploys the mainnet RivrDEX and wVARA code.
+pub fn mainnet_wasm() -> bool {
+    parse_mainnet_switch(std::env::var("TOKENATOR_MAINNET_WASM").ok().as_deref())
+}
+
+/// `1` selects the mainnet code; unset, empty or `0` the source builds; anything else is a
+/// mistake that must not quietly run the default suite.
+pub fn parse_mainnet_switch(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => core::panic!("TOKENATOR_MAINNET_WASM must be 1 (mainnet code) or unset, got {other:?}"),
+    }
+}
+
+pub fn hex(bytes: impl AsRef<[u8]>) -> String {
+    bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reads `tests-wasm/<name>` and fails unless it is the mainnet code `code_id` (blake2b-256 of
+/// the blob, as gtest and the chain compute it).
+fn read_mainnet_wasm(system: &System, name: &str, code_id: &str) -> Vec<u8> {
+    let path = wasm_dir().join(name);
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| {
+        core::panic!(
+            "TOKENATOR_MAINNET_WASM=1 but {} cannot be read ({e}): run `pnpm fetch:mainnet-wasm` in devnet/ first",
+            path.display()
+        )
+    });
+    let got = hex(system.submit_code(bytes.clone()).into_bytes());
+    assert_eq!(got, code_id, "{} is not the mainnet code: run `pnpm fetch:mainnet-wasm` in devnet/ again", path.display());
+    bytes
+}
+
+/// Writes to the process's stderr, past libtest's capture, so the line shows in a normal run.
+fn announce(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// Mainnet wVARA (the bridge's wrapped-vara program) is built for two networks: constructor
+/// `New(network)`, where variant 0 is "Wrapped Vara" / "WVARA" and 1 "Wrapped Testnet Vara" /
+/// "WTVARA" (both pairs of names are in the blob). The harness checks the metadata after init.
+const MAINNET_WVARA_NETWORK: u8 = 0;
+
+/// Live wVARA settings that a fresh `New(0)` does not have (`pnpm fetch:mainnet-wasm` checks they
+/// are still these): the constructor sets a 1 VARA minimum balance, under which wVARA refuses a
+/// transfer that leaves a balance below it; live wVARA has 0. The allowance expiry is the same.
+pub const MAINNET_WVARA_MINIMUM_BALANCE: u128 = 0;
+pub const MAINNET_WVARA_EXPIRY_PERIOD: u32 = 28_800;
 
 pub fn actor(id: u64) -> ActorId {
     ActorId::from(id)
@@ -208,10 +277,31 @@ pub async fn setup_full(edit: impl FnOnce(&mut Config), admin_nominee: Option<Ac
         system.mint_to(user, vara(1_000_000));
     }
 
-    // RivrDEX: Pair code + Factory program (same config its own tests use).
-    let pair_code = system.submit_code(read_wasm("rivr_pair.opt.wasm"));
+    let mainnet = mainnet_wasm();
+    if mainnet {
+        static BANNER: std::sync::Once = std::sync::Once::new();
+        BANNER.call_once(|| {
+            announce(&format!(
+                "TOKENATOR_MAINNET_WASM=1: RivrDEX factory {MAINNET_FACTORY_CODE_ID}, pair {MAINNET_PAIR_CODE_ID} \
+                 and wVARA {MAINNET_WVARA_CODE_ID} are the Vara mainnet code"
+            ))
+        });
+    }
+
+    // RivrDEX: Pair code + Factory program (same config its own tests use). The mainnet factory
+    // has the same constructor.
+    let pair_code = if mainnet {
+        system.submit_code(read_mainnet_wasm(&system, "mainnet_rivr_pair.wasm", MAINNET_PAIR_CODE_ID))
+    } else {
+        system.submit_code(read_wasm("rivr_pair.opt.wasm"))
+    };
     let factory_id = {
-    let factory = Program::from_binary_with_id(&system, FACTORY_ID, read_wasm("rivr_factory.opt.wasm"));
+    let factory_wasm = if mainnet {
+        read_mainnet_wasm(&system, "mainnet_rivr_factory.wasm", MAINNET_FACTORY_CODE_ID)
+    } else {
+        read_wasm("rivr_factory.opt.wasm")
+    };
+    let factory = Program::from_binary_with_id(&system, FACTORY_ID, factory_wasm);
     let factory_cfg = FactoryConfig {
         gas_for_token_ops: 20_000_000_000,
         gas_for_reply_deposit: 20_000_000_000,
@@ -229,7 +319,9 @@ pub async fn setup_full(edit: impl FnOnce(&mut Config), admin_nominee: Option<Ac
     };
 
     // wVARA: awesome-sails test app (Vft + VftNativeExchange), constructor `New()`.
-    let wvara_id = {
+    let wvara_id = if mainnet {
+        deploy_mainnet_wvara(&system)
+    } else {
     let wvara = Program::from_binary_with_id(&system, WVARA_ID, read_wasm("wvara.opt.wasm"));
     let mid = wvara.send_bytes(ADMIN, String::from("New").encode());
     let res = system.run_next_block();
@@ -280,7 +372,47 @@ pub async fn setup_full(edit: impl FnOnce(&mut Config), admin_nominee: Option<Ac
         factory: factory_id,
         wvara: wvara_id,
         vft_code,
+        pair_code,
     }
+}
+
+/// Mainnet wVARA, deployed by ADMIN with `New(Network::Mainnet)`. Its VFT storage is sharded like
+/// the test app's, so the same first shards are allocated. It has no AccessControl: one admin,
+/// minter, burner and pauser (`VftAdmin.Admin`/`Minter`/`Burner`/`Pauser`), which the constructor
+/// gives the deployer. On mainnet they are the bridge's accounts; here ADMIN plays all of them, so
+/// `set_wvara_paused` pauses wVARA as the bridge pauser can (audit 2026-12-03, H-04).
+fn deploy_mainnet_wvara(system: &System) -> ActorId {
+    let code = read_mainnet_wasm(system, "mainnet_wvara.wasm", MAINNET_WVARA_CODE_ID);
+    let wvara = Program::from_binary_with_id(system, WVARA_ID, code);
+    let mut init = String::from("New").encode();
+    init.push(MAINNET_WVARA_NETWORK);
+    let mid = wvara.send_bytes(ADMIN, init);
+    let res = system.run_next_block();
+    assert!(res.succeed.contains(&mid), "mainnet wvara init failed");
+    for method in ["AllocateNextBalancesShard", "AllocateNextAllowancesShard"] {
+        let mid = wvara.send_bytes(ADMIN, encode_call("VftExtension", method, ()));
+        let res = system.run_next_block();
+        assert!(res.succeed.contains(&mid), "mainnet wvara {method} failed");
+    }
+    let set = encode_call("VftAdmin", "SetMinimumBalance", (U256::from(MAINNET_WVARA_MINIMUM_BALANCE),));
+    let mid = wvara.send_bytes(ADMIN, set);
+    let res = system.run_next_block();
+    assert!(res.succeed.contains(&mid), "mainnet wvara SetMinimumBalance failed");
+    let id = wvara.id();
+    let minimum: U256 = query(system, id, "VftExtension", "MinimumBalance", ());
+    let expiry: u32 = query(system, id, "VftExtension", "ExpiryPeriod", ());
+    let live = (U256::from(MAINNET_WVARA_MINIMUM_BALANCE), MAINNET_WVARA_EXPIRY_PERIOD);
+    assert_eq!((minimum, expiry), live, "mainnet wVARA settings");
+    let name: String = query(system, id, "VftMetadata", "Name", ());
+    let symbol: String = query(system, id, "VftMetadata", "Symbol", ());
+    let decimals: u8 = query(system, id, "VftMetadata", "Decimals", ());
+    let meta = (name.as_str(), symbol.as_str(), decimals);
+    assert_eq!(meta, ("Wrapped Vara", "WVARA", 12), "mainnet wVARA built for another network");
+    for role in ["Admin", "Minter", "Burner", "Pauser"] {
+        let holder: ActorId = query(system, id, "VftAdmin", role, ());
+        assert_eq!(holder, actor(ADMIN), "mainnet wVARA {role} is not the deployer");
+    }
+    id
 }
 
 impl Harness {
@@ -302,6 +434,26 @@ impl Harness {
     pub fn set_wvara_paused(&self, paused: bool) {
         let method = if paused { "Pause" } else { "Resume" };
         call_raw(self.system(), self.wvara, ADMIN, encode_call("VftAdmin", method, ()), 0);
+    }
+
+    /// Sets `who`'s wVARA balance to `value` without moving any VARA, to fake a shortfall.
+    /// Source-built wVARA: its unauthenticated `Test.Set`. Mainnet wVARA has no `Test` service:
+    /// ADMIN, its burner and minter here, burns or mints the difference with `VftAdmin`, and the
+    /// new balance is checked.
+    pub fn force_wvara_balance(&self, who: ActorId, value: U256) {
+        let system = self.system();
+        if !mainnet_wasm() {
+            let set = (Vec::<(ActorId, ActorId, U256, u32)>::new(), vec![(who, value)], 100u32);
+            call_raw(system, self.wvara, ADMIN, encode_call("Test", "Set", set), 0);
+            return;
+        }
+        let held = vft_balance(system, self.wvara, who);
+        if value < held {
+            call_raw(system, self.wvara, ADMIN, encode_call("VftAdmin", "Burn", (who, held - value)), 0);
+        } else if value > held {
+            call_raw(system, self.wvara, ADMIN, encode_call("VftAdmin", "Mint", (who, value - held)), 0);
+        }
+        assert_eq!(vft_balance(system, self.wvara, who), value, "mainnet wVARA balance not forced");
     }
 
     pub fn svc(&self) -> Service<launchpad_client::launchpad::LaunchpadImpl, GtestEnv> {

@@ -17,6 +17,29 @@ export const MAINNET_RIVR_FACTORY = '0x943b74e9655497ee984022c7ecd6c5016edacc8ea
  */
 export const EXPECTED_PAIR_CODE_ID = '0x8c0c03e478a0d73be8bfa6396cb2ba94eb06438d48d71a8416b7b3e17384d715'
 
+/**
+ * Live wVARA settings the gtest harness reproduces, because the constructor's defaults differ:
+ * a fresh `New(0)` starts with a 1 VARA minimum balance (a transfer that would leave a balance
+ * below it is refused), the live program has 0. Read 2026-12-03 (audit) and 2026-12-04.
+ */
+export const MAINNET_WVARA_STATE = { minimumBalance: 0n, expiryPeriod: 28_800 } as const
+
+/** Only the two wVARA queries the script needs (the IDL in devnet/idl is the test app's). */
+export const WVARA_SETTINGS_IDL = `service VftExtension {
+  query ExpiryPeriod : () -> u32;
+  query MinimumBalance : () -> u256;
+};`
+
+/** Why the live wVARA settings are not the ones the harness reproduces, or undefined. */
+export function wvaraStateProblem(minimumBalance: bigint, expiryPeriod: number): string | undefined {
+	const want = MAINNET_WVARA_STATE
+	if (minimumBalance === want.minimumBalance && expiryPeriod === want.expiryPeriod) return undefined
+	return (
+		`live wVARA has minimum balance ${minimumBalance} and expiry period ${expiryPeriod}, the gtest harness ` +
+		`reproduces ${want.minimumBalance} and ${want.expiryPeriod}: update MAINNET_WVARA_* in tests/common/mod.rs and here`
+	)
+}
+
 /** File names under contracts/launchpad/tests-wasm that the gtest harness loads with TOKENATOR_MAINNET_WASM=1. */
 export const MAINNET_WASM_FILES = {
 	wvara: 'mainnet_wvara.wasm',

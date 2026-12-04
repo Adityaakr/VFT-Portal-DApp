@@ -140,14 +140,9 @@ async fn c01_add_liquidity_refuses_a_wvara_shortfall() {
     assert_eq!(grad(&h, b).await.unwrap(), GradStep::FindOrCreatePair);
     let expected = h.info(a).await.pool_vara + h.info(b).await.pool_vara;
     assert_eq!(wvara_held(&h), U256::from(expected));
-    // Simulate a 1-planck shortfall with the test wVARA's unauthenticated balance setter.
-    call_raw(
-        h.system(),
-        h.wvara,
-        ADMIN,
-        encode_call("Test", "Set", (Vec::<(ActorId, ActorId, U256, u32)>::new(), vec![(h.launchpad_id, U256::from(expected - 1))], 100u32)),
-        0,
-    );
+    // Simulate a 1-planck shortfall: the test wVARA's unauthenticated balance setter, or with
+    // TOKENATOR_MAINNET_WASM=1 a 1-planck burn by mainnet wVARA's burner (M-14).
+    h.force_wvara_balance(h.launchpad_id, U256::from(expected - 1));
     let err = grad(&h, a).await.unwrap_err();
     assert!(err.contains("less wVARA than its books"), "{err}");
     let info = h.info(a).await;
