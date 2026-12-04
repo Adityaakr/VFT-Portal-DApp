@@ -6,7 +6,7 @@ import { GearApi, HexString, decodeAddress } from '@gear-js/api'
 import { TransactionBuilder, ZERO_ADDRESS } from 'sails-js'
 import { useCallback, useMemo } from 'react'
 
-import { CURVE, CURVE_ENABLED, LAUNCHPAD } from '@/lib/consts'
+import { CURVE, CURVE_ENABLED, LAUNCHPAD, TURNSTILE_SITE_KEY } from '@/lib/consts'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeReceipt } from './launchpad'
 import { SailsProgram as VftProgram } from './meme-ft'
@@ -15,7 +15,13 @@ import { frozenTermsMismatch, parseLaunchpadConfig, termsKey, type LaunchpadTerm
 import { CONTRACT_ERRORS, ContractError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
 import { launchMetaError } from '@/lib/curve/launch-rules'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '@/lib/timeout'
-import { checkVoucherService, sponsorshipMessage } from './sponsorship'
+import {
+	checkVoucherService,
+	requestVoucher,
+	sponsorshipFallbackNotice,
+	sponsorshipMessage,
+	voucherCaptcha,
+} from './sponsorship'
 
 type RawSigner = {
 	signRaw?: (raw: { address: string; data: string; type: 'bytes' }) => Promise<{ signature: string }>
@@ -75,9 +81,15 @@ export const SPONSOR_SIGNATURE_NOTICE =
  * Returns a usable voucher for `account`: an unexpired one issued by Tokenator that it already
  * holds for the launchpad (so a cancelled signature does not burn the day's sponsorship), or a
  * fresh one from the voucher service, which asks the wallet to prove ownership with one
- * signature. Throws with the reason when the launch cannot be sponsored.
+ * signature and, when this build has a Turnstile site key, takes the page's fresh Turnstile
+ * token (audit M-20). Throws with the reason when the launch cannot be sponsored.
  */
-async function getVoucher(api: GearApi, account: Signer, notify?: (message: string) => void): Promise<HexString> {
+async function getVoucher(
+	api: GearApi,
+	account: Signer,
+	notify?: (message: string) => void,
+	turnstileToken?: string
+): Promise<HexString> {
 	const service = await voucherService(api)
 	const issuer = service.issuer
 
@@ -95,6 +107,8 @@ async function getVoucher(api: GearApi, account: Signer, notify?: (message: stri
 
 	const signRaw = (account.signer as RawSigner | undefined)?.signRaw
 	if (!signRaw) throw new Error('this wallet cannot sign messages')
+	// Before the signature: a request the server would refuse for want of a token is not signed.
+	const captcha = voucherCaptcha(TURNSTILE_SITE_KEY, turnstileToken)
 	notify?.(SPONSOR_SIGNATURE_NOTICE)
 	const timestamp = Date.now()
 	const message = sponsorshipMessage({
@@ -109,26 +123,19 @@ async function getVoucher(api: GearApi, account: Signer, notify?: (message: stri
 		type: 'bytes',
 	})
 
-	const res = await fetch(`${LAUNCHPAD.VOUCHER_API}/voucher`, {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({
+	return requestVoucher(
+		LAUNCHPAD.VOUCHER_API,
+		{
 			address: account.address,
 			timestamp,
 			signature,
 			chain: service.genesis,
 			launchpad: service.launchpad,
-		}),
-		signal: AbortSignal.timeout(VOUCHER_API_TIMEOUT_MS),
-	})
-	if (!res.ok) {
-		const body = (await res.json().catch(() => null)) as { error?: unknown } | null
-		const reason = typeof body?.error === 'string' ? body.error.slice(0, 120) : `voucher service responded ${res.status}`
-		throw new Error(reason)
-	}
-	const voucherId = String(((await res.json()) as { voucherId?: unknown }).voucherId ?? '').toLowerCase()
-	if (!VOUCHER_ID.test(voucherId)) throw new Error('voucher service returned an invalid voucher')
-	return voucherId as HexString
+			turnstileToken: captcha,
+		},
+		fetch,
+		VOUCHER_API_TIMEOUT_MS
+	)
 }
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : describeError(e))
@@ -243,7 +250,9 @@ export const useLaunchpad = () => {
 			firstBuy: bigint,
 			minTokensOut: bigint,
 			notify?: (message: string) => void,
-			reviewed?: LaunchpadTerms
+			reviewed?: LaunchpadTerms,
+			/** A fresh Turnstile token for the voucher request; used at most once. */
+			sponsorship?: { turnstileToken?: string }
 		): Promise<LaunchResult> => {
 			const { account, program } = requireAccount()
 			// The launchpad's own name, symbol, link and description rules: nothing it would refuse
@@ -268,9 +277,9 @@ export const useLaunchpad = () => {
 			let res: Awaited<ReturnType<typeof send>> | undefined
 			if (api && vouchersEnabled()) {
 				try {
-					voucher = await getVoucher(api, account, notify)
+					voucher = await getVoucher(api, account, notify, sponsorship?.turnstileToken)
 				} catch (e) {
-					notify?.(`Free gas is not available for this launch (${errorText(e).slice(0, 120)}). Continuing with your own gas.`)
+					notify?.(sponsorshipFallbackNotice(errorText(e)))
 				}
 			}
 			if (voucher) {

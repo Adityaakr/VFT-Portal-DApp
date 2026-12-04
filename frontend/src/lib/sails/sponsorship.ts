@@ -42,3 +42,77 @@ export function checkVoucherService(
 	if (genesis !== expected.genesis.toLowerCase()) throw new Error('voucher service is on a different chain')
 	return { issuer: h.issuer, genesis: genesis as `0x${string}`, launchpad: launchpad as `0x${string}` }
 }
+
+/**
+ * The Cloudflare Turnstile token to send with a voucher request (audit M-20). Without a site key
+ * in this build none is sent and the voucher server decides. With one, the page's widget must
+ * have produced a token: a server with a Turnstile secret refuses a request without it, so
+ * nothing is signed for it. Tokens are single-use; the caller asks the widget for a new one
+ * after every request.
+ */
+export function voucherCaptcha(siteKey: string, token: string | undefined): string | undefined {
+	if (!siteKey.trim()) return undefined
+	if (!token) throw new Error('the human check for free gas has not finished')
+	return token
+}
+
+export type VoucherRequest = {
+	address: string
+	timestamp: number
+	signature: string
+	chain: `0x${string}`
+	launchpad: `0x${string}`
+	/** Omitted from the body when undefined or empty. */
+	turnstileToken?: string
+}
+
+/** The JSON body of `POST /voucher`. */
+export function voucherRequestBody({ address, timestamp, signature, chain, launchpad, turnstileToken }: VoucherRequest): string {
+	return JSON.stringify({ address, timestamp, signature, chain, launchpad, ...(turnstileToken ? { turnstileToken } : {}) })
+}
+
+/**
+ * Plain words for a refused `POST /voucher`. A failed human check (403 with a `TURNSTILE_*`
+ * code) and sponsorship being unavailable (503) get their own text; anything else shows the
+ * server's own short reason.
+ */
+export function voucherRefusal(status: number, body: unknown): string {
+	const b = (body ?? {}) as { error?: unknown; code?: unknown }
+	const code = typeof b.code === 'string' ? b.code : ''
+	const detail = typeof b.error === 'string' ? b.error.slice(0, 120) : ''
+	if (status === 403 && code.startsWith('TURNSTILE_')) return 'the human check did not pass; a new one is asked for your next try'
+	if (status === 503) return `free gas is unavailable right now${detail ? ` (${detail})` : ''}`
+	return detail || `voucher service responded ${status}`
+}
+
+/** What the creator is told when a launch cannot be sponsored: the launch goes ahead on their own gas. */
+export const sponsorshipFallbackNotice = (reason: string) =>
+	`Free gas is not available for this launch: ${reason.slice(0, 120)}. You can still launch by paying your own gas; your wallet now asks you to sign the launch.`
+
+const VOUCHER_ID = /^0x[0-9a-f]{64}$/
+
+type FetchLike = (url: string, init: { method: 'POST'; headers: Record<string, string>; body: string; signal: AbortSignal }) => Promise<{
+	ok: boolean
+	status: number
+	json: () => Promise<unknown>
+}>
+
+/** `POST <base>/voucher`; resolves to the voucher id, or throws with `voucherRefusal`'s words. */
+export async function requestVoucher(
+	base: string,
+	request: VoucherRequest,
+	fetchImpl: FetchLike = fetch,
+	timeoutMs = 20_000
+): Promise<`0x${string}`> {
+	const res = await fetchImpl(`${base}/voucher`, {
+		method: 'POST',
+		headers: { 'Content-Type': 'application/json' },
+		body: voucherRequestBody(request),
+		signal: AbortSignal.timeout(timeoutMs),
+	})
+	if (!res.ok) throw new Error(voucherRefusal(res.status, await res.json().catch(() => null)))
+	const body = (await res.json().catch(() => null)) as { voucherId?: unknown } | null
+	const voucherId = String(body?.voucherId ?? '').toLowerCase()
+	if (!VOUCHER_ID.test(voucherId)) throw new Error('voucher service returned an invalid voucher')
+	return voucherId as `0x${string}`
+}

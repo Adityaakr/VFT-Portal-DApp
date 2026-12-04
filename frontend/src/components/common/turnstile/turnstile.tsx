@@ -32,8 +32,9 @@ type Props = {
 }
 
 /**
- * Cloudflare Turnstile check for image uploads. Loaded with `next/dynamic` and only when the
- * build has a site key, so neither this file nor Cloudflare's script ships otherwise.
+ * Cloudflare Turnstile check for image uploads and gas-sponsorship requests (one widget each).
+ * Loaded with `next/dynamic` and only when the build has a site key, so neither this file nor
+ * Cloudflare's script ships otherwise.
  */
 export default function Turnstile({ siteKey, onToken, resetKey = 0 }: Props) {
 	const container = useRef<HTMLDivElement>(null)

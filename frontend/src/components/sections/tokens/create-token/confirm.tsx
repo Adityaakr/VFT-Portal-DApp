@@ -60,6 +60,11 @@ export const ConfirmCreate = ({ data }: Props) => {
 	// Human check for the image upload; a token works once, so a new one is asked for after each try.
 	const [turnstileToken, setTurnstileToken] = useState('')
 	const [turnstileRound, setTurnstileRound] = useState(0)
+	// A second check for the gas-sponsorship request (M-20); its own widget, so each request gets a
+	// fresh token of its own (tokens are single-use).
+	const sponsored = curve && vouchersEnabled()
+	const [voucherToken, setVoucherToken] = useState('')
+	const [voucherRound, setVoucherRound] = useState(0)
 	// The image already pinned in this session, so a retried signature does not upload it again.
 	const [uploaded, setUploaded] = useState<{ file: File; url: string } | undefined>(undefined)
 
@@ -110,8 +115,12 @@ export const ConfirmCreate = ({ data }: Props) => {
 					value,
 					minTokensOut,
 					(message) => alert.info(message),
-					curveConfig
-				)
+					curveConfig,
+					{ turnstileToken: voucherToken || undefined }
+				).finally(() => {
+					// Spent or not, the next try asks the widget for a new token.
+					if (Turnstile && sponsored) setVoucherRound((n) => n + 1)
+				})
 				setCreatedToken(result.token)
 				if (result.firstBuySkipped) {
 					alert.error(`Token launched, but the first buy was refunded (${result.firstBuySkipped}). You can buy from the token page.`)
@@ -410,6 +419,15 @@ export const ConfirmCreate = ({ data }: Props) => {
 								<Turnstile siteKey={TURNSTILE_SITE_KEY} onToken={setTurnstileToken} resetKey={turnstileRound} />
 								<p className="text-center text-[12px] text-[#FDFDFD]/60">
 									A quick check that you are human, so the image upload stays free for everyone.
+								</p>
+							</div>
+						)}
+
+						{Turnstile && sponsored && (
+							<div className="font-poppins flex flex-col gap-2">
+								<Turnstile siteKey={TURNSTILE_SITE_KEY} onToken={setVoucherToken} resetKey={voucherRound} />
+								<p className="text-center text-[12px] text-[#FDFDFD]/60">
+									One more check, for free gas. If it does not pass, you can still launch by paying your own gas.
 								</p>
 							</div>
 						)}

@@ -3,7 +3,15 @@ import { describe, expect, it, vi } from 'vitest'
 import { gatewayUrlFor, ipfsUri, isCid } from '@/lib/ipfs'
 import { CONTRACT_ERRORS, ContractError, describeError, explainContractError } from '@/lib/curve/errors'
 import { TimeoutError, withTimeout } from '@/lib/timeout'
-import { checkVoucherService, sponsorshipMessage } from '@/lib/sails/sponsorship'
+import {
+	checkVoucherService,
+	requestVoucher,
+	sponsorshipFallbackNotice,
+	sponsorshipMessage,
+	voucherCaptcha,
+	voucherRefusal,
+	voucherRequestBody,
+} from '@/lib/sails/sponsorship'
 
 const CID_V0 = 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG'
 const CID_V1 = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'
@@ -89,5 +97,76 @@ describe('P4A-03: the sponsorship message is bound to the chain and the launchpa
 		expect(() => checkVoucherService(health, { launchpad: `0x${'11'.repeat(32)}`, genesis: chain })).toThrow(/different launchpad/)
 		expect(() => checkVoucherService(health, { launchpad, genesis: `0x${'22'.repeat(32)}` })).toThrow(/different chain/)
 		expect(() => checkVoucherService({ issuer: address }, { launchpad, genesis: chain })).toThrow(/did not name/)
+	})
+})
+
+describe('M-20: the voucher request carries a fresh Cloudflare Turnstile token', () => {
+	const chain = `0x${'ab'.repeat(32)}` as const
+	const launchpad = `0x${'cd'.repeat(32)}` as const
+	const VOUCHER = `0x${'9f'.repeat(32)}`
+	const request = { address: '5Grw', timestamp: 1700000000000, signature: '0xsig', chain, launchpad }
+
+	type Call = { url: string; init: { method: string; headers: Record<string, string>; body: string } }
+	const stub = (status: number, body: unknown) => {
+		const calls: Call[] = []
+		const fetchImpl = async (url: string, init: Call['init']) => {
+			calls.push({ url, init })
+			return { ok: status >= 200 && status < 300, status, json: async () => body }
+		}
+		return { calls, fetchImpl }
+	}
+
+	it('sends the token next to address, timestamp and signature, and no token field when there is none', () => {
+		expect(JSON.parse(voucherRequestBody({ ...request, turnstileToken: 'tok-1' }))).toEqual({ ...request, turnstileToken: 'tok-1' })
+		for (const none of [undefined, '']) expect(JSON.parse(voucherRequestBody({ ...request, turnstileToken: none }))).not.toHaveProperty('turnstileToken')
+	})
+
+	it('without a site key sends no token (the server decides); with one, refuses to sign until the widget has produced a token', () => {
+		expect(voucherCaptcha('', undefined)).toBeUndefined()
+		expect(voucherCaptcha('  ', 'tok')).toBeUndefined()
+		expect(voucherCaptcha('0x4AAA', 'tok')).toBe('tok')
+		expect(() => voucherCaptcha('0x4AAA', '')).toThrow(/human check/)
+		expect(() => voucherCaptcha('0x4AAA', undefined)).toThrow(/human check/)
+	})
+
+	it('posts JSON to /voucher and returns the voucher id', async () => {
+		const { calls, fetchImpl } = stub(200, { voucherId: VOUCHER.toUpperCase().replace('0X', '0x') })
+		await expect(requestVoucher('https://voucher.example', { ...request, turnstileToken: 'tok-2' }, fetchImpl)).resolves.toBe(VOUCHER)
+		expect(calls).toHaveLength(1)
+		expect(calls[0].url).toBe('https://voucher.example/voucher')
+		expect(calls[0].init.method).toBe('POST')
+		expect(calls[0].init.headers['Content-Type']).toBe('application/json')
+		expect(JSON.parse(calls[0].init.body).turnstileToken).toBe('tok-2')
+		await expect(requestVoucher('https://v.example', request, stub(200, { voucherId: '0x12' }).fetchImpl)).rejects.toThrow(/invalid voucher/)
+	})
+
+	it('explains a failed check (403) and unavailable sponsorship (503) plainly, and says the creator can still pay their own gas', async () => {
+		const failed = await requestVoucher('https://v.example', request, stub(403, { error: 'verification failed', code: 'TURNSTILE_INVALID' }).fetchImpl).catch((e) => e)
+		expect((failed as Error).message).toBe('the human check did not pass; a new one is asked for your next try')
+		expect(voucherRefusal(403, { error: 'verification required', code: 'TURNSTILE_REQUIRED' })).toMatch(/human check did not pass/)
+		const down = await requestVoucher('https://v.example', request, stub(503, { error: 'verification is unavailable, try again shortly', code: 'TURNSTILE_UNAVAILABLE' }).fetchImpl).catch((e) => e)
+		expect((down as Error).message).toBe('free gas is unavailable right now (verification is unavailable, try again shortly)')
+		expect(voucherRefusal(503, null)).toBe('free gas is unavailable right now')
+		// Other refusals keep the server's own reason; a 403 that is not about the captcha is not called one.
+		expect(voucherRefusal(403, { error: 'origin not allowed' })).toBe('origin not allowed')
+		expect(voucherRefusal(429, { error: 'one sponsored launch per wallet per day' })).toBe('one sponsored launch per wallet per day')
+		expect(voucherRefusal(500, 'x')).toBe('voucher service responded 500')
+		expect(sponsorshipFallbackNotice('free gas is unavailable right now')).toMatch(
+			/^Free gas is not available for this launch: free gas is unavailable right now\. You can still launch by paying your own gas/
+		)
+	})
+
+	it('the launch flow checks the token before the signature, sends it, and asks the widget for a new one after every try', async () => {
+		const { readFileSync } = await import('node:fs')
+		const hook = readFileSync(`${__dirname}/../src/lib/sails/use-launchpad.ts`, 'utf8')
+		const body = hook.slice(hook.indexOf('async function getVoucher'))
+		expect(body.indexOf('voucherCaptcha(TURNSTILE_SITE_KEY, turnstileToken)')).toBeGreaterThan(0)
+		expect(body.indexOf('voucherCaptcha(')).toBeLessThan(body.indexOf('signRaw.call('))
+		expect(body).toMatch(/turnstileToken: captcha/)
+		expect(hook).toMatch(/getVoucher\(api, account, notify, sponsorship\?\.turnstileToken\)/)
+		expect(hook).toMatch(/notify\?\.\(sponsorshipFallbackNotice\(/)
+		const confirm = readFileSync(`${__dirname}/../src/components/sections/tokens/create-token/confirm.tsx`, 'utf8')
+		expect(confirm).toMatch(/\{ turnstileToken: voucherToken \|\| undefined \}\s*\)\.finally\(\(\) => \{[^}]*setVoucherRound\(\(n\) => n \+ 1\)/)
+		expect(confirm).toMatch(/<Turnstile siteKey=\{TURNSTILE_SITE_KEY\} onToken=\{setVoucherToken\} resetKey=\{voucherRound\} \/>/)
 	})
 })

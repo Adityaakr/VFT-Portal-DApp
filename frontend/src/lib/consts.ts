@@ -57,7 +57,7 @@ export const LAUNCHPAD = {
 	),
 }
 
-/** Cloudflare Turnstile site key for image uploads. Empty means the widget is never loaded. */
+/** Cloudflare Turnstile site key for image uploads and gas-sponsorship requests. Empty means the widget is never loaded. */
 export const TURNSTILE_SITE_KEY = (process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY ?? '').trim()
 
 export const CURVE = {
