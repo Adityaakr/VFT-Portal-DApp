@@ -1,24 +1,23 @@
 import { createHash, randomBytes } from 'node:crypto'
-import { createServer, IncomingMessage, ServerResponse } from 'node:http'
+import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { GearApi, GearKeyring, HexString } from '@gear-js/api'
 import type { SubmittableExtrinsic } from '@polkadot/api/types'
 import { u8aToHex } from '@polkadot/util'
-import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto'
+import { cryptoWaitReady } from '@polkadot/util-crypto'
 import { Sails } from 'sails-js'
 import { SailsIdlParser } from 'sails-js-parser'
 
-import { ReplayGuard, SIGNATURE_WINDOW_MS, verifySponsorSignature } from './auth.ts'
+import { HttpError, createHandler } from './app.ts'
+import { ReplayGuard } from './auth.ts'
 import { isDevChain, isDevSeed, loadConfig } from './config.ts'
 import { Keeper, withTimeout } from './keeper.ts'
-import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress } from './rate-limit.ts'
+import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const READ_MS = 20_000
-/** Requests allowed to wait for the issuer at once; each can take a block or more. */
-const MAX_QUEUED = 20
 /** Blocks added to a voucher's recorded expiry, so a revoke is never sent a block early. */
 const EXPIRY_MARGIN_BLOCKS = 20
 /** A voucher that still cannot be revoked this long after it expired (~7 days) is given up on. */
@@ -26,43 +25,8 @@ const ABANDON_AFTER_BLOCKS = 201_600
 const SWEEP_MS = 10 * 60_000
 const SWEEP_BATCH = 20
 
-class HttpError extends Error {
-	constructor(
-		readonly status: number,
-		message: string,
-		readonly extra: Record<string, unknown> = {}
-	) {
-		super(message)
-	}
-}
-
 /** The chain refused the extrinsic for good; `message` is the error's name. */
 class Rejected extends Error {}
-
-function json(res: ServerResponse, status: number, body: unknown, origin?: string) {
-	res.writeHead(status, {
-		'Content-Type': 'application/json',
-		...(origin ? { 'Access-Control-Allow-Origin': origin, Vary: 'Origin' } : {}),
-	})
-	res.end(JSON.stringify(body))
-}
-
-async function readJson(req: IncomingMessage, limit = 4096): Promise<Record<string, unknown>> {
-	let size = 0
-	const chunks: Buffer[] = []
-	for await (const chunk of req) {
-		size += (chunk as Buffer).length
-		if (size > limit) throw new HttpError(413, 'body too large')
-		chunks.push(chunk as Buffer)
-	}
-	try {
-		const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-		if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error()
-		return parsed as Record<string, unknown>
-	} catch {
-		throw new HttpError(400, 'body must be a JSON object')
-	}
-}
 
 async function main() {
 	const cfg = loadConfig(process.env)
@@ -246,68 +210,38 @@ async function main() {
 		}
 	}
 
-	const server = createServer(async (req, res) => {
-		const origin = req.headers.origin && cfg.origins.includes(req.headers.origin) ? req.headers.origin : undefined
-		const path = req.url?.split('?')[0]
-		if (path === '/health') {
-			if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
-			const keeperTickAgeMs = keeper.lastTickAt ? Date.now() - keeper.lastTickAt : null
-			const ok = api.isConnected && keeperTickAgeMs !== null && keeperTickAgeMs < Math.max(300_000, 10 * cfg.keeperMs)
-			return json(res, ok ? 200 : 503, {
-				ok,
-				launchpad: cfg.launchpad,
-				issuer: u8aToHex(issuer.publicKey),
-				keeperTickAgeMs,
-				issuing: store.ok && !paused,
-			})
-		}
-		if (req.method === 'OPTIONS') {
-			res.writeHead(204, {
-				...(origin ? { 'Access-Control-Allow-Origin': origin } : {}),
-				'Access-Control-Allow-Methods': 'POST, OPTIONS',
-				'Access-Control-Allow-Headers': 'Content-Type',
-			})
-			return res.end()
-		}
-		if (path !== '/voucher' || req.method !== 'POST') return json(res, 404, { error: 'not found' }, origin)
-		if (req.headers.origin && !origin) return json(res, 403, { error: 'origin not allowed' })
-
-		try {
-			if (!store.ok) throw new HttpError(503, 'sponsorship is paused')
-			const body = await readJson(req)
-			const spender = normaliseAddress(body.address, (a) => decodeAddress(a))
-			if (!spender) throw new HttpError(400, 'invalid address')
-			const { timestamp } = body
-			const now = Date.now()
-			if (!Number.isSafeInteger(timestamp) || Math.abs(now - (timestamp as number)) > SIGNATURE_WINDOW_MS) {
-				throw new HttpError(400, 'timestamp must be unix milliseconds within 5 minutes of server time', { serverTime: now })
-			}
-			if (!verifySponsorSignature(spender, timestamp as number, body.signature)) {
-				throw new HttpError(401, 'invalid signature')
-			}
-
-			const wait = limiter.retryAfterMs(spender)
-			if (wait > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day', { retryAfterMs: wait })
-			if (!replays.claim(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
-			// The global cap comes first, so a flood that is refused anyway never grows the per-IP map.
-			if (queued >= MAX_QUEUED || !global.hasRoom('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
-			const ip = clientIp(req.headers['x-forwarded-for'], req.socket.remoteAddress, cfg.proxyHops)
-			if (!ip) throw new HttpError(400, 'cannot determine the client address')
-			if (!perIp.allow(ipBucket(ip))) throw new HttpError(429, 'too many sponsored launches from this network')
-			global.allow('all')
-
-			const voucherId = await serial(async () => {
-				if (limiter.retryAfterMs(spender) > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day')
-				return issueVoucher(spender)
-			})
-			console.log(`[voucher] issued ${voucherId} to ${spender} from ip#${ipTag(ipBucket(ip))}`)
-			return json(res, 200, { voucherId, durationBlocks: cfg.durationBlocks, gasLimit: cfg.launchGas.toString() }, origin)
-		} catch (e) {
-			if (e instanceof HttpError) return json(res, e.status, { error: e.message, ...e.extra }, origin)
-			console.error('[voucher] error', e)
-			return json(res, 500, { error: 'could not issue voucher' }, origin)
-		}
-	})
+	const server = createServer(
+		createHandler({
+			origins: cfg.origins,
+			health: () => {
+				const keeperTickAgeMs = keeper.lastTickAt ? Date.now() - keeper.lastTickAt : null
+				const ok = api.isConnected && keeperTickAgeMs !== null && keeperTickAgeMs < Math.max(300_000, 10 * cfg.keeperMs)
+				return {
+					status: ok ? 200 : 503,
+					body: { ok, launchpad: cfg.launchpad, issuer: u8aToHex(issuer.publicKey), keeperTickAgeMs, issuing: store.ok && !paused },
+				}
+			},
+			voucher: {
+				proxyHops: cfg.proxyHops,
+				durationBlocks: cfg.durationBlocks,
+				launchGas: cfg.launchGas,
+				storeOk: () => store.ok,
+				limiter,
+				replays,
+				perIp,
+				global,
+				queued: () => queued,
+				issue: (spender) =>
+					serial(async () => {
+						if (limiter.retryAfterMs(spender) > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day')
+						return issueVoucher(spender)
+					}),
+				ipTag,
+				log: (m) => console.log(m),
+				error: (m, e) => console.error(m, e),
+			},
+		})
+	)
 	// Slow or idle clients must not hold sockets open.
 	server.headersTimeout = 10_000
 	server.requestTimeout = 15_000
