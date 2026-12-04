@@ -42,9 +42,6 @@ ENV NEXT_PUBLIC_LAUNCHPAD_ADDRESS=${NEXT_PUBLIC_LAUNCHPAD_ADDRESS}
 ENV NEXT_PUBLIC_VOUCHER_API=${NEXT_PUBLIC_VOUCHER_API}
 ENV NEXT_PUBLIC_RIVRDEX_APP=${NEXT_PUBLIC_RIVRDEX_APP}
 ENV NEXT_PUBLIC_TURNSTILE_SITE_KEY=${NEXT_PUBLIC_TURNSTILE_SITE_KEY}
-# "true" enforces the full Content-Security-Policy; anything else ships it as report-only.
-ARG CSP_ENFORCE
-ENV CSP_ENFORCE=${CSP_ENFORCE}
 # Next.js collects completely anonymous telemetry data about general usage.
 # Learn more here: https://nextjs.org/telemetry
 # Uncomment the following line in case you want to disable telemetry during the build.
@@ -78,6 +75,8 @@ ENV NEXT_PUBLIC_RIVRDEX_APP=${NEXT_PUBLIC_RIVRDEX_APP}
 ENV NEXT_PUBLIC_TURNSTILE_SITE_KEY=${NEXT_PUBLIC_TURNSTILE_SITE_KEY}
 # Uncomment the following line in case you want to disable telemetry during runtime.
 ENV NEXT_TELEMETRY_DISABLED=1
+# The Content-Security-Policy is always enforced (src/proxy.ts). Set CSP_REPORT_URI at run time
+# (docker run -e CSP_REPORT_URI=https://...) to receive violation reports.
 
 RUN addgroup --system --gid 1001 nodejs
 RUN adduser --system --uid 1001 nextjs

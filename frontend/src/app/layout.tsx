@@ -1,5 +1,6 @@
 import '@/styles/globals.css'
 import type { Metadata } from 'next'
+import { headers } from 'next/headers'
 import { Silkscreen, Poppins, Press_Start_2P } from 'next/font/google'
 import { Header } from '@/components/layouts/base/header'
 import { ReactNode } from 'react'
@@ -44,11 +45,14 @@ export const metadata: Metadata = {
 			: 'Deploy a VFT smart contract to Vara Network in minutes. No code. Yours forever. After launch, list your token on RivrDEX - the native DEX on Vara Network.',
 }
 
-export default function RootLayout({
+export default async function RootLayout({
 	children,
 }: Readonly<{
 	children: ReactNode
 }>) {
+	// Set by src/proxy.ts. Reading request headers renders every page per request, which the
+	// nonce-based Content-Security-Policy needs (a prerendered page would carry no nonce).
+	const nonce = (await headers()).get('x-nonce') ?? undefined
 	return (
 		// A wallet SDK writes Telegram viewport CSS variables onto <html> before hydration.
 		<html
@@ -61,7 +65,7 @@ export default function RootLayout({
 					<Header />
 				</GearApiProvider>
 				{children}
-				<AnalyticsConsent gtmId={GTM_ID} />
+				<AnalyticsConsent gtmId={GTM_ID} nonce={nonce} />
 			</body>
 		</html>
 	)

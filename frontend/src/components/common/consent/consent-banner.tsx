@@ -28,8 +28,11 @@ function subscribe(listener: () => void) {
 const getSnapshot = (): Choice | null | 'unknown' => memoryChoice ?? readChoice()
 const getServerSnapshot = (): 'unknown' => 'unknown'
 
-/** Google Tag Manager loads only after the visitor accepts analytics. */
-export function AnalyticsConsent({ gtmId }: { gtmId: string }) {
+/**
+ * Google Tag Manager loads only after the visitor accepts analytics. `nonce` is the page's CSP
+ * nonce: without it the enforced policy blocks the inline loader.
+ */
+export function AnalyticsConsent({ gtmId, nonce }: { gtmId: string; nonce?: string }) {
 	const stored = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
 	const ready = stored !== 'unknown'
 	const choice = stored === 'unknown' ? null : stored
@@ -47,7 +50,7 @@ export function AnalyticsConsent({ gtmId }: { gtmId: string }) {
 	return (
 		<>
 			{choice === 'granted' && (
-				<Script id="gtm" strategy="afterInteractive">
+				<Script id="gtm" strategy="afterInteractive" nonce={nonce}>
 					{`(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
 new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
 j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
