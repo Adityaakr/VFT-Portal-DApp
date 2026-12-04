@@ -6,12 +6,19 @@ import { Coin, Transfer } from "../../model";
 import { NullAddress } from "../../consts";
 import { TransferredToUsersEvent } from "../../types/coin.events";
 import { countsAsHolder, deductBalance } from "../../types/balance.utils";
-import { config } from "../../config";
+
+/**
+ * Recipients whose balances are read and written per step. Only bounds the size of one balance
+ * query and of one round of updates: every recipient of the event is indexed, whatever the
+ * list length (the token debits the sender for every entry, so a partial index would show
+ * balances that do not add up).
+ */
+export const RECIPIENTS_PER_CHUNK = 1000;
 
 export class TransferredToUsersHandler implements ICoinEventHandler {
   async handle(
     event: TransferredToUsersEvent,
-    { source: address, timestamp, blockNumber, txHash, messageId }: EventInfo,
+    { source: address, timestamp, blockNumber, txHash }: EventInfo,
     storage: EntitiesService
   ): Promise<void> {
     const { from, to, amount } = event;
@@ -31,21 +38,9 @@ export class TransferredToUsersHandler implements ICoinEventHandler {
       if (toAddress === NullAddress || toAddress === from) continue;
       entries.set(toAddress, (entries.get(toAddress) ?? 0n) + 1n);
     }
-
-    let recipients = [...entries.keys()];
-    const limit = config.maxTransferRecipients;
-    if (recipients.length > limit) {
-      // The balances of the skipped addresses are now behind the chain: say so loudly.
-      console.error(
-        `[TransferredToUsersHandler] ${blockNumber}-${messageId}: ${address} sent to ` +
-          `${recipients.length} addresses, only the first ${limit} are indexed ` +
-          `(MAX_TRANSFER_RECIPIENTS); ${recipients.length - limit} balances are skipped`
-      );
-      recipients = recipients.slice(0, limit);
-    }
+    const recipients = [...entries.keys()];
 
     const fromBalance = await storage.getAccountBalance(from, coin);
-    const toBalances = await storage.getAccountBalances(recipients, coin);
 
     const isFromAdmin = coin.admins.includes(from);
     const wasHolder = fromBalance.balance > BigInt(0);
@@ -53,40 +48,45 @@ export class TransferredToUsersHandler implements ICoinEventHandler {
     let distributed = coin.distributed;
     let holders = coin.holders;
 
-    // The sender pays for every entry of the list, whatever is indexed of it.
+    // The sender pays for every entry of the list (the zero address and itself included).
     deductBalance(fromBalance, amount * BigInt(to.length));
 
-    for (const toAddress of recipients) {
-      const total = amount * entries.get(toAddress)!;
-      const isToAdmin = coin.admins.includes(toAddress);
-      const toBalance = toBalances.get(toAddress)!;
+    for (let i = 0; i < recipients.length; i += RECIPIENTS_PER_CHUNK) {
+      const chunk = recipients.slice(i, i + RECIPIENTS_PER_CHUNK);
+      const toBalances = await storage.getAccountBalances(chunk, coin);
 
-      if (toBalance.balance === BigInt(0) && countsAsHolder(coin, toAddress)) {
-        holders += 1;
+      for (const toAddress of chunk) {
+        const total = amount * entries.get(toAddress)!;
+        const isToAdmin = coin.admins.includes(toAddress);
+        const toBalance = toBalances.get(toAddress)!;
+
+        if (toBalance.balance === BigInt(0) && countsAsHolder(coin, toAddress)) {
+          holders += 1;
+        }
+
+        toBalance.balance += total;
+
+        await storage.setAccountBalance(toBalance);
+
+        if (isFromAdmin && !isToAdmin) {
+          distributed += total;
+        } else if (!isFromAdmin && isToAdmin) {
+          distributed -= total;
+        }
+
+        storage.addTransfer(
+          new Transfer({
+            id: randomUUID(),
+            coin: coin,
+            from,
+            to: toAddress,
+            amount: total,
+            blockNumber,
+            timestamp,
+            extrinsicHash: txHash,
+          })
+        );
       }
-
-      toBalance.balance += total;
-
-      await storage.setAccountBalance(toBalance);
-
-      if (isFromAdmin && !isToAdmin) {
-        distributed += total;
-      } else if (!isFromAdmin && isToAdmin) {
-        distributed -= total;
-      }
-
-      storage.addTransfer(
-        new Transfer({
-          id: randomUUID(),
-          coin: coin,
-          from,
-          to: toAddress,
-          amount: total,
-          blockNumber,
-          timestamp,
-          extrinsicHash: txHash,
-        })
-      );
     }
 
     if (

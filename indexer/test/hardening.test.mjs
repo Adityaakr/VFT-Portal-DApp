@@ -10,6 +10,7 @@ const { BatchService } = await import('../lib/processing/batch.service.js')
 const { LaunchpadHandler } = await import('../lib/processing/launchpad/launchpad.handler.js')
 const { TransferredToUsersHandler } = await import('../lib/processing/coin/transferred-to-users.handler.js')
 const { MintedHandler } = await import('../lib/processing/coin/minted.handler.js')
+const { TransferredHandler } = await import('../lib/processing/coin/transferred.handler.js')
 const { BurnedHandler } = await import('../lib/processing/coin/burned.handler.js')
 const { MemeCreatedHandler } = await import('../lib/processing/factory/meme-created.handler.js')
 const { EventsProcessing, LaunchpadDecodeError } = await import('../lib/processing/events.processing.js')
@@ -199,18 +200,54 @@ test('TransferredToUsers: duplicates folded, zero address and self skipped, one 
   assert.equal((await coinOf(s)).holders, 3) // A, B, PAIR; the launchpad is excluded
 })
 
-test('TransferredToUsers: recipients are capped and the truncation is logged', async () => {
+test('TransferredToUsers: every recipient is indexed, past 500 and with repeats (M-23, P4B-01)', async () => {
   const s = await mk()
-  const many = Array.from({ length: 2000 }, (_, i) => addr(0x1000 + i))
+  // The audit's shape: 500 throw-away addresses first, then the wallet to hide, listed 9 500 times.
+  const dust = Array.from({ length: 500 }, (_, i) => addr(0x1000 + i))
+  const WHALE = addr(0xfeed)
+  const value = 2n
+  const to = [...dust, ...Array(9500).fill(WHALE)]
   const lines = await silent(async () => {
-    await s.batch(async (svc) => { await lp.handle(launched, info(1, LP), svc) })
+    await s.batch(async (svc) => { await lp.handle({ ...launched, curveSupply: 800_000n, poolTokens: 200_000n }, info(1, LP), svc) })
     s.store.queries.length = 0
-    await s.batch(async (svc) => { await toUsers(svc, 2, LP, many, 0n) })
+    await s.batch(async (svc) => { await toUsers(svc, 2, LP, to, value) })
   })
-  assert.equal([...s.store.t(Transfer).values()].length, config.maxTransferRecipients)
-  assert.equal(s.store.t(AccountBalance).size, config.maxTransferRecipients + 1)
+  // Balances are still read in bounded chunks: the sender plus one query per 1 000 recipients.
   assert.equal(s.store.queries.filter((q) => q === 'AccountBalance').length, 2)
-  assert.match(lines.error.join('\n'), /sent to 2000 addresses, only the first 500 are indexed.*1500 balances are skipped/)
+  assert.equal(lines.error.length, 0)
+  assert.equal(await balanceOf(s, WHALE), 9500n * value)
+  for (const d of [dust[0], dust[250], dust[499]]) assert.equal(await balanceOf(s, d), value)
+  assert.equal(await balanceOf(s, LP), 1_000_000n - 10_000n * value)
+  // Nothing is created or lost: the indexed balances add up to the supply.
+  const total = [...s.store.t(AccountBalance).values()].reduce((sum, b) => sum + b.balance, 0n)
+  assert.equal(total, 1_000_000n)
+  const rows = [...s.store.t(Transfer).values()].filter((t) => t.blockNumber === 2)
+  assert.equal(rows.length, 501) // one row per distinct recipient, repeats folded
+  assert.equal(rows.find((t) => t.to === WHALE).amount, 9500n * value)
+  assert.equal((await coinOf(s)).holders, 501) // the launchpad is excluded
+
+  // When the hidden wallet moves its tokens later, its row never goes negative.
+  await silent(() => s.batch(async (svc) => { await new TransferredHandler().handle({ type: 'Transferred', from: WHALE, to: A, amount: 9000n * value }, info(3), svc) }))
+  assert.equal(await balanceOf(s, WHALE), 500n * value)
+  assert.equal(await balanceOf(s, A), 9000n * value)
+})
+
+test('TransferredToUsers: more than 1 000 distinct recipients are read in chunks and all indexed', async () => {
+  const s = await mk()
+  const many = Array.from({ length: 2500 }, (_, i) => addr(0x1000 + i))
+  await silent(async () => {
+    await s.batch(async (svc) => { await lp.handle({ ...launched, curveSupply: 800_000n, poolTokens: 200_000n }, info(1, LP), svc) })
+    s.store.queries.length = 0
+    await s.batch(async (svc) => { await toUsers(svc, 2, LP, [...many, many[0], many[2499]], 1n) })
+  })
+  assert.equal(s.store.queries.filter((q) => q === 'AccountBalance').length, 1 + 3) // sender + ceil(2500 / 1000)
+  assert.equal([...s.store.t(Transfer).values()].length, 2500)
+  assert.equal(s.store.t(AccountBalance).size, 2500 + 1)
+  assert.equal(await balanceOf(s, many[0]), 2n)
+  assert.equal(await balanceOf(s, many[2499]), 2n)
+  assert.equal(await balanceOf(s, many[1234]), 1n)
+  assert.equal(await balanceOf(s, LP), 1_000_000n - 2502n)
+  assert.equal((await coinOf(s)).holders, 2500)
 })
 
 test('holders: excluded addresses never count in Minted, Burned and TransferredToUsers', async () => {

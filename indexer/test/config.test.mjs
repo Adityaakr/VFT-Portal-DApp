@@ -39,8 +39,10 @@ test('the startup line names the active programs', () => {
   assert.equal(describeConfig(loadConfig({ ...base, LAUNCHPAD_PROGRAM: LP })), `[config] launchpad: ${LP}; factory: ${FACTORY} (FACTORY_PROGRAM, DNS not used)`)
 })
 
-test('MAX_TRANSFER_RECIPIENTS must be a positive integer', () => {
-  assert.equal(loadConfig(base).maxTransferRecipients, 500)
-  assert.equal(loadConfig({ ...base, MAX_TRANSFER_RECIPIENTS: '50' }).maxTransferRecipients, 50)
-  for (const bad of ['0', '-1', 'x', '1.5']) assert.throws(() => loadConfig({ ...base, MAX_TRANSFER_RECIPIENTS: bad }), ConfigError)
+test('MAX_TRANSFER_RECIPIENTS of earlier versions is ignored and said so (M-23)', () => {
+  assert.equal(loadConfig(base).ignoredTransferRecipientCap, false)
+  assert.equal('maxTransferRecipients' in loadConfig(base), false)
+  const c = loadConfig({ ...base, MAX_TRANSFER_RECIPIENTS: '50' })
+  assert.equal(c.ignoredTransferRecipientCap, true)
+  assert.match(describeConfig(c), /MAX_TRANSFER_RECIPIENTS is ignored, every recipient is indexed/)
 })

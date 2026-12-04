@@ -73,11 +73,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
     // and only when FACTORY_PROGRAM is not.
     dnsApiUrl,
     dnsProgramName: env.DNS_PROGRAM_NAME || "tokenator.club",
-    // Recipients indexed per TransferredToUsers event; the rest are logged and skipped.
-    maxTransferRecipients: parsePositiveInt(
-      "MAX_TRANSFER_RECIPIENTS",
-      env.MAX_TRANSFER_RECIPIENTS || "500"
-    ),
+    // MAX_TRANSFER_RECIPIENTS of earlier versions is ignored: every recipient of a
+    // TransferredToUsers event is indexed (a cap left balances the chain does not have).
+    ignoredTransferRecipientCap: Boolean(env.MAX_TRANSFER_RECIPIENTS?.trim()),
     gateway: env.SQUID_GATEWAY,
   };
 }
@@ -89,7 +87,10 @@ export function describeConfig(c: Config): string {
   const factory = c.factoryProgram
     ? `${c.factoryProgram} (FACTORY_PROGRAM, DNS not used)`
     : `resolved by DNS name "${c.dnsProgramName}" at ${c.dnsApiUrl}`;
-  return `[config] launchpad: ${c.launchpadProgram ?? "disabled"}; factory: ${factory}`;
+  const ignored = c.ignoredTransferRecipientCap
+    ? "; MAX_TRANSFER_RECIPIENTS is ignored, every recipient is indexed"
+    : "";
+  return `[config] launchpad: ${c.launchpadProgram ?? "disabled"}; factory: ${factory}${ignored}`;
 }
 
 function loadConfigOrExit(): Config {
