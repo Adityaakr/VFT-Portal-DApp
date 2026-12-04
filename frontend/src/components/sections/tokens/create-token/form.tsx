@@ -21,6 +21,10 @@ import { useAtom } from 'jotai'
 import { dataTokenAtom, launchModeAtom, stepAtom, type LaunchMode } from '.'
 import { cn } from '@/lib/utils'
 import { BackButton } from '@/components/common/back-button'
+import { useLaunchNameCheck } from '@/lib/sails/use-name-check'
+
+const NAME_TAKEN = 'A curve token with this name, or one that looks the same, already exists'
+const SYMBOL_TAKEN = 'A curve token with this symbol, or one that looks the same, already exists'
 
 export const CreateForm = () => {
 	const [, setStep] = useAtom(stepAtom)
@@ -42,12 +46,16 @@ export const CreateForm = () => {
 		resolver: zodResolver((curve ? createCurveTokenSchema.omit({ first_buy: true, accept_terms: true }) : createTokenSchema) as never),
 	})
 
-	const [max_supply, initial_supply, decimals, image] = watch([
+	const [max_supply, initial_supply, decimals, image, name, symbol] = watch([
 		'max_supply',
 		'initial_supply',
 		'decimals',
 		'image',
+		'name',
+		'symbol',
 	])
+	// The launchpad refuses a name or symbol that is taken up to look-alikes: checked as you type.
+	const taken = useLaunchNameCheck(name ?? '', symbol ?? '', curve)
 
 	useEffect(() => {
 		if (dirtyFields.max_supply || dirtyFields.initial_supply) {
@@ -73,6 +81,7 @@ export const CreateForm = () => {
 	}, [image])
 
 	const onSubmit = (data: ICreateTokenForm) => {
+		if (curve && (taken.nameTaken || taken.symbolTaken)) return
 		setDataToken(data)
 		setStep('confirm')
 	}
@@ -140,7 +149,7 @@ export const CreateForm = () => {
 										{...field}
 										label="Token Name"
 										placeholder="My Vara Coin"
-										error={error?.message}
+										error={error?.message ?? (curve && taken.nameTaken ? NAME_TAKEN : undefined)}
 									/>
 								)}
 							/>
@@ -156,7 +165,7 @@ export const CreateForm = () => {
 											{...field}
 											label="Symbol"
 											placeholder="HUM"
-											error={error?.message}
+											error={error?.message ?? (curve && taken.symbolTaken ? SYMBOL_TAKEN : undefined)}
 										/>
 									)}
 								/>

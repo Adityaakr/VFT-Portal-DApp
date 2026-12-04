@@ -1,5 +1,7 @@
 import { z } from 'zod'
 
+import { checkLink, descriptionOk, nameOk, nameReserved, symbolOk, symbolReserved } from '@/lib/curve/launch-rules'
+
 const MAX_FILE_SIZE = 5000000
 const ACCEPTED_IMAGE_TYPES = [
 	'image/jpeg',
@@ -184,10 +186,50 @@ export const createTokenDefault: ICreateTokenForm = {
 	max_supply: null,
 }
 
+// ---------------------------------------------------------------- curve launch rules
+// The launchpad's own checks (src/lib/curve/launch-rules.ts), so the form refuses what the chain
+// would refuse before anything is signed (M-07, P2C-07, P2C-11, P2C-12).
+
+const LINK_MESSAGE = {
+	BadLink: 'Use https:// and a plain host name: no user@ part, port, spaces, quotes, < >, \\ or `',
+	LinkTooLong: 'At most 256 characters',
+} as const
+
+const launchpadLink = (value: string, ctx: z.core.$RefinementCtx<string>) => {
+	const err = value === '' ? null : checkLink(value, false)
+	if (err) ctx.addIssue({ code: 'custom', message: LINK_MESSAGE[err] })
+}
+
+const curveFields = {
+	name: z
+		.string()
+		.refine(nameOk, { message: 'Use 1-64 Latin letters, digits, spaces and . , \' & ! ? -, starting with a letter or digit' })
+		.refine((v) => !nameReserved(v), { message: 'This name is reserved: it matches a platform, chain or well-known asset' }),
+	symbol: z
+		.string()
+		.refine(symbolOk, { message: 'Use 1-16 Latin letters or digits' })
+		.refine((v) => !symbolReserved(v), { message: 'This symbol is reserved: it matches a platform, chain or well-known asset' }),
+	description: z
+		.string()
+		.min(2, { message: 'Description must be at least 2 characters long' })
+		.refine((v) => Array.from(v).length <= 500, { message: 'Description must be no more than 500 characters long' })
+		.refine(descriptionOk, {
+			message: 'At most 20 lines; no invisible, bidi or tag characters and at most two stacked accents',
+		}),
+	external_links: z.object({
+		website: optionalHttpsUrl.superRefine(launchpadLink),
+		telegram: telegramLinkSchema.superRefine(launchpadLink),
+		twitter: twitterLinkSchema.superRefine(launchpadLink),
+		discord: optionalHttpsUrl.superRefine(launchpadLink),
+		tokenomics: optionalHttpsUrl.superRefine(launchpadLink),
+	}),
+}
+
 /** Curve launches fix supply and decimals in the launchpad; the creator may add a first buy. */
 export const createCurveTokenSchema = tokenFields
 	.omit({ decimals: true, initial_supply: true, max_supply: true })
 	.extend({
+		...curveFields,
 		first_buy: z
 			.string()
 			.regex(/^\d*(\.\d{0,12})?$/, { message: 'Enter a VARA amount' })

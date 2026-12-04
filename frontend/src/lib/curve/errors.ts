@@ -6,16 +6,19 @@
 
 export const CONTRACT_ERRORS: Record<string, string> = {
 	// Launch
-	BadName: 'The name was refused: use printable ASCII letters, digits and spaces (up to 64 characters).',
-	BadSymbol: 'The symbol was refused: use 1 to 16 printable characters without spaces.',
+	BadName:
+		'The name was refused: use 1 to 64 Latin letters, digits, spaces and . , \' & ! ? -, starting with a letter or digit.',
+	BadSymbol: 'The symbol was refused: use 1 to 16 Latin letters or digits.',
+	ReservedName:
+		'This name or symbol is reserved: it matches a platform, chain or well-known asset name (such as VARA, wVARA, RivrDEX, USDT, BTC or Tokenator).',
 	BadDescription:
-		'The description was refused: at most 500 characters, without control characters or text-direction overrides.',
+		'The description was refused: at most 500 characters and 20 lines, without invisible, bidi or tag characters, and at most two stacked accents.',
 	BadLink:
-		'A link was refused: links must start with https:// (the image with ipfs:// or https://), use printable characters and be at most 256 characters long.',
-	LinkTooLong:
-		'A link was refused: links must start with https://, use printable characters and be at most 256 characters long.',
-	NameTaken: 'A curve token with this name already exists. Choose another name.',
-	SymbolTaken: 'A curve token with this symbol already exists. Choose another symbol.',
+		'A link was refused: links must be https:// with a plain host name (no user@ part), without spaces, quotes, < >, backslashes or backticks; the image may also be ipfs://<cid>.',
+	LinkTooLong: 'A link was refused: links may be at most 256 characters long.',
+	NameTaken:
+		'A curve token with this name, or one that looks the same, already exists (case, spaces, punctuation, look-alike characters and words like Coin, Token or Official are ignored). Choose another name.',
+	SymbolTaken: 'A curve token with this symbol, or one that looks the same (O/0, I/l/1 and so on), already exists. Choose another symbol.',
 	DailyLaunchLimit: 'Tokenator has reached its launch limit for today. Your token was not launched; please try again tomorrow.',
 	LaunchCooldown: 'This wallet launched a token recently and must wait before launching another.',
 	LaunchCapReached: 'The launchpad has reached its maximum number of launches.',

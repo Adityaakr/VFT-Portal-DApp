@@ -12,7 +12,8 @@ import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeRe
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/terms'
 import { frozenTermsMismatch, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
-import { ContractError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
+import { CONTRACT_ERRORS, ContractError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
+import { launchMetaError } from '@/lib/curve/launch-rules'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '@/lib/timeout'
 import { checkVoucherService, sponsorshipMessage } from './sponsorship'
 
@@ -245,6 +246,10 @@ export const useLaunchpad = () => {
 			reviewed?: LaunchpadTerms
 		): Promise<LaunchResult> => {
 			const { account, program } = requireAccount()
+			// The launchpad's own name, symbol, link and description rules: nothing it would refuse
+			// is offered for signing (contract c5a4b21).
+			const ruleError = launchMetaError(meta)
+			if (ruleError) throw new ContractError(CONTRACT_ERRORS[ruleError])
 			// The terms on the confirm screen must still be the launchpad's: a config change since
 			// then (fees, graduation fee, supply) would freeze terms the creator never saw.
 			if (reviewed) {
