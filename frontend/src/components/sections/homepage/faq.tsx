@@ -8,7 +8,15 @@ import {
 } from '@/components/ui/accordion'
 import { Sprite } from '@/components/ui/sprite'
 import { CURVE_ENABLED } from '@/lib/consts'
-import { ADMIN_POWERS, DEFAULT_SPLIT, POOL_RISK, WVARA_RISK, graduationFeeText } from '@/lib/curve/disclosures'
+import {
+	ADMIN_POWERS,
+	ALLOWANCE_RISK,
+	DEFAULT_SPLIT,
+	POOL_RISK,
+	WVARA_RISK,
+	graduationFeeText,
+	sellApprovalText,
+} from '@/lib/curve/disclosures'
 import { formatBps } from '@/lib/curve/terms'
 
 type Props = {
@@ -108,6 +116,15 @@ const CURVE_QA = [
 					graduation fee, from the token page. After graduation, trading fees are
 					RivrDEX&apos;s pool fees.
 				</p>
+			</>
+		),
+	},
+	{
+		question: 'What does the approval before a sale allow?',
+		answer: (
+			<>
+				<p>{sellApprovalText()}</p>
+				<p>{ALLOWANCE_RISK}</p>
 			</>
 		),
 	},

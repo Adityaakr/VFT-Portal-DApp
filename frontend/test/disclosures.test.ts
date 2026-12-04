@@ -2,7 +2,15 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
-import { ADMIN_POWERS, DEFAULT_SPLIT, POOL_RISK, WVARA_RISK, graduationFeeText } from '@/lib/curve/disclosures'
+import {
+	ADMIN_POWERS,
+	ALLOWANCE_RISK,
+	DEFAULT_SPLIT,
+	POOL_RISK,
+	WVARA_RISK,
+	graduationFeeText,
+	sellApprovalText,
+} from '@/lib/curve/disclosures'
 import { formatBps, launchRaiseSplit, raiseSplit, shareBps } from '@/lib/curve/terms'
 import { TERMS_VERSION, termsHash, termsText } from '@/lib/terms'
 import { makeLaunch } from './fixtures/launch'
@@ -69,6 +77,32 @@ describe('M-11: no false safety claims in the UI', () => {
 		expect(WVARA_RISK).toMatch(/bridge token/)
 		for (const power of ['pause new buys', 'gas budgets within bounds', 'fees', 'raise target', 'graduation fee', 'treasury'])
 			expect(ADMIN_POWERS).toContain(power)
+	})
+})
+
+describe('P3-13: allowances given while a curve token is locked', () => {
+	const root = join(__dirname, '..', 'src')
+	const read = (file: string) => readFileSync(join(root, file), 'utf8')
+
+	it('says a pre-graduation allowance becomes spendable once the token lists, and the sell approval is for the exact amount', () => {
+		expect(ALLOWANCE_RISK).toMatch(/while it is locked, before graduation/)
+		expect(ALLOWANCE_RISK).toMatch(/becomes spendable by that spender as soon as the token lists/)
+		expect(sellApprovalText()).toMatch(/^Selling takes two signatures: an approval that lets the launchpad take exactly the amount you sell, no more/)
+		expect(sellApprovalText(true)).toMatch(/^Redeeming takes two signatures: .*exactly the amount you redeem/)
+	})
+
+	it('the copy matches the code: the sell flow approves the launchpad for the amount sold, nothing more', () => {
+		const hook = read('lib/sails/use-launchpad.ts')
+		const approvals = [...hook.matchAll(/\.approve\(([^)]*)\)/g)].map((m) => m[1])
+		expect(approvals).toEqual(['LAUNCHPAD.ADDRESS, amount'])
+		expect(hook).toMatch(/sell\(token, amount, minVaraOut,/)
+	})
+
+	it('is shown where the user approves (the sell side of the trade panel), in the FAQ and on the token page', () => {
+		const panel = read('components/sections/tokens/curve/trade-panel.tsx')
+		expect(panel).toMatch(/side === 'sell' && \(\s*<>\s*<p[^>]*>\{sellApprovalText\(aborted\)\}<\/p>\s*<p[^>]*>\{ALLOWANCE_RISK\}<\/p>/)
+		expect(read('components/sections/homepage/faq.tsx')).toMatch(/<p>\{sellApprovalText\(\)\}<\/p>\s*<p>\{ALLOWANCE_RISK\}<\/p>/)
+		expect(read('components/sections/tokens/curve/curve-token-view.tsx')).toContain('<p>{ALLOWANCE_RISK}</p>')
 	})
 })
 

@@ -19,7 +19,7 @@ import {
 	type TokenTrade,
 } from '@/lib/curve/market'
 import type { Launch } from '@/lib/sails/launchpad'
-import { ADMIN_POWERS, POOL_RISK, WVARA_RISK } from '@/lib/curve/disclosures'
+import { ADMIN_POWERS, ALLOWANCE_RISK, POOL_RISK, WVARA_RISK } from '@/lib/curve/disclosures'
 import { formatBps, launchRaiseSplit } from '@/lib/curve/terms'
 import {
 	describeError,
@@ -443,6 +443,7 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 				</p>
 				<p>{POOL_RISK}</p>
 				<p>{WVARA_RISK}</p>
+				<p>{ALLOWANCE_RISK}</p>
 				<p>{ADMIN_POWERS}</p>
 			</div>
 		</div>

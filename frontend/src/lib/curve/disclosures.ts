@@ -26,6 +26,17 @@ export const POOL_RISK =
 export const WVARA_RISK =
 	'Pools pair the token with wVARA, the Vara–Ethereum bridge token. The bridge operators can pause wVARA, which stops graduation and unwinding for every launch, and a faulty bridge mint would lower the value of the wVARA in every pool.'
 
+/**
+ * Allowances on a curve token (audit P3-13). The transfer lock makes an approval given before
+ * graduation look harmless, but the allowance stays and works once transfers open.
+ */
+export const ALLOWANCE_RISK =
+	'An approval (allowance) you give on a curve token while it is locked, before graduation, cannot be used yet, but it stays in place: it becomes spendable by that spender as soon as the token lists on RivrDEX. Approve only spenders you trust.'
+
+/** What the sell flow's approval covers: `use-launchpad` `sell` approves the launchpad for exactly the amount sold. */
+export const sellApprovalText = (redeem = false) =>
+	`${redeem ? 'Redeeming' : 'Selling'} takes two signatures: an approval that lets the launchpad take exactly the amount you ${redeem ? 'redeem' : 'sell'}, no more, then the ${redeem ? 'redemption' : 'sale'}.`
+
 /** "16.67 % of the raise; after RivrDEX's pair creation fee, 50 % of it goes to the creator and the rest to the protocol treasury". */
 export const graduationFeeText = (split: Pick<RaiseSplit, 'graduationFeeBps' | 'graduationCreatorShareBps'>) =>
 	`${formatBps(split.graduationFeeBps)} of the raise; after RivrDEX’s pair creation fee, ${formatBps(split.graduationCreatorShareBps)} of it goes to the creator and the rest to the protocol treasury`

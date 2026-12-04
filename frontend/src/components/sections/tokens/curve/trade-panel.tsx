@@ -34,6 +34,7 @@ import {
 	useVaraBalance,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
+import { ALLOWANCE_RISK, sellApprovalText } from '@/lib/curve/disclosures'
 import { cn } from '@/lib/utils'
 import { SegmentedControl } from './segmented-control'
 import { GraduatedCard } from './graduated-card'
@@ -385,9 +386,10 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				</button>
 			)}
 			{side === 'sell' && (
-				<p className="text-center text-[11px] text-[#FDFDFD]/60">
-					{aborted ? 'Redeeming' : 'Selling'} takes two signatures: an approval, then the {aborted ? 'redemption' : 'sale'}.
-				</p>
+				<>
+					<p className="text-center text-[11px] text-[#FDFDFD]/60">{sellApprovalText(aborted)}</p>
+					<p className="text-center text-[11px] text-[#FDFDFD]/60">{ALLOWANCE_RISK}</p>
+				</>
 			)}
 			<p className="text-center text-[11px] text-[#FDFDFD]/60">
 				Trades settle in an open-source smart contract. Its admin can pause buys and change terms for future launches;
