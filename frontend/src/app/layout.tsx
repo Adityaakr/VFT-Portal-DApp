@@ -1,7 +1,7 @@
 import '@/styles/globals.css'
 import type { Metadata } from 'next'
 import { headers } from 'next/headers'
-import { Silkscreen, Poppins, Press_Start_2P } from 'next/font/google'
+import localFont from 'next/font/local'
 import { Header } from '@/components/layouts/base/header'
 import { ReactNode } from 'react'
 import { GearApiProvider } from '@/components/providers/gear-api'
@@ -10,24 +10,30 @@ import { CURVE_ENABLED } from '@/lib/consts'
 
 const GTM_ID = 'GTM-PRHTXR49'
 
-const silkscreen = Silkscreen({
+// Fonts come from the @fontsource packages (OFL-1.1) in node_modules, so the build makes no
+// request to Google Fonts and works offline (audit P4C-16). Latin subset, as before. The font
+// loader takes only literal paths.
+const silkscreen = localFont({
 	display: 'swap',
-	subsets: ['latin'],
-	weight: ['400', '700'],
+	src: [
+		{ path: '../../node_modules/@fontsource/silkscreen/files/silkscreen-latin-400-normal.woff2', weight: '400', style: 'normal' },
+		{ path: '../../node_modules/@fontsource/silkscreen/files/silkscreen-latin-700-normal.woff2', weight: '700', style: 'normal' },
+	],
 	variable: '--font-silkscreen',
 })
 
-const pressStart2P = Press_Start_2P({
+const pressStart2P = localFont({
 	display: 'swap',
-	subsets: ['latin'],
-	weight: ['400'],
+	src: [{ path: '../../node_modules/@fontsource/press-start-2p/files/press-start-2p-latin-400-normal.woff2', weight: '400', style: 'normal' }],
 	variable: '--font-ps2p',
 })
 
-const poppins = Poppins({
+const poppins = localFont({
 	display: 'swap',
-	subsets: ['latin'],
-	weight: ['400', '600'],
+	src: [
+		{ path: '../../node_modules/@fontsource/poppins/files/poppins-latin-400-normal.woff2', weight: '400', style: 'normal' },
+		{ path: '../../node_modules/@fontsource/poppins/files/poppins-latin-600-normal.woff2', weight: '600', style: 'normal' },
+	],
 	variable: '--font-poppins',
 })
 const siteConfig = {

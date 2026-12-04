@@ -27,6 +27,8 @@ const securityHeaders = [
 	{ key: 'X-Content-Type-Options', value: 'nosniff' },
 	{ key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
 	{ key: 'X-Frame-Options', value: 'DENY' },
+	// Vercel sends this itself; the Docker image (next start) did not (P4C-16). Same value as Vercel's.
+	{ key: 'Strict-Transport-Security', value: 'max-age=63072000' },
 	{
 		key: 'Permissions-Policy',
 		value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()',
@@ -36,6 +38,8 @@ const securityHeaders = [
 /** @type {import('next').NextConfig} */
 const nextConfig = {
 	reactStrictMode: true,
+	// No `X-Powered-By: Next.js` (P4C-16).
+	poweredByHeader: false,
 	env: {
 		// Always inlined (as '' when unset) so the bundler can drop the Turnstile widget entirely.
 		NEXT_PUBLIC_TURNSTILE_SITE_KEY: env('NEXT_PUBLIC_TURNSTILE_SITE_KEY', ''),

@@ -1,4 +1,8 @@
-FROM node:24-alpine AS deps
+# The base image is pinned by version and digest (P4C-16); update both together. pnpm is pinned
+# below and in package.json "packageManager".
+ARG NODE_IMAGE=node:24.23.0-alpine3.24@sha256:da569d43a16b0fb87cfd57abdbf55e8bf7175a19683ebca4328bbddb68061a4c
+
+FROM ${NODE_IMAGE} AS deps
 
 # Check https://github.com/nodejs/docker-node/tree/b4117f9333da4138b03a546ec926ef50a31506c3#nodealpine to understand why libc6-compat might be needed.
 RUN apk add --no-cache libc6-compat
@@ -18,7 +22,7 @@ else echo "Lockfile not found." && exit 1; \
 fi
 
 # Rebuild the source code only when needed
-FROM node:24-alpine AS builder
+FROM ${NODE_IMAGE} AS builder
 WORKDIR /app
 RUN npm install -g pnpm@10.24.0
 COPY --from=deps /app/node_modules ./node_modules
@@ -50,7 +54,7 @@ ENV NEXT_TELEMETRY_DISABLED=1
 RUN pnpm build
 
 # Production image, copy all the files and run next
-FROM node:24-alpine AS runner
+FROM ${NODE_IMAGE} AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production

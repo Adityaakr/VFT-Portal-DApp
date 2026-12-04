@@ -1,0 +1,12 @@
+# Keep the build context to the sources: `COPY . .` must not bring in the host's node_modules
+# (they would replace the ones installed for Alpine), a local .next, or any .env file, whose
+# values (for example a devnet .env.local) would otherwise be compiled into the image (P4C-16).
+node_modules
+.next
+.env
+.env.*
+!.env.example
+*.log
+.git
+.vercel
+coverage
