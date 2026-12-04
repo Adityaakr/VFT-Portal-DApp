@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { intEnv } from './config';
+import { intEnv, uploadBodyTimeoutMs } from './config';
 
 /** Sliding window of events per key; idle keys are pruned so the map stays bounded. */
 export class SlidingWindowLimiter {
@@ -17,6 +17,13 @@ export class SlidingWindowLimiter {
   /** True while the key still has room. Records nothing. */
   hasRoom(key: string, now = Date.now()): boolean {
     return this.recent(key, now).length < this.limit;
+  }
+
+  /** Records up to `n` extra events (never past the limit): a penalty for an abusive request. */
+  penalize(key: string, n: number, now = Date.now()): void {
+    const recent = this.recent(key, now);
+    for (let i = 0; i < n && recent.length < this.limit; i++) recent.push(now);
+    this.events.set(key, recent);
   }
 
   /** Records one event if the key has room; false (and nothing recorded) otherwise. */
@@ -199,6 +206,31 @@ export class ConcurrencyGate {
   }
 }
 
+/** Caps the uploads in flight per client bucket, so one client cannot hold every global slot. */
+export class KeyedConcurrencyGate {
+  private readonly active = new Map<string, number>();
+
+  constructor(readonly maxPerKey: number) {}
+
+  tryEnter(key: string): (() => void) | undefined {
+    const used = this.active.get(key) ?? 0;
+    if (used >= this.maxPerKey) return undefined;
+    this.active.set(key, used + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const left = (this.active.get(key) ?? 1) - 1;
+      if (left <= 0) this.active.delete(key);
+      else this.active.set(key, left);
+    };
+  }
+
+  inFlight(key: string): number {
+    return this.active.get(key) ?? 0;
+  }
+}
+
 /**
  * All upload limits, built from the environment when Nest creates the provider (i.e. after
  * ConfigModule has loaded .env). State is in memory: it is per process and resets on restart.
@@ -224,4 +256,10 @@ export class UploadLimits {
   readonly gate = new ConcurrencyGate(
     intEnv(process.env, 'MAX_CONCURRENT_UPLOADS', 8, 1),
   );
+  /** Uploads in flight per client bucket (a share of `gate`). */
+  readonly perClientGate = new KeyedConcurrencyGate(
+    intEnv(process.env, 'MAX_CONCURRENT_UPLOADS_PER_IP', 2, 1),
+  );
+  /** The whole body must arrive within this time, or the connection is dropped. */
+  readonly bodyTimeoutMs = uploadBodyTimeoutMs(process.env);
 }

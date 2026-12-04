@@ -138,7 +138,7 @@ export class UploadRateGuard implements CanActivate {
   }
 }
 
-/** Turns a multer error Nest 8 does not know (multer 2.x codes, aborted requests) into a 4xx. */
+/** Turns a multer error Nest does not map (multer 2.x codes, aborted requests) into a 4xx. */
 export function multerToHttp(error: any): any {
   if (error instanceof HttpException) return error;
   if (error?.code === 'LIMIT_FILE_SIZE')
@@ -149,26 +149,102 @@ export function multerToHttp(error: any): any {
   return error;
 }
 
+// Attempts charged to a client whose body did not arrive in time: with the default 120 attempts
+// per hour a client can stall at most a handful of uploads per hour.
+export const SLOW_BODY_PENALTY = 20;
+
+type BodyRequest = {
+  complete?: boolean;
+  readableEnded?: boolean;
+  once: (event: string, cb: () => void) => unknown;
+  removeListener: (event: string, cb: () => void) => unknown;
+  destroy: (error?: Error) => unknown;
+};
+
 /**
- * Caps the uploads in flight. Listed before the multer interceptor, so the slot is taken before
- * any body is buffered and is released when the request ends, however it ends.
+ * Drops the connection unless the request body has fully arrived within `ms` (a client that sends
+ * a few bytes and stalls would otherwise hold an upload slot until the server's request timeout).
+ * Calls `onExpire` first. Returns a function that disarms the deadline.
+ */
+export function armBodyDeadline(
+  req: BodyRequest,
+  ms: number,
+  onExpire: () => void,
+): () => void {
+  if (req.complete || req.readableEnded) return () => undefined;
+  let timer: NodeJS.Timeout | undefined;
+  const disarm = () => {
+    if (timer) clearTimeout(timer);
+    timer = undefined;
+    req.removeListener('end', disarm);
+    req.removeListener('close', disarm);
+  };
+  timer = setTimeout(() => {
+    const arrived = req.complete || req.readableEnded;
+    disarm();
+    if (arrived) return;
+    onExpire();
+    req.destroy(new Error('upload body timeout'));
+  }, ms);
+  timer.unref?.();
+  req.once('end', disarm);
+  req.once('close', disarm);
+  return disarm;
+}
+
+/**
+ * Caps the uploads in flight, per client bucket and in total, and bounds how long a body may take.
+ * Listed before the multer interceptor, so the slots are taken before any body is buffered and are
+ * released when the request ends, however it ends.
  */
 @Injectable()
 export class UploadGateInterceptor implements NestInterceptor {
+  private logger = new Logger(UploadGateInterceptor.name);
+
   constructor(private readonly limits: UploadLimits) {}
 
   intercept(ctx: ExecutionContext, next: CallHandler): Observable<any> {
-    const release = this.limits.gate.tryEnter();
-    if (!release) {
+    const http = ctx.switchToHttp();
+    const req = http.getRequest<Partial<BodyRequest> & { ip?: string }>();
+    const key = clientKey(req?.ip);
+    const releaseClient = this.limits.perClientGate.tryEnter(key);
+    if (!releaseClient) {
+      throw reject(
+        HttpStatus.TOO_MANY_REQUESTS,
+        'PARALLEL_LIMIT',
+        'too many uploads from your network at the same time, try again shortly',
+      );
+    }
+    const releaseGlobal = this.limits.gate.tryEnter();
+    if (!releaseGlobal) {
+      releaseClient();
       throw reject(
         HttpStatus.SERVICE_UNAVAILABLE,
         'BUSY',
         'too many uploads in progress, try again shortly',
       );
     }
+    let disarm: () => void = () => undefined;
+    const release = () => {
+      disarm();
+      releaseGlobal();
+      releaseClient();
+    };
+    if (typeof req?.once === 'function' && typeof req.destroy === 'function') {
+      disarm = armBodyDeadline(
+        req as BodyRequest,
+        this.limits.bodyTimeoutMs,
+        () => {
+          this.limits.attempts.penalize(key, SLOW_BODY_PENALTY);
+          this.logger.warn(
+            `upload body from ${key} not complete after ${this.limits.bodyTimeoutMs} ms, dropped`,
+          );
+          release();
+        },
+      );
+    }
     // A client that disconnects mid-body may never complete the stream below.
-    ctx
-      .switchToHttp()
+    http
       .getResponse<{ once?: (e: string, cb: () => void) => void }>()
       ?.once?.('close', release);
     return next.handle().pipe(

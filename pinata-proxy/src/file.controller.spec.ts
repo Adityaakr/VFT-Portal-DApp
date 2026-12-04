@@ -1,8 +1,12 @@
 import { ExecutionContext, HttpException, Logger } from '@nestjs/common';
 import { lastValueFrom, of, throwError } from 'rxjs';
+import { EventEmitter } from 'events';
+import { NEVER } from 'rxjs';
 import {
+  armBodyDeadline,
   FileController,
   multerToHttp,
+  SLOW_BODY_PENALTY,
   UploadGateInterceptor,
   UploadRateGuard,
 } from './file.controller';
@@ -11,6 +15,7 @@ import { contentName } from './pinata.service';
 import {
   ConcurrencyGate,
   DailyCaps,
+  KeyedConcurrencyGate,
   SlidingWindowLimiter,
 } from './upload-limits';
 
@@ -30,6 +35,8 @@ function setup(
     afterSoft?: number;
     turnstile?: string;
     requireOrigin?: boolean;
+    slots?: number;
+    perClientSlots?: number;
   } = {},
 ) {
   const limits = {
@@ -42,7 +49,9 @@ function setup(
       hardBytes: opts.dayBytes ?? 1_000_000,
       perClientAfterSoft: opts.afterSoft ?? 2,
     }),
-    gate: new ConcurrencyGate(1),
+    gate: new ConcurrencyGate(opts.slots ?? 1),
+    perClientGate: new KeyedConcurrencyGate(opts.perClientSlots ?? 2),
+    bodyTimeoutMs: 20_000,
   } as any;
   const pinata = { uploadFile: jest.fn(async () => 'QmHash') };
   const turnstile = {
@@ -368,6 +377,104 @@ describe('UploadGateInterceptor', () => {
     expect(thrown.getStatus()).toBe(503);
     expect(thrown.getResponse().code).toBe('BUSY');
     hold();
+  });
+
+  it('P4B-15: one client cannot hold more than its share of the upload slots', () => {
+    const { limits, ctx } = setup({ slots: 8, perClientSlots: 2 });
+    const gate = new UploadGateInterceptor(limits);
+    const status = (ip: string) => {
+      try {
+        gate.intercept(ctx(ip), { handle: () => NEVER });
+        return 'in';
+      } catch (e) {
+        return `${e.getStatus()} ${e.getResponse().code}`;
+      }
+    };
+    // Eight stalled bodies from one client used to take all eight slots.
+    expect(status('203.0.113.7')).toBe('in');
+    expect(status('203.0.113.7')).toBe('in');
+    for (let i = 0; i < 6; i++)
+      expect(status('203.0.113.7')).toBe('429 PARALLEL_LIMIT');
+    // The same /64 is one client.
+    expect(status('2001:db8::1')).toBe('in');
+    expect(status('2001:db8::2')).toBe('in');
+    expect(status('2001:db8::3')).toBe('429 PARALLEL_LIMIT');
+    expect(limits.gate.inFlight).toBe(4);
+    expect(status('198.51.100.1')).toBe('in');
+  });
+
+  it('P4B-15: a body that does not arrive in time is dropped, its slots freed and the client charged', () => {
+    jest.useFakeTimers();
+    try {
+      const { limits } = setup({ slots: 8, perClientSlots: 2 });
+      const gate = new UploadGateInterceptor(limits);
+      const req: any = Object.assign(new EventEmitter(), {
+        ip: '203.0.113.7',
+        complete: false,
+        destroyed: false,
+        destroy: jest.fn(function () {
+          this.destroyed = true;
+          this.emit('close');
+        }),
+      });
+      const ctxWith = {
+        switchToHttp: () => ({
+          getRequest: () => req,
+          getResponse: () => ({}),
+        }),
+      } as unknown as ExecutionContext;
+      const sub = gate
+        .intercept(ctxWith, { handle: () => NEVER })
+        .subscribe({ error: () => undefined });
+      expect(limits.gate.inFlight).toBe(1);
+      expect(limits.perClientGate.inFlight('203.0.113.7')).toBe(1);
+      jest.advanceTimersByTime(19_999);
+      expect(req.destroy).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(1);
+      expect(req.destroy).toHaveBeenCalledTimes(1);
+      expect(limits.gate.inFlight).toBe(0);
+      expect(limits.perClientGate.inFlight('203.0.113.7')).toBe(0);
+      expect(SLOW_BODY_PENALTY).toBeGreaterThan(1);
+      const attempts = new SlidingWindowLimiter(SLOW_BODY_PENALTY);
+      attempts.penalize('x', SLOW_BODY_PENALTY);
+      expect(attempts.hasRoom('x')).toBe(false);
+      // The penalty went to this client's attempt budget (setup allows 1000 attempts per hour).
+      expect((limits.attempts as any).events.get('203.0.113.7')).toHaveLength(
+        SLOW_BODY_PENALTY,
+      );
+      sub.unsubscribe();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('armBodyDeadline leaves a body that arrived in time alone', () => {
+    jest.useFakeTimers();
+    try {
+      const req: any = Object.assign(new EventEmitter(), {
+        complete: false,
+        destroy: jest.fn(),
+      });
+      const expired = jest.fn();
+      armBodyDeadline(req, 1000, expired);
+      req.complete = true;
+      req.emit('end');
+      jest.advanceTimersByTime(5000);
+      expect(expired).not.toHaveBeenCalled();
+      expect(req.destroy).not.toHaveBeenCalled();
+      // A body already complete when the deadline fires (no 'end' seen yet) is not dropped either.
+      const late: any = Object.assign(new EventEmitter(), {
+        complete: false,
+        destroy: jest.fn(),
+      });
+      armBodyDeadline(late, 1000, expired);
+      late.complete = true;
+      jest.advanceTimersByTime(1000);
+      expect(late.destroy).not.toHaveBeenCalled();
+      expect(expired).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('maps multer errors Nest does not know to 4xx', () => {

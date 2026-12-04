@@ -2,6 +2,7 @@ import {
   ConcurrencyGate,
   DailyCaps,
   dailyLimitsFromEnv,
+  KeyedConcurrencyGate,
   SlidingWindowLimiter,
 } from './upload-limits';
 
@@ -169,5 +170,34 @@ describe('ConcurrencyGate', () => {
     expect(g.inFlight).toBe(1);
     expect(g.tryEnter()).toBeDefined();
     expect(g.tryEnter()).toBeUndefined();
+  });
+});
+
+describe('KeyedConcurrencyGate', () => {
+  it('caps each key separately and frees a slot on release, once', () => {
+    const g = new KeyedConcurrencyGate(2);
+    const a1 = g.tryEnter('a');
+    const a2 = g.tryEnter('a');
+    expect(a1 && a2).toBeTruthy();
+    expect(g.tryEnter('a')).toBeUndefined();
+    expect(g.tryEnter('b')).toBeDefined();
+    a1();
+    a1();
+    expect(g.inFlight('a')).toBe(1);
+    expect(g.tryEnter('a')).toBeDefined();
+    expect(g.tryEnter('a')).toBeUndefined();
+  });
+});
+
+describe('SlidingWindowLimiter.penalize', () => {
+  it('charges up to the limit and expires with the window', () => {
+    const l = new SlidingWindowLimiter(5, 1000);
+    l.penalize('a', 3, DAY);
+    expect(l.tryRecord('a', DAY)).toBe(true);
+    expect(l.tryRecord('a', DAY)).toBe(true);
+    expect(l.tryRecord('a', DAY)).toBe(false);
+    l.penalize('b', 99, DAY);
+    expect(l.hasRoom('b', DAY + 999)).toBe(false);
+    expect(l.hasRoom('b', DAY + 1000)).toBe(true);
   });
 });

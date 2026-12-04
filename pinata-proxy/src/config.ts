@@ -116,3 +116,8 @@ export function turnstileSecret(env: Env): string | undefined {
   }
   return secret;
 }
+
+/** Time in which the whole upload body must arrive (default 20 s: 5 MiB at about 2 Mbit/s). */
+export function uploadBodyTimeoutMs(env: Env): number {
+  return intEnv(env, 'UPLOAD_BODY_TIMEOUT_MS', 20_000, 1000, 600_000);
+}

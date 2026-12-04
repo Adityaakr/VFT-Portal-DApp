@@ -10,12 +10,13 @@ import {
   requireOrigin,
   trustProxyHops,
   turnstileSecret,
+  uploadBodyTimeoutMs,
 } from './config';
 
-// Time limits for a 5 MB upload: headers, then the whole request, then an idle socket (the last
-// one also covers the wait for Pinata, including its short 429 retries).
+// Time limits: headers, then an idle socket (it also covers the wait for Pinata, including its
+// short 429 retries). The body has UPLOAD_BODY_TIMEOUT_MS, enforced per upload by the gate
+// interceptor; the server's own request timeout (checked only every 30 s by Node) is a backstop.
 const HEADERS_TIMEOUT_MS = 15_000;
-const REQUEST_TIMEOUT_MS = 60_000;
 const SOCKET_TIMEOUT_MS = 120_000;
 
 async function bootstrap() {
@@ -41,7 +42,7 @@ async function bootstrap() {
   app.enableCors({ origin: allowed });
   const server: Server = await app.listen(Number(process.env.PORT ?? 3000));
   server.headersTimeout = HEADERS_TIMEOUT_MS;
-  server.requestTimeout = REQUEST_TIMEOUT_MS;
+  server.requestTimeout = uploadBodyTimeoutMs(process.env) + HEADERS_TIMEOUT_MS;
   server.setTimeout(SOCKET_TIMEOUT_MS);
 }
 bootstrap().catch((error) => {
