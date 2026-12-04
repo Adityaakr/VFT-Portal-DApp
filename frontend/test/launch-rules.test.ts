@@ -3,11 +3,15 @@ import { describe, expect, it } from 'vitest'
 import {
 	checkLink,
 	descriptionOk,
+	isReserved,
 	launchMetaError,
 	lineCount,
 	nameKey,
 	nameOk,
 	nameReserved,
+	RESERVED_ANYWHERE,
+	RESERVED_EXACT,
+	skeleton,
 	symbolKey,
 	symbolOk,
 	symbolReserved,
@@ -58,6 +62,24 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 		expect(symbolReserved('usdt')).toBe(true)
 		expect(nameReserved('Vara Coin')).toBe(true)
 		expect(nameReserved('My Vara Coin')).toBe(false)
+	})
+
+	// contracts/launchpad/names/src/lib.rs, unit test `m07_reviewed_lists_and_look_alikes`.
+	it('matches the reviewed reserved lists and look-alike digits of the shared names crate (M-07)', () => {
+		expect(skeleton('9EAR')).toBe(skeleton('gear'))
+		expect(skeleton('2ebra')).toBe(skeleton('zebra'))
+		expect(skeleton('6oo6')).toBe(skeleton('boob'))
+		for (const reserved of ['WUSDC', 'wUSDT', 'WETH', 'W8TC', 'DAI', 'KSM', 'S0L', 'BNB', 'XRP', 'ADA', '9ear', 'Gear'])
+			expect(isReserved(symbolKey(reserved)), reserved).toBe(true)
+		for (const name of ['Gear Foundation Fan', 'Supporters DAO Club', 'Vara Bridge Coin', 'VaraEth', 'Kusama Kat', 'Binance Moon'])
+			expect(isReserved(nameKey(name)), name).toBe(true)
+		// Ordinary names that merely contain a short reserved ticker stay allowed.
+		for (const name of ['Solar Cat', 'Adam', 'Ethan Dog', 'Daisy', 'Dotty', 'Gearbox Hero']) expect(isReserved(nameKey(name)), name).toBe(false)
+		// The filler words still fold away before the reserved check.
+		expect(isReserved(nameKey('The Official Vara Token'))).toBe(true)
+		expect(nameKey('Pepe Coin')).toBe(nameKey('PEPE-OFFICIAL'))
+		expect(nameKey('D0GECOIN')).toBe(nameKey('Doge'))
+		expect([RESERVED_EXACT.length, RESERVED_ANYWHERE.length]).toEqual([20, 17])
 	})
 
 	it('accepts only plain names and symbols', () => {

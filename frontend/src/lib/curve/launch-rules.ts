@@ -1,15 +1,31 @@
 /**
- * The launchpad's launch checks (contracts/launchpad `Launch`: `name_ok`, `symbol_ok`,
- * `skeleton`, `name_key`, `is_reserved`, `check_link`, `description_ok`, contract c5a4b21),
- * ported one to one so the create form refuses what the chain would refuse before anything is
- * signed (audit M-07, P2C-07, P5-08, P2C-11, P2C-12). Keep in step with the contract.
+ * The launch metadata rules shared by the launchpad and the Classic factory
+ * (contracts/launchpad/names/src/lib.rs: `name_ok`, `symbol_ok`, `skeleton`, `name_key`,
+ * `is_reserved`, `check_link`, `description_ok`), ported one to one so the create forms refuse
+ * what the chain would refuse before anything is signed (audit M-07, P2C-07, P5-08, P2C-11,
+ * P2C-12, P3-11). Keep in step with that crate, lists in the same order.
  */
 
 export type LaunchRuleError = 'BadName' | 'BadSymbol' | 'ReservedName' | 'BadLink' | 'LinkTooLong' | 'BadDescription'
 
-const LOOK_ALIKE: Record<string, string> = { '0': 'o', '1': 'l', i: 'l', '3': 'e', '4': 'a', '5': 's', '7': 't', '8': 'b' }
+const LOOK_ALIKE: Record<string, string> = {
+	'0': 'o',
+	'1': 'l',
+	i: 'l',
+	'2': 'z',
+	'3': 'e',
+	'4': 'a',
+	'5': 's',
+	'6': 'b',
+	'7': 't',
+	'8': 'b',
+	'9': 'g',
+}
 
-/** ASCII case folded, everything but letters and digits dropped, look-alike glyphs mapped together. */
+/**
+ * ASCII case folded, everything but letters and digits dropped, and the look-alike glyphs mapped
+ * together (0/o, 1/l/i, 2/z, 3/e, 4/a, 5/s, 6/b, 7/t, 8/b, 9/g, rn/m, vv/w).
+ */
 export function skeleton(s: string): string {
 	let out = ''
 	for (const c of s) {
@@ -24,20 +40,51 @@ export function skeleton(s: string): string {
 export const FILLER_WORDS = ['official', 'real', 'the', 'token', 'coin', 'original'] as const
 const FILLER = FILLER_WORDS.map(skeleton)
 
-/** Reserved names and symbols, compared by skeleton ... */
-export const RESERVED_EXACT = ['vara', 'wvara', 'gear', 'rivr', 'usdt', 'usdc', 'btc', 'eth', 'dot', 'tkn'] as const
-/** ... and brands that may not appear anywhere in a name or symbol. */
+/**
+ * Names and symbols nobody may launch, compared by skeleton: tickers and short names of the
+ * platform, the chain, wrapped VARA, the DEX, the tokens bridged to Vara and the best-known assets ...
+ */
+export const RESERVED_EXACT = [
+	'vara',
+	'wvara',
+	'gear',
+	'rivr',
+	'tkn',
+	'usdt',
+	'usdc',
+	'wusdt',
+	'wusdc',
+	'dai',
+	'btc',
+	'wbtc',
+	'eth',
+	'weth',
+	'dot',
+	'ksm',
+	'sol',
+	'bnb',
+	'xrp',
+	'ada',
+] as const
+/** ... and brand names that may not appear anywhere in a name or symbol. */
 export const RESERVED_ANYWHERE = [
 	'tokenator',
 	'varanetwork',
 	'wrappedvara',
+	'varabridge',
+	'varaeth',
 	'gearprotocol',
+	'gearfoundation',
+	'geartech',
+	'supportersdao',
 	'rivrdex',
 	'tether',
 	'usdcoin',
 	'bitcoin',
 	'ethereum',
 	'polkadot',
+	'kusama',
+	'binance',
 ] as const
 
 /** Uniqueness key of a name: what `name_taken` compares. */
