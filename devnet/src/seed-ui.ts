@@ -1,5 +1,5 @@
 import { HexString } from '@gear-js/api'
-import { UNITS, alice, bob, connect, ensureFunded, charlie, loadSails, readDeployed, send, waitForBlock } from './lib.js'
+import { UNITS, alice, bob, connect, ensureFunded, charlie, loadSails, readDeployed, send, waitForBlock, PLACEHOLDER_IMAGE } from './lib.js'
 
 /** Creates one launch that stays on the curve (~25 % sold) for UI checks. */
 const d = readDeployed()
@@ -8,9 +8,9 @@ const L = (await loadSails(api, parser, 'launchpad.idl', d.launchpad)).services.
 const creator = await alice()
 const meta = {
 	name: `Demo Curve ${Date.now().toString(36).slice(-4)}`,
-	symbol: 'DEMO',
+	symbol: 'DEMO' + Array.from({ length: 3 }, () => 'CDFHJKPQXY'[Math.floor(Math.random() * 10)]).join(''),
 	description: 'A token still on its bonding curve, for UI checks.',
-	image: 'ipfs://demo',
+	image: PLACEHOLDER_IMAGE,
 	website: null, telegram: null, twitter: null, discord: null, tokenomics: null,
 }
 // The launch fee, then a 20 VARA first buy; larger buys wait for the anti-snipe window (M-05, M-09).

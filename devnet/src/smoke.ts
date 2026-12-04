@@ -1,6 +1,6 @@
 import { HexString } from '@gear-js/api'
 import { ZERO_ADDRESS } from 'sails-js'
-import { UNITS, TOKEN, LP_DEAD, alice, blockNumber, bob, charlie, connect, ensureFunded, fmtTokens, fmtVara, hexOf, loadSails, readDeployed, send, waitForBlock } from './lib.js'
+import { UNITS, TOKEN, LP_DEAD, alice, blockNumber, bob, charlie, connect, ensureFunded, fmtTokens, fmtVara, hexOf, loadSails, readDeployed, send, waitForBlock, PLACEHOLDER_IMAGE } from './lib.js'
 
 function assert(cond: unknown, msg: string): asserts cond {
 	if (!cond) throw new Error(`ASSERT: ${msg}`)
@@ -25,9 +25,10 @@ async function main() {
 	const name = `Smoke ${Date.now().toString(36)}`
 	const meta = {
 		name,
-		symbol: 'SMK',
+		// Unique per run (symbols are unique up to look-alikes): letters no look-alike rule maps.
+		symbol: 'SMK' + Array.from({ length: 4 }, () => 'CDFHJKPQXY'[Math.floor(Math.random() * 10)]).join(''),
 		description: 'devnet smoke token',
-		image: 'ipfs://smoke',
+		image: PLACEHOLDER_IMAGE,
 		website: null,
 		telegram: null,
 		twitter: null,
@@ -106,9 +107,13 @@ async function main() {
 		const now: any = await Launchpad.queries.LaunchInfo(token).call()
 		if (now.state === 'Graduated') break
 		try {
-			const r: any = await send(Launchpad.functions.Graduate(token), creator, 0n, 400_000_000_000n)
+			// Gas from the node's own estimate: a fixed limit goes stale between runtimes (on Gear
+			// 2.1.1 the AddLiquidity step needs about 410 Ggas).
+			const r: any = await send(Launchpad.functions.Graduate(token), creator)
 			if (r.ok) steps.push(r.ok)
-		} catch {
+			else console.log('graduate step error', JSON.stringify(r.err))
+		} catch (e) {
+			console.log('graduate not sent:', String(e).split('\n')[0].slice(0, 160))
 			await new Promise((res) => setTimeout(res, 3000))
 		}
 	}

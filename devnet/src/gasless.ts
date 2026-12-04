@@ -1,6 +1,6 @@
 import { GearKeyring, HexString } from '@gear-js/api'
 import { mnemonicGenerate } from '@polkadot/util-crypto'
-import { UNITS, alice, connect, ensureFunded, fmtVara, hexOf, loadSails, readDeployed, send, signedRequest, waitForBlock } from './lib.js'
+import { UNITS, alice, connect, ensureFunded, fmtVara, hexOf, loadSails, readDeployed, send, signedRequest, waitForBlock, PLACEHOLDER_IMAGE } from './lib.js'
 
 /**
  * Gas sponsorship on the dev node, against a running voucher-server (MODE=both, or api + keeper):
@@ -62,9 +62,9 @@ async function main() {
 
 	const meta = {
 		name: `Gasless ${Date.now().toString(36)}`,
-		symbol: 'GAS',
+		symbol: 'GAS' + Array.from({ length: 4 }, () => 'CDFHJKPQXY'[Math.floor(Math.random() * 10)]).join(''),
 		description: 'launched with a voucher',
-		image: 'ipfs://gasless',
+		image: PLACEHOLDER_IMAGE,
 		website: null,
 		telegram: null,
 		twitter: null,

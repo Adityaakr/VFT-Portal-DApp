@@ -81,6 +81,12 @@ export async function send<T>(tx: TransactionBuilder<T>, signer: KeyringPair, va
 	return response()
 }
 
+/**
+ * An image link the launchpad accepts: `ipfs://` and a 32-128 character CID (P2C-11). This is
+ * IPFS's well-known example CID; the devnet tokens only need a valid link.
+ */
+export const PLACEHOLDER_IMAGE = 'ipfs://bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'
+
 /** Current best block number. */
 export async function blockNumber(api: GearApi): Promise<number> {
 	return (await api.rpc.chain.getHeader()).number.toNumber()
