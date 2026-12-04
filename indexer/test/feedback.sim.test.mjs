@@ -1,5 +1,4 @@
 // Adversarial simulations against the compiled handlers with an in-memory Store that enforces FKs.
-// Tests marked todo document CONFIRMED defects (they fail today; remove `todo` once fixed).
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 process.env.RPC_ENDPOINT ??= 'ws://127.0.0.1:9944'
@@ -135,17 +134,45 @@ test('replaying the identical trade event twice must not double-count volume/tra
   assert.equal(l.tradeCount, 1); assert.equal(l.volumeVara, 10n)
 })
 
-test('classic path: self-transfer must not change balance', { todo: true }, async () => {
+test('classic path: self-transfer must not change balance', async () => {
   const s = await mk()
   await s.batch(async (svc) => { await lp.handle(launched, info(1, LP), svc); await xfer(svc, 2, LP, A, 100n); await xfer(svc, 3, A, A, 40n) })
   const bal = [...s.store.t(AccountBalance).values()].find((b) => b.address === A)
   assert.equal(bal.balance, 100n)
 })
 
-test('zero-amount transfer from a non-holder must not decrement holders', { todo: true }, async () => {
+test('zero-amount transfer from a non-holder must not decrement holders', async () => {
   const s = await mk()
   await s.batch(async (svc) => { await lp.handle(launched, info(1, LP), svc); await xfer(svc, 2, LP, A, 100n); await xfer(svc, 3, B, A, 0n) })
   assert.equal((await s.store.findOne(Coin, { where: { id: TOKEN } })).holders, 1)
+})
+
+test('holders: a sender the index shows at zero never decrements the count, which has a floor (P4B-02)', async () => {
+  const s = await mk()
+  const burn = { type: 'Burned', from: B, amount: 1n }
+  const { BurnedHandler } = await import('../lib/processing/coin/burned.handler.js')
+  await s.batch(async (svc) => {
+    await lp.handle(launched, info(1, LP), svc)
+    await xfer(svc, 2, LP, A, 100n); await xfer(svc, 2, LP, CREATOR, 100n) // two holders
+    // B holds tokens on chain but not in the index (the old recipient cap made this reachable)
+    for (let i = 0; i < 100; i++) await xfer(svc, 3, B, NULL, 1n)
+    for (let i = 0; i < 10; i++) await new BurnedHandler().handle(burn, info(4), svc)
+    for (let i = 0; i < 10; i++) await xfer(svc, 5, B, A, 1n)
+  })
+  const c = await s.store.findOne(Coin, { where: { id: TOKEN } })
+  assert.equal(c.holders, 2)
+  assert.equal(c.burned, 110n)
+  const b = [...s.store.t(AccountBalance).values()].find((r) => r.address === B)
+  assert.ok(!b || b.balance >= 0n, 'no negative balance row')
+
+  // A small coin: the count stays at zero instead of going below it.
+  const t = await mk()
+  await t.batch(async (svc) => {
+    await lp.handle(launched, info(1, LP), svc)
+    for (let i = 0; i < 5; i++) await xfer(svc, 2, B, NULL, 1n)
+    await new BurnedHandler().handle(burn, info(3), svc)
+  })
+  assert.equal((await t.store.findOne(Coin, { where: { id: TOKEN } })).holders, 0)
 })
 
 test('unknown token: trade / graduated / ready / transfer are ignored without throwing', async () => {

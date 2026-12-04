@@ -5,7 +5,12 @@ import { EventInfo } from "../event-info.type";
 import { Coin, Transfer } from "../../model";
 import { NullAddress } from "../../consts";
 import { TransferEvent } from "../../types/coin.events";
-import { countsAsHolder, deductBalance } from "../../types/balance.utils";
+import {
+  becameHolder,
+  countsAsHolder,
+  deductBalance,
+  leftHolders,
+} from "../../types/balance.utils";
 
 export class TransferredHandler implements ICoinEventHandler {
   async handle(
@@ -21,7 +26,6 @@ export class TransferredHandler implements ICoinEventHandler {
       return;
     }
 
-    const fromBalance = await storage.getAccountBalance(from, coin);
     const counts = (address: string) => countsAsHolder(coin, address);
 
     storage.addTransfer(
@@ -37,56 +41,57 @@ export class TransferredHandler implements ICoinEventHandler {
       })
     );
 
+    // A transfer to oneself moves nothing; only the Transfer row is kept.
+    if (from === to) return;
+
     if (from === NullAddress) {
       console.log(
         `from is NullAddress and amount is added to to account balance ${amount}`
       );
 
-      fromBalance.balance += amount;
       const toBalance = await storage.getAccountBalance(to, coin);
-
-      if (toBalance.balance === BigInt(0) && counts(to)) {
+      if (becameHolder(toBalance.balance, amount) && counts(to)) {
         coin.holders += 1;
       }
-
       toBalance.balance += amount;
-
       await storage.setAccountBalance(toBalance);
 
       coin.circulatingSupply = coin.circulatingSupply + amount;
-    } else if (to === NullAddress) {
+    } else {
+      const fromBalance = await storage.getAccountBalance(from, coin);
+      const before = fromBalance.balance;
+      // Floored: an index that is behind the chain must never show a negative balance.
       deductBalance(fromBalance, amount);
 
-      coin.circulatingSupply = coin.circulatingSupply - amount;
-      coin.burned = coin.burned + amount;
-    } else {
-      fromBalance.balance -= amount;
+      if (to === NullAddress) {
+        coin.circulatingSupply = coin.circulatingSupply - amount;
+        coin.burned = coin.burned + amount;
+      } else {
+        const toBalance = await storage.getAccountBalance(to, coin);
+        if (becameHolder(toBalance.balance, amount) && counts(to)) {
+          coin.holders += 1;
+        }
+        toBalance.balance += amount;
+        await storage.setAccountBalance(toBalance);
 
-      const toBalance = await storage.getAccountBalance(to, coin);
+        const isFromAdmin = coin.admins.includes(from);
+        const isToAdmin = coin.admins.includes(to);
 
-      if (toBalance.balance === BigInt(0) && counts(to)) {
-        coin.holders += 1;
+        if (isFromAdmin && !isToAdmin) {
+          coin.distributed += amount;
+        } else if (!isFromAdmin && isToAdmin) {
+          coin.distributed -= amount;
+        }
       }
 
-      toBalance.balance += amount;
-
-      await storage.setAccountBalance(toBalance);
-
-      const isFromAdmin = coin.admins.includes(from);
-      const isToAdmin = coin.admins.includes(to);
-
-      if (isFromAdmin && !isToAdmin) {
-        coin.distributed += amount;
-      } else if (!isFromAdmin && isToAdmin) {
-        coin.distributed -= amount;
+      // Only a sender that held tokens (in the index) can stop being a holder.
+      if (leftHolders(before, fromBalance.balance) && counts(from)) {
+        coin.holders -= 1;
       }
+      await storage.setAccountBalance(fromBalance);
     }
 
-    if (fromBalance.balance === BigInt(0) && from !== NullAddress && counts(from)) {
-      coin.holders -= 1;
-    }
-
-    await storage.setAccountBalance(fromBalance);
+    coin.holders = Math.max(coin.holders, 0);
     await storage.setCoin(new Coin({ ...coin }));
   }
 }

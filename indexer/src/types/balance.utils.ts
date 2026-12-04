@@ -14,3 +14,16 @@ export function deductBalance(balance: AccountBalance, amount: bigint): void {
     balance.balance = BigInt(0);
   }
 }
+
+/** A credit that turns an empty (indexed) balance into a positive one adds a holder. */
+export function becameHolder(before: bigint, credit: bigint): boolean {
+  return before <= BigInt(0) && before + credit > BigInt(0);
+}
+
+/**
+ * Only a balance that was positive before the debit can leave the holders. A sender the index
+ * already shows at zero (behind the chain, or a zero-amount event) never decrements the count.
+ */
+export function leftHolders(before: bigint, after: bigint): boolean {
+  return before > BigInt(0) && after <= BigInt(0);
+}

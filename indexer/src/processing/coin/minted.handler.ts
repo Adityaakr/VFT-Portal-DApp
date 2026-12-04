@@ -5,7 +5,7 @@ import { EventInfo } from "../event-info.type";
 import { Coin, Transfer } from "../../model";
 import { NullAddress } from "../../consts";
 import { MintedEvent } from "../../types/coin.events";
-import { countsAsHolder } from "../../types/balance.utils";
+import { becameHolder, countsAsHolder } from "../../types/balance.utils";
 
 export class MintedHandler implements ICoinEventHandler {
   async handle(
@@ -32,7 +32,7 @@ export class MintedHandler implements ICoinEventHandler {
       })
     );
     const toBalance = await storage.getAccountBalance(to, coin);
-    if (toBalance.balance === BigInt(0) && countsAsHolder(coin, to)) {
+    if (becameHolder(toBalance.balance, amount) && countsAsHolder(coin, to)) {
       coin.holders += 1;
     }
     toBalance.balance += amount;

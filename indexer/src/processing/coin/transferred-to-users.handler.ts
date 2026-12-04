@@ -5,7 +5,12 @@ import { EventInfo } from "../event-info.type";
 import { Coin, Transfer } from "../../model";
 import { NullAddress } from "../../consts";
 import { TransferredToUsersEvent } from "../../types/coin.events";
-import { countsAsHolder, deductBalance } from "../../types/balance.utils";
+import {
+  becameHolder,
+  countsAsHolder,
+  deductBalance,
+  leftHolders,
+} from "../../types/balance.utils";
 
 /**
  * Recipients whose balances are read and written per step. Only bounds the size of one balance
@@ -43,7 +48,7 @@ export class TransferredToUsersHandler implements ICoinEventHandler {
     const fromBalance = await storage.getAccountBalance(from, coin);
 
     const isFromAdmin = coin.admins.includes(from);
-    const wasHolder = fromBalance.balance > BigInt(0);
+    const before = fromBalance.balance;
 
     let distributed = coin.distributed;
     let holders = coin.holders;
@@ -60,7 +65,7 @@ export class TransferredToUsersHandler implements ICoinEventHandler {
         const isToAdmin = coin.admins.includes(toAddress);
         const toBalance = toBalances.get(toAddress)!;
 
-        if (toBalance.balance === BigInt(0) && countsAsHolder(coin, toAddress)) {
+        if (becameHolder(toBalance.balance, total) && countsAsHolder(coin, toAddress)) {
           holders += 1;
         }
 
@@ -89,15 +94,13 @@ export class TransferredToUsersHandler implements ICoinEventHandler {
       }
     }
 
-    if (
-      wasHolder &&
-      fromBalance.balance === BigInt(0) &&
-      countsAsHolder(coin, from)
-    ) {
+    if (leftHolders(before, fromBalance.balance) && countsAsHolder(coin, from)) {
       holders -= 1;
     }
 
     await storage.setAccountBalance(fromBalance);
-    await storage.setCoin(new Coin({ ...coin, distributed, holders }));
+    await storage.setCoin(
+      new Coin({ ...coin, distributed, holders: Math.max(holders, 0) })
+    );
   }
 }
