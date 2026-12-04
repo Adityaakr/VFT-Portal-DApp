@@ -1,10 +1,12 @@
 //! Tokenator extended VFT, ported from `contracts/fungible-token` (sails-rs 0.2.0 / gstd 1.4.2)
 //! to sails-rs 0.10.2 / gstd 1.10 so it can be built and tested with the launchpad.
 //!
-//! The IDL is kept identical to `contracts/fungible-token/wasm/vft.idl`: one service named
+//! The IDL keeps everything in `contracts/fungible-token/wasm/vft.idl`: one service named
 //! `Vft`, the same constructor `New(init: Init)`, the same method names and the same events,
 //! so the indexer, the frontend client and the launchpad's hand-written encoders keep working
-//! against either build.
+//! against either build. It adds events the original lacks (audit 2026-12-03, P3-14):
+//! `Initialized` from the constructor and `RoleGranted` / `RoleRevoked` for every role change;
+//! clients built from the original IDL skip them.
 //!
 //! One addition for curve launches: `NewLocked` creates the token with transfers locked. While
 //! locked, a transfer must have an admin (the launchpad) as sender or recipient, so the token can
@@ -54,7 +56,26 @@ pub enum Event {
     Approval { owner: ActorId, spender: ActorId, value: U256 },
     Transfer { from: ActorId, to: ActorId, value: U256 },
     TransfersUnlocked,
+    /// Sent once, by the constructor: who received the initial supply (and holds every role),
+    /// how much, the cap, and whether transfers start locked (audit 2026-12-03, P3-14). A
+    /// separate event from `Minted`, so an indexer that already books the initial supply from the
+    /// factory's or the launchpad's event does not count it twice.
+    Initialized { admin: ActorId, initial_supply: U256, max_supply: U256, transfers_locked: bool },
+    /// An account gained a role. Emitted only when the role set changed (P3-14).
+    RoleGranted { role: Role, account: ActorId },
+    /// An account lost a role. Emitted only when the role set changed (P3-14).
+    RoleRevoked { role: Role, account: ActorId },
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub enum Role {
+    Admin,
+    Minter,
+    Burner,
+}
+
+/// Route of the `Vft` service (its SCALE-encoded name), for the one event the constructor sends.
+const VFT_ROUTE: &[u8] = &[12, b'V', b'f', b't'];
 
 #[derive(Debug)]
 pub struct State {
@@ -169,6 +190,31 @@ impl<'a> VftService<'a> {
 
 #[sails_rs::service(events = Event)]
 impl<'a> VftService<'a> {
+    /// Grants or revokes `role` for `account` (the caller is an admin) and announces it when the
+    /// role set changed.
+    fn set_role(&mut self, role: Role, account: ActorId, granted: bool) {
+        self.ensure_is_admin();
+        let changed = {
+            let mut st = self.state.borrow_mut();
+            if !granted && role == Role::Admin {
+                // Without an admin a locked token could never be unlocked or moved again.
+                if st.transfers_locked && st.admins.len() == 1 && st.admins.contains(&account) {
+                    panic!("TransfersLocked")
+                }
+            }
+            let set = match role {
+                Role::Admin => &mut st.admins,
+                Role::Minter => &mut st.minters,
+                Role::Burner => &mut st.burners,
+            };
+            if granted { set.insert(account) } else { set.remove(&account) }
+        };
+        if changed {
+            let event = if granted { Event::RoleGranted { role, account } } else { Event::RoleRevoked { role, account } };
+            self.emit_event(event).expect("event");
+        }
+    }
+
     #[export]
     pub fn mint(&mut self, to: ActorId, value: U256) -> bool {
         let minter = msg::source();
@@ -303,43 +349,32 @@ impl<'a> VftService<'a> {
 
     #[export]
     pub fn grant_admin_role(&mut self, to: ActorId) {
-        self.ensure_is_admin();
-        self.state.borrow_mut().admins.insert(to);
+        self.set_role(Role::Admin, to, true);
     }
 
     #[export]
     pub fn grant_minter_role(&mut self, to: ActorId) {
-        self.ensure_is_admin();
-        self.state.borrow_mut().minters.insert(to);
+        self.set_role(Role::Minter, to, true);
     }
 
     #[export]
     pub fn grant_burner_role(&mut self, to: ActorId) {
-        self.ensure_is_admin();
-        self.state.borrow_mut().burners.insert(to);
+        self.set_role(Role::Burner, to, true);
     }
 
     #[export]
     pub fn revoke_minter_role(&mut self, from: ActorId) {
-        self.ensure_is_admin();
-        self.state.borrow_mut().minters.remove(&from);
+        self.set_role(Role::Minter, from, false);
     }
 
     #[export]
     pub fn revoke_burner_role(&mut self, from: ActorId) {
-        self.ensure_is_admin();
-        self.state.borrow_mut().burners.remove(&from);
+        self.set_role(Role::Burner, from, false);
     }
 
     #[export]
     pub fn revoke_admin_role(&mut self, from: ActorId) {
-        self.ensure_is_admin();
-        let mut st = self.state.borrow_mut();
-        // Without an admin a locked token could never be unlocked or moved again.
-        if st.transfers_locked && st.admins.len() == 1 && st.admins.contains(&from) {
-            panic!("TransfersLocked")
-        }
-        st.admins.remove(&from);
+        self.set_role(Role::Admin, from, false);
     }
 
     /// Opens transfers for everyone, for good. Admin only; a no-op once unlocked.
@@ -477,19 +512,29 @@ pub struct VftProgram {
     state: RefCell<State>,
 }
 
+impl VftProgram {
+    fn create(init: Init, transfers_locked: bool) -> Self {
+        let initialized = Event::Initialized {
+            admin: init.admin_id,
+            initial_supply: init.initial_supply,
+            max_supply: init.max_supply,
+            transfers_locked,
+        };
+        let state = RefCell::new(State::seed(init, transfers_locked));
+        EventEmitter::<Event>::new(VFT_ROUTE).emit_event(initialized).expect("event");
+        Self { state }
+    }
+}
+
 #[sails_rs::program]
 impl VftProgram {
     pub fn new(init: Init) -> Self {
-        Self {
-            state: RefCell::new(State::seed(init, false)),
-        }
+        Self::create(init, false)
     }
 
     /// Same as `New`, with transfers locked until an admin calls `UnlockTransfers`.
     pub fn new_locked(init: Init) -> Self {
-        Self {
-            state: RefCell::new(State::seed(init, true)),
-        }
+        Self::create(init, true)
     }
 
     pub fn vft(&self) -> VftService<'_> {
