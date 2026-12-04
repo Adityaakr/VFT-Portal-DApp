@@ -5,6 +5,7 @@ import { Sprite } from '@/components/ui/sprite'
 import { big, formatTokens, formatVara, rivrdexPoolUrl, rivrdexTradeUrl } from '@/lib/curve'
 import { shortAddress } from '@/lib/sanitize'
 import type { Launch } from '@/lib/sails/launchpad'
+import { POOL_RISK } from '@/lib/curve/disclosures'
 
 export function GraduatedCard({ launch }: { launch: Launch }) {
 	const pair = launch.pair as string
@@ -17,6 +18,7 @@ export function GraduatedCard({ launch }: { launch: Launch }) {
 				pool.{big(launch.lp_burned) > BigInt(0) && ' The LP tokens were sent to the burn address.'}
 				{launch.roles_renounced && ' Every mint, burn and admin role on the token is renounced.'}
 			</p>
+			<p className="font-poppins text-[12px] text-[#FDFDFD]/60">{POOL_RISK}</p>
 			<Link
 				href={rivrdexTradeUrl(launch.token as string, pair)}
 				target="_blank"

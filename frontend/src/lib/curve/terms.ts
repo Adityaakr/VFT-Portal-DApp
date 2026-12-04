@@ -1,0 +1,144 @@
+/**
+ * Launch terms as the UI shows them: the launchpad's current config (what a new launch gets) and
+ * the terms each launch froze at creation. Pure functions, unit tested in test/curve-terms.test.ts.
+ */
+
+const BPS = BigInt(10_000)
+const ZERO = BigInt(0)
+
+/** The parts of the launchpad's on-chain `Config` the UI uses, as plain numbers and bigints. */
+export type LaunchpadTerms = {
+	raiseTargetVara: bigint
+	graduationFeeVara: bigint
+	pairCreationFeeVara: bigint
+	feeBps: number
+	creatorFeeBps: number
+	graduationCreatorShareBps: number
+	minTradeVara: bigint
+	totalSupply: bigint
+	curveSupply: bigint
+	decimals: number
+	graduationTimeoutBlocks: number
+	treasury: string
+}
+
+type Num = number | string | bigint
+type RawConfig = {
+	raise_target_vara: Num
+	graduation_fee_vara: Num
+	pair_creation_fee_vara: Num
+	fee_bps: Num
+	creator_fee_bps: Num
+	graduation_creator_share_bps: Num
+	min_trade_vara: Num
+	total_supply: Num
+	curve_supply: Num
+	token_decimals: Num
+	graduation_timeout_blocks: Num
+	addrs: { treasury: string }
+}
+
+/** Normalises the sails-js `Config` (numbers arrive as number | string | bigint). */
+export function parseLaunchpadConfig(cfg: RawConfig): LaunchpadTerms {
+	return {
+		raiseTargetVara: BigInt(cfg.raise_target_vara),
+		graduationFeeVara: BigInt(cfg.graduation_fee_vara),
+		pairCreationFeeVara: BigInt(cfg.pair_creation_fee_vara),
+		feeBps: Number(cfg.fee_bps),
+		creatorFeeBps: Number(cfg.creator_fee_bps),
+		graduationCreatorShareBps: Number(cfg.graduation_creator_share_bps),
+		minTradeVara: BigInt(cfg.min_trade_vara),
+		totalSupply: BigInt(cfg.total_supply),
+		curveSupply: BigInt(cfg.curve_supply),
+		decimals: Number(cfg.token_decimals),
+		graduationTimeoutBlocks: Number(cfg.graduation_timeout_blocks),
+		treasury: String(cfg.addrs.treasury).toLowerCase(),
+	}
+}
+
+/** `part / whole` in basis points, rounded to the nearest; 0 when `whole` is 0. */
+export const shareBps = (part: bigint, whole: bigint): number =>
+	whole > ZERO ? Number((part * BPS * BigInt(2) + whole) / (whole * BigInt(2))) : 0
+
+/** "16.67 %", "1 %", "0.5 %": basis points as a percentage, at most two decimals, no trailing zeros. */
+export const formatBps = (bps: number): string => `${(bps / 100).toFixed(2).replace(/\.?0+$/, '')} %`
+
+/** How a raise is split once the curve sells out. All shares are of the gross raise. */
+export type RaiseSplit = {
+	/** Trading fees paid on the way up (creator plus protocol). */
+	tradeFeeBps: number
+	/** The graduation fee: kept out of the pool, split between creator and protocol treasury. */
+	graduationFeeBps: number
+	/** Share of the graduation fee paid to the creator. */
+	graduationCreatorShareBps: number
+	/** What reaches the RivrDEX pool (before the pair creation fee, which RivrDEX keeps). */
+	poolBps: number
+}
+
+/** Split of the gross raise under the launchpad's current config (what a new launch would get). */
+export function raiseSplit(t: Pick<LaunchpadTerms, 'raiseTargetVara' | 'graduationFeeVara' | 'feeBps' | 'graduationCreatorShareBps'>): RaiseSplit {
+	const graduationFeeBps = shareBps(t.graduationFeeVara, t.raiseTargetVara)
+	return {
+		tradeFeeBps: t.feeBps,
+		graduationFeeBps,
+		graduationCreatorShareBps: t.graduationCreatorShareBps,
+		poolBps: Math.max(0, 10_000 - t.feeBps - graduationFeeBps),
+	}
+}
+
+/** The terms a launch froze at creation (fields of the on-chain `Launch`). */
+export type FrozenLaunchTerms = {
+	fee_bps: Num
+	creator_fee_bps: Num
+	graduation_creator_share_bps: Num
+	graduation_fee: Num
+	pool_vara: Num
+	graduation_timeout_blocks: Num
+}
+
+/**
+ * Split of a live launch's raise from its own frozen terms. The launch stores the pool target
+ * and the graduation fee; their sum is the raise net of trading fees, so the gross raise is
+ * `net / (1 - fee)`, rounded up like the contract's `gross_for_net`.
+ */
+export function launchRaiseSplit(l: FrozenLaunchTerms): RaiseSplit & { raiseTargetVara: bigint; graduationFeeVara: bigint } {
+	const feeBps = Number(l.fee_bps)
+	const graduationFeeVara = BigInt(l.graduation_fee)
+	const net = BigInt(l.pool_vara) + graduationFeeVara
+	const keep = BPS - BigInt(feeBps)
+	const raiseTargetVara = keep > ZERO ? (net * BPS + keep - BigInt(1)) / keep : net
+	return {
+		...raiseSplit({ raiseTargetVara, graduationFeeVara, feeBps, graduationCreatorShareBps: Number(l.graduation_creator_share_bps) }),
+		raiseTargetVara,
+		graduationFeeVara,
+	}
+}
+
+/** Fields of the current config that a new launch freezes; a change between review and signing aborts the launch. */
+export const termsKey = (t: LaunchpadTerms) =>
+	[
+		t.raiseTargetVara,
+		t.graduationFeeVara,
+		t.pairCreationFeeVara,
+		t.feeBps,
+		t.creatorFeeBps,
+		t.graduationCreatorShareBps,
+		t.totalSupply,
+		t.curveSupply,
+		t.decimals,
+		t.graduationTimeoutBlocks,
+		t.treasury,
+	].join('|')
+
+/** Differences between the terms a user reviewed and the ones a launch actually froze. */
+export function frozenTermsMismatch(reviewed: LaunchpadTerms, launch: FrozenLaunchTerms): string[] {
+	const out: string[] = []
+	if (Number(launch.fee_bps) !== reviewed.feeBps) out.push(`trade fee ${formatBps(Number(launch.fee_bps))}`)
+	if (Number(launch.creator_fee_bps) !== reviewed.creatorFeeBps)
+		out.push(`creator fee ${formatBps(Number(launch.creator_fee_bps))}`)
+	if (BigInt(launch.graduation_fee) !== reviewed.graduationFeeVara) out.push('graduation fee')
+	if (Number(launch.graduation_creator_share_bps) !== reviewed.graduationCreatorShareBps)
+		out.push(`creator share of the graduation fee ${formatBps(Number(launch.graduation_creator_share_bps))}`)
+	if (Number(launch.graduation_timeout_blocks) !== reviewed.graduationTimeoutBlocks) out.push('graduation timeout')
+	return out
+}

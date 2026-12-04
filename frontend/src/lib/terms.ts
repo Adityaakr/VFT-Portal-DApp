@@ -1,0 +1,64 @@
+/**
+ * The curve launch terms. The /terms page renders exactly these sections, and a launch records
+ * the SHA-256 of `termsText()` on chain as `terms_hash` (audit P4C-15: it used to hash only the
+ * version label, so the hash said nothing about what the creator accepted). Any change to the
+ * text changes the hash; bump the version with it.
+ */
+import { ADMIN_POWERS, DEFAULT_SPLIT, POOL_RISK, WVARA_RISK, graduationFeeText } from './curve/disclosures'
+import { formatBps } from './curve/terms'
+
+export const TERMS_VERSION = 'tokenator-curve-terms-v2'
+
+export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] = [
+	[
+		'What Tokenator is',
+		[
+			'Tokenator is an interface to smart contracts on Vara Network. It lets you create tokens and trade them on a bonding curve. The contracts are open source and anyone can call them without this website.',
+			`Trades settle in the Curve Launch contract. ${ADMIN_POWERS}`,
+		],
+	],
+	[
+		'Curve launches',
+		[
+			'A curve token has a fixed supply. With the default settings it is 1,000,000,000 tokens: 800,000,000 are sold on the bonding curve and 200,000,000 are reserved for the RivrDEX pool. The launch screen shows the figures that will apply before you sign.',
+			`Each curve trade pays a fee on the VARA side, ${formatBps(DEFAULT_SPLIT.tradeFeeBps)} with the default settings: half to the token creator and half to the protocol treasury.`,
+			`When the curve sells out, anyone can trigger graduation. The contract keeps a graduation fee out of the pool: with the default settings ${graduationFeeText(DEFAULT_SPLIT)}. It adds the rest of the VARA the curve raised (about ${formatBps(DEFAULT_SPLIT.poolBps)} of the raise) and the reserved tokens to a RivrDEX pool at the curve’s final price, sends the LP tokens to a burn address and gives up every mint, burn and admin role on the token. Each launch keeps the fee terms it was created with; its token page shows them.`,
+			POOL_RISK,
+			WVARA_RISK,
+			'If graduation keeps failing before any liquidity reaches the pool, anyone can unwind it once the launch’s graduation timeout has passed, and holders can then redeem their tokens for the VARA the curve holds. Buying stays closed after an unwind.',
+		],
+	],
+	[
+		'Your responsibilities as a creator',
+		[
+			'You confirm you have the right to use the name, symbol and image of your token and that it does not impersonate a person, project or brand.',
+			'You are responsible for how you describe and promote your token. Tokenator does not endorse any token.',
+			'Your acceptance of these terms is recorded on chain with your launch as the SHA-256 hash of this text, shown at the bottom of this page.',
+		],
+	],
+	[
+		'Risks',
+		[
+			'Token prices can fall to zero. Most curve tokens never sell out. Smart contracts can contain bugs. Only use VARA you can afford to lose.',
+			'Removing a token from this interface does not remove it from the chain.',
+		],
+	],
+	[
+		'Reporting',
+		[
+			'To report a token that impersonates someone or uses content you own, contact the Tokenator team with the token address. We may stop showing it in this interface.',
+		],
+	],
+]
+
+/** The canonical text a launch's `terms_hash` commits to: version line, then each section. */
+export const termsText = () =>
+	[TERMS_VERSION, ...TERMS_SECTIONS.map(([title, paras]) => [title, ...paras].join('\n'))].join('\n\n')
+
+/** SHA-256 of `text` (default: the current terms) as the 32 bytes `Launch` takes. */
+export async function termsHash(text: string = termsText()): Promise<number[]> {
+	const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+	return Array.from(new Uint8Array(digest))
+}
+
+export const toHex = (bytes: number[]) => `0x${bytes.map((b) => b.toString(16).padStart(2, '0')).join('')}`

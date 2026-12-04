@@ -10,7 +10,8 @@ import { CURVE, CURVE_ENABLED, LAUNCHPAD } from '@/lib/consts'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeReceipt } from './launchpad'
 import { SailsProgram as VftProgram } from './meme-ft'
-import { termsHash } from '@/lib/curve'
+import { termsHash } from '@/lib/terms'
+import { parseLaunchpadConfig } from '@/lib/curve/terms'
 
 type RawSigner = {
 	signRaw?: (raw: { address: string; data: string; type: 'bytes' }) => Promise<{ signature: string }>
@@ -182,14 +183,7 @@ export const useRaiseTarget = () => {
 		queryFn: async () => {
 			const cfg = await program!.launchpad.config().withAddress(ZERO_ADDRESS).call()
 			return {
-				raiseTargetVara: BigInt(cfg.raise_target_vara),
-				feeBps: Number(cfg.fee_bps),
-				creatorFeeBps: Number(cfg.creator_fee_bps),
-				minTradeVara: BigInt(cfg.min_trade_vara),
-				totalSupply: BigInt(cfg.total_supply),
-				curveSupply: BigInt(cfg.curve_supply),
-				decimals: Number(cfg.token_decimals),
-				graduationTimeoutBlocks: Number(cfg.graduation_timeout_blocks),
+				...parseLaunchpadConfig(cfg),
 				headBlock: (await program!.api.rpc.chain.getHeader()).number.toNumber(),
 			}
 		},
@@ -233,7 +227,7 @@ export const useLaunchpad = () => {
 			notify?: (message: string) => void
 		): Promise<LaunchResult> => {
 			const { account, program } = requireAccount()
-			const hash = await termsHash(LAUNCHPAD.TERMS_VERSION)
+			const hash = await termsHash()
 			const send = (voucher?: HexString) =>
 				run(program.launchpad.launch(meta, hash, minTokensOut), account, { value: firstBuy, voucher })
 

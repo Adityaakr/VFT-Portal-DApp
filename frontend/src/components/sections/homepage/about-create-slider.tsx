@@ -194,15 +194,16 @@ const dataImages: [StaticImageData[], ReactNode][] = [
 	[
 		[Slide2, Slide2x2, Slide2Webp, Slide2x2Webp],
 		CURVE_ENABLED
-			? 'People buy and sell on a bonding curve: every buy moves the price up a little. 1 % of each trade is a fee, half of it to you as the creator.'
+			? 'People buy and sell on a bonding curve: every buy moves the price up a little. Each trade pays a fee (1 % by default), half of it to you as the creator.'
 			: 'Set your ticker symbol, initial supply, and decimal precision. These parameters are baked into your smart contract - choose what works for your use case.',
 	],
 	[
 		[Slide3, Slide3x2, Slide3Webp, Slide3x2Webp],
 		CURVE_ENABLED ? (
 			<>
-				When the curve sells out, the VARA it raised (minus fees) and 20 % of the supply go
-				into a RivrDEX pool. The LP tokens are burned and every token role is renounced.
+				When the curve sells out, most of the VARA it raised and 20 % of the supply go into a
+				RivrDEX pool; a graduation fee (16.67 % of the raise by default) is kept out, half of it for
+				you. Every token role is given up. RivrDEX&apos;s admin can still move pool liquidity.
 			</>
 		) : (
 			<>

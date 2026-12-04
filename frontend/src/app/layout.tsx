@@ -41,7 +41,7 @@ export const metadata: Metadata = {
 	},
 	description:
 		CURVE_ENABLED
-			? 'Launch a token on Vara on a bonding curve. When the curve sells out it graduates to RivrDEX with the LP tokens burned.'
+			? 'Launch a token on Vara on a bonding curve. When the curve sells out it lists on RivrDEX.'
 			: 'Deploy a VFT smart contract to Vara Network in minutes. No code. Yours forever. After launch, list your token on RivrDEX - the native DEX on Vara Network.',
 }
 

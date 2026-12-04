@@ -46,7 +46,6 @@ export const LAUNCHPAD = {
 		'https://app.rivrdex.io',
 	),
 	/** Version string hashed into `terms_hash` on every launch. Bump when the terms change. */
-	TERMS_VERSION: 'tokenator-curve-terms-v1',
 }
 
 /** Cloudflare Turnstile site key for image uploads. Empty means the widget is never loaded. */

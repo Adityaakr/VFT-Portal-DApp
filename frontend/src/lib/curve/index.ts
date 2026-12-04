@@ -132,9 +132,3 @@ export const isUnwindableNow = (launch: Launch, headBlock?: number) => {
 	if (launch.failed_since === null || launch.failed_since === undefined) return false
 	return headBlock >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
 }
-
-export async function termsHash(version: string): Promise<number[]> {
-	const bytes = new TextEncoder().encode(version)
-	const digest = await crypto.subtle.digest('SHA-256', bytes)
-	return Array.from(new Uint8Array(digest))
-}

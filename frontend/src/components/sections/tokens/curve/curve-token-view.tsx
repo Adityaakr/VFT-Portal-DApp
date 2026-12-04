@@ -19,6 +19,8 @@ import {
 	type TokenTrade,
 } from '@/lib/curve/market'
 import type { Launch } from '@/lib/sails/launchpad'
+import { ADMIN_POWERS, POOL_RISK, WVARA_RISK } from '@/lib/curve/disclosures'
+import { formatBps, launchRaiseSplit } from '@/lib/curve/terms'
 import {
 	describeError,
 	useLaunchInfo,
@@ -368,6 +370,9 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 	const { data: cfg } = useRaiseTarget()
 	const alert = useAlert()
 	const tokens = (units: bigint) => formatTokens(units, 0, cfg?.decimals)
+	const split = launchRaiseSplit(launch)
+	const feeBps = Number(launch.fee_bps)
+	const creatorFeeBps = Number(launch.creator_fee_bps)
 	const rows: [string, React.ReactNode][] = [
 		[
 			'Token address',
@@ -381,24 +386,37 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 				<AddressAvatar address={launch.creator as string} size={16} /> {prettyWord(launch.creator as string, 6)}
 			</span>,
 		],
+		[
+			'Launchpad',
+			<button
+				key="lp"
+				type="button"
+				className="flex items-center gap-2"
+				onClick={() => copyToClipboard({ value: LAUNCHPAD.ADDRESS, alert })}
+			>
+				{prettyWord(LAUNCHPAD.ADDRESS, 6)} <Sprite name="copy" color="#B4FF69" className="size-3" />
+			</button>,
+		],
 		['Total supply', `${tokens(big(launch.curve_supply) + big(launch.pool_tokens))} ${meta.symbol}`],
 		['Sold on the curve', `${tokens(big(launch.curve_supply))} ${meta.symbol}`],
 		['Reserved for the RivrDEX pool', `${tokens(big(launch.pool_tokens))} ${meta.symbol}`],
+		// The terms this launch froze at creation, not the launchpad's current config (P4C-14).
 		[
 			'Trade fee',
-			cfg
-				? `${cfg.feeBps / 100}% (${cfg.creatorFeeBps / 100}% to the creator, ${(cfg.feeBps - cfg.creatorFeeBps) / 100}% to the platform)`
-				: '—',
+			`${formatBps(feeBps)} (${formatBps(creatorFeeBps)} to the creator, ${formatBps(feeBps - creatorFeeBps)} to the protocol treasury)`,
 		],
-		...(Number(launch.graduation_creator_share_bps) > 0
-			? ([
-					[
-						'Graduation fee',
-						`${formatVara(big(launch.graduation_fee), 2)} VARA, ${Number(launch.graduation_creator_share_bps) / 100}% of it claimable by the creator`,
-					],
-				] as [string, React.ReactNode][])
-			: []),
-		['Minting', 'Fixed supply. Mint, burn and admin roles are renounced at graduation.'],
+		[
+			'Graduation fee',
+			`${formatVara(split.graduationFeeVara, 0)} VARA, ${formatBps(split.graduationFeeBps)} of the raise. After RivrDEX’s pair creation fee, ${formatBps(split.graduationCreatorShareBps)} of it to the creator`,
+		],
+		['Goes into the RivrDEX pool', `${formatVara(big(launch.pool_vara), 0)} VARA, ${formatBps(split.poolBps)} of the raise`],
+		['Graduation timeout', `${Number(launch.graduation_timeout_blocks).toLocaleString('en-US')} blocks`],
+		[
+			'Token roles',
+			launch.roles_renounced
+				? 'Given up: nobody can mint, burn or administer the token.'
+				: 'Held by the launchpad until graduation, then given up.',
+		],
 		[
 			'Transfers',
 			isTransferLocked(launch)
@@ -417,10 +435,15 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 					</div>
 				))}
 			</div>
-			<p className="text-[12px] leading-relaxed text-[#FDFDFD]/55">
-				When every curve token is sold, the VARA raised (minus fees) and the reserved tokens are added to a RivrDEX pool at
-				the curve&apos;s final price, and the LP tokens are burned so the liquidity cannot be pulled.
-			</p>
+			<div className="flex flex-col gap-2 text-[12px] leading-relaxed text-[#FDFDFD]/55">
+				<p>
+					When every curve token is sold, the graduation fee is kept out and the rest of the VARA raised and the reserved
+					tokens are added to a RivrDEX pool at the curve&apos;s final price.
+				</p>
+				<p>{POOL_RISK}</p>
+				<p>{WVARA_RISK}</p>
+				<p>{ADMIN_POWERS}</p>
+			</div>
 		</div>
 	)
 }

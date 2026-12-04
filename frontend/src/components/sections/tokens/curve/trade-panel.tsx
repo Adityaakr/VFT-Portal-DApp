@@ -382,7 +382,8 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				</p>
 			)}
 			<p className="text-center text-[11px] text-[#FDFDFD]/60">
-				Trades settle in an open-source smart contract. Its admin cannot withdraw the VARA held by the curve.
+				Trades settle in an open-source smart contract. Its admin can pause buys and change terms for future launches;
+				see the About tab for what it and RivrDEX&apos;s admin can do.
 			</p>
 			<WalletModal onClose={() => setWalletOpen(false)} open={walletOpen} setOpen={setWalletOpen} />
 		</aside>

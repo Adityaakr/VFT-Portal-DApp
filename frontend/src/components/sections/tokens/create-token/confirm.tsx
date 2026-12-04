@@ -16,6 +16,8 @@ import { Input } from '@/components/ui/input'
 import { describeError, useLaunchpad, vouchersEnabled } from '@/lib/sails/use-launchpad'
 import { formatTokens, formatVara, parseVara } from '@/lib/curve'
 import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
+import { POOL_RISK, raiseSplitText } from '@/lib/curve/disclosures'
+import { formatBps, raiseSplit } from '@/lib/curve/terms'
 import Link from 'next/link'
 
 // The literal env check lets the bundler drop the widget (and Cloudflare's script) from builds
@@ -154,7 +156,6 @@ export const ConfirmCreate = ({ data }: Props) => {
 		!isPending &&
 		(!Turnstile || !!turnstileToken || uploaded?.file === data?.image) &&
 		(!curve || (acceptTerms && !firstBuyError && canWrite && !!curveConfig))
-	const pct = (bps: number) => (bps / 100).toFixed(1).replace(/\.0$/, '')
 
 	return (
 		<div className="flex flex-col items-center gap-3 overflow-hidden">
@@ -298,18 +299,31 @@ export const ConfirmCreate = ({ data }: Props) => {
 												/>
 											)}
 											<InfoRow
-												label={curveConfig ? `Trade fee ${pct(curveConfig.feeBps)} %` : 'Trade fee'}
+												label={curveConfig ? `Trade fee ${formatBps(curveConfig.feeBps)}` : 'Trade fee'}
 												value={
 													curveConfig
-														? `${pct(curveConfig.creatorFeeBps)} % you / ${pct(curveConfig.feeBps - curveConfig.creatorFeeBps)} % protocol`
+														? `${formatBps(curveConfig.creatorFeeBps)} you / ${formatBps(curveConfig.feeBps - curveConfig.creatorFeeBps)} protocol`
+														: 'Loading…'
+												}
+											/>
+											<InfoRow
+												label={
+													curveConfig
+														? `Graduation fee ${formatBps(raiseSplit(curveConfig).graduationFeeBps)} of the raise`
+														: 'Graduation fee'
+												}
+												value={
+													curveConfig
+														? `${formatVara(curveConfig.graduationFeeVara, 0)} VARA · after RivrDEX’s ${formatVara(curveConfig.pairCreationFeeVara, 0)} VARA pair fee, ${formatBps(curveConfig.graduationCreatorShareBps)} of it to you`
 														: 'Loading…'
 												}
 											/>
 											<InfoRow
 												label="Lists on RivrDEX"
-												value="when the curve sells out · the VARA raised, minus fees and a small listing fee, goes into the pool with 20 % of the supply · LP tokens are burned"
+												value={curveConfig ? `when the curve sells out · ${raiseSplitText(raiseSplit(curveConfig))}` : 'Loading…'}
 											/>
-											<InfoRow label="Roles" value="no mint, burn or admin keys after graduation" />
+											<InfoRow label="Token roles" value="held by the launchpad until graduation, then given up" />
+											<p className="p-3 text-[11px] leading-relaxed text-[#FDFDFD]/60">{POOL_RISK}</p>
 										</div>
 										<Input
 											label="First buy (optional)"

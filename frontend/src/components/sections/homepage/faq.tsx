@@ -8,6 +8,8 @@ import {
 } from '@/components/ui/accordion'
 import { Sprite } from '@/components/ui/sprite'
 import { CURVE_ENABLED } from '@/lib/consts'
+import { ADMIN_POWERS, DEFAULT_SPLIT, POOL_RISK, WVARA_RISK, graduationFeeText } from '@/lib/curve/disclosures'
+import { formatBps } from '@/lib/curve/terms'
 
 type Props = {
 	className?: string
@@ -68,9 +70,9 @@ const CURVE_QA = [
 					A Curve Launch puts your token on a bonding curve instead of asking you
 					for liquidity up front. Anyone can buy and sell against the curve, and
 					each buy moves the price up a little. Trades settle in an open-source
-					smart contract. Its admin can pause new buys but cannot withdraw the VARA
-					people pay in.
+					smart contract.
 				</p>
+				<p>{ADMIN_POWERS}</p>
 			</>
 		),
 	},
@@ -79,13 +81,18 @@ const CURVE_QA = [
 		answer: (
 			<>
 				<p>
-					When 800,000,000 tokens have been sold on the curve, anyone can trigger
-					graduation (our keeper does it automatically). The launchpad opens a
-					RivrDEX pool with the VARA the curve raised, minus trading fees and a
-					small listing fee, and the remaining 200,000,000 tokens. The LP
-					tokens are burned and every mint, burn and admin role on the token is
-					renounced. From then on the token trades on RivrDEX.
+					When every curve token has been sold (800,000,000 with the default
+					settings), anyone can trigger graduation (our keeper does it
+					automatically). The launchpad keeps a graduation fee out of the pool:
+					with the default settings {graduationFeeText(DEFAULT_SPLIT)}. It opens a
+					RivrDEX pool with the rest of the VARA the curve raised (about{' '}
+					{formatBps(DEFAULT_SPLIT.poolBps)} of the raise) and the reserved tokens,
+					and gives up every mint, burn and admin role on the token. From then on
+					the token trades on RivrDEX. Each token page shows the exact terms of
+					that launch.
 				</p>
+				<p>{POOL_RISK}</p>
+				<p>{WVARA_RISK}</p>
 			</>
 		),
 	},
@@ -94,10 +101,12 @@ const CURVE_QA = [
 		answer: (
 			<>
 				<p>
-					Each curve trade pays a 1 % fee on the VARA side: 0.5 % to the token&apos;s
-					creator and 0.5 % to the protocol treasury. Creators claim their share
-					from the token page. After graduation, trading fees are RivrDEX&apos;s pool
-					fees.
+					Each curve trade pays a fee on the VARA side, {formatBps(DEFAULT_SPLIT.tradeFeeBps)}{' '}
+					with the default settings: half to the token&apos;s creator and half to the
+					protocol treasury. A launch keeps the fees it was created with; the token
+					page shows them. Creators claim their share, and their part of the
+					graduation fee, from the token page. After graduation, trading fees are
+					RivrDEX&apos;s pool fees.
 				</p>
 			</>
 		),
@@ -230,7 +239,7 @@ const QA = [
 			<>
 				<p>
 					{CURVE_ENABLED
-						? 'Your token contract follows the VFT standard on Vara Network. For Classic tokens the platform holds no admin keys; for curve tokens the launchpad contract holds them until graduation and then renounces mint, burn and admin for good.'
+						? 'Your token contract follows the VFT standard on Vara Network. For Classic tokens the platform holds no admin keys, and you as the creator keep the power to mint up to the max supply, burn any holder’s balance, change the token’s details and shut the token down; tell your holders what you will do with these powers. For curve tokens the launchpad contract holds the roles until graduation and then gives up mint, burn and admin for good (this does not lock the RivrDEX pool; see the curve FAQ).'
 						: 'Your token contract follows the VFT standard on Vara Network, and the platform holds no admin keys.'}{' '}
 					For broader security:
 					communicate transparently with your community, use secure distribution
@@ -258,8 +267,8 @@ const QA = [
 			<>
 				<p>
 					{CURVE_ENABLED
-						? 'A Classic VFT costs only network gas. Curve launches can be gas-sponsored (one per wallet per day) when sponsorship is available. Either way, keep a small amount of VARA in your wallet for later transactions.'
-						: 'Launching a token costs only network gas. You need a small amount of VARA in your wallet to cover fees for deployment, minting, and transfers.'}
+						? 'A Classic VFT costs 1 VARA, paid to the token factory with the creation message, plus network gas. A curve launch costs only network gas, and can be gas-sponsored (one per wallet per day) when sponsorship is available. Either way, keep a small amount of VARA in your wallet for later transactions.'
+						: 'Creating a token costs 1 VARA, paid to the token factory with the creation message, plus network gas. Keep a small amount of VARA in your wallet to cover fees for minting and transfers.'}
 				</p>
 				<p>
 					Note: the{' '}
