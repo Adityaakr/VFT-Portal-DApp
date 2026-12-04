@@ -8,11 +8,14 @@ import { Keyring } from '@polkadot/keyring'
 import { stringToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util'
 import { cryptoWaitReady } from '@polkadot/util-crypto'
 import { ReplayGuard, sponsorMessage, verifySponsorSignature } from '../src/auth.ts'
-import { isDevChain, isDevSeed, loadConfig } from '../src/config.ts'
+import { VARA_MAINNET_GENESIS, isDevChain, isDevSeed, loadConfig, seedProblem } from '../src/config.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile, clientIp, ipBucket, normaliseAddress } from '../src/rate-limit.ts'
 import { Backoff, decide, isSettled, withTimeout } from '../src/keeper.ts'
 
 const HOUR = 3600_000
+// Public BIP-39 test vectors: valid checksums, never funded.
+const ISSUER_WORDS = 'legal winner thank year wave sausage worth useful legal winner thank yellow'
+const KEEPER_WORDS = 'letter advice cage absurd amount doctor acoustic avoid letter advice cage above'
 
 test('limiter allows one voucher per address per window', () => {
 	let now = 1_000_000
@@ -299,14 +302,16 @@ test('ipv6 is bucketed by /56, ipv4 by address (M-20)', () => {
 test('voucher defaults are short and small (M-20, V2-04)', () => {
 	const cfg = loadConfig({
 		LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`,
-		ISSUER_SEED: 'issuer words',
-		KEEPER_SEED: 'keeper words',
+		ISSUER_SEED: ISSUER_WORDS,
+		KEEPER_SEED: KEEPER_WORDS,
 	})
 	assert.equal(cfg.durationBlocks, 100, 'about five minutes')
 	assert.equal(cfg.globalPerHour, 30)
 	assert.equal(cfg.dailyBudgetPlanck, 700n * 10n ** 12n)
 	assert.equal(cfg.maxVoucherPlanck, 20n * 10n ** 12n)
-	assert.throws(() => loadConfig({ LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`, ISSUER_SEED: 'a', KEEPER_SEED: 'b', VOUCHER_DURATION_BLOCKS: '28800' }))
+	assert.throws(() =>
+		loadConfig({ LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`, ISSUER_SEED: ISSUER_WORDS, KEEPER_SEED: KEEPER_WORDS, VOUCHER_DURATION_BLOCKS: '28800' })
+	)
 })
 
 test('the limiter map is capped and peeking does not record', () => {
@@ -400,8 +405,8 @@ test('a corrupt state file disables issuing instead of crashing or resetting', (
 test('config fails closed', () => {
 	const good = {
 		LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`,
-		ISSUER_SEED: 'issuer words',
-		KEEPER_SEED: 'keeper words',
+		ISSUER_SEED: ISSUER_WORDS,
+		KEEPER_SEED: KEEPER_WORDS,
 	}
 	const cfg = loadConfig(good)
 	assert.equal(cfg.proxyHops, 0)
@@ -417,6 +422,12 @@ test('config fails closed', () => {
 		{ LAUNCHPAD_ADDRESS: '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY' },
 		{ ISSUER_SEED: '' },
 		{ KEEPER_SEED: ' ' },
+		// Short strings would be padded into a guessable raw seed (P4A-10).
+		{ ISSUER_SEED: 'changeme' },
+		{ KEEPER_SEED: 'TODO' },
+		{ ISSUER_SEED: 'x'.repeat(32) },
+		{ ISSUER_SEED: 'legal winner thank year wave sausage worth useful legal winner thank thank' },
+		{ KEEPER_SEED: `0x${'ab'.repeat(31)}` },
 		{ LAUNCH_GAS: 'abc' },
 		{ LAUNCH_GAS: '1e12' },
 		{ LAUNCH_GAS: '999999999999999' },
@@ -447,12 +458,22 @@ test('dev seeds are recognised and allowed only on dev chains', () => {
 	assert.equal(isDevSeed('//Bob//stash'), true)
 	assert.equal(isDevSeed('bottom drive obey lake curtain smoke basket hold race lonely fit walk//Alice'), true)
 	assert.equal(isDevSeed('legal winner thank year wave sausage worth useful legal winner thank yellow'), false)
-	assert.equal(isDevChain('Development', 'wss://example.org'), true)
-	assert.equal(isDevChain('Vara Local Testnet', 'wss://example.org'), true)
-	assert.equal(isDevChain('Vara Network', 'ws://127.0.0.1:9944'), true)
-	assert.equal(isDevChain('Vara Network', 'ws://localhost:9944'), true)
-	assert.equal(isDevChain('Vara Network', 'ws://[::1]:9944'), true)
-	assert.equal(isDevChain('Vara Network', 'wss://rpc.vara.network'), false)
-	assert.equal(isDevChain('Vara Network Testnet', 'wss://testnet.vara.network'), false)
-	assert.equal(isDevChain('Vara Network', 'wss://localhost.evil.example'), false)
+	// Decided by the chain's own type and genesis, not by the node's address (P4A-10).
+	const devGenesis = `0x${'12'.repeat(32)}`
+	assert.equal(isDevChain('Development', devGenesis), true)
+	assert.equal(isDevChain('Local', devGenesis), true)
+	assert.equal(isDevChain('Live', devGenesis), false, 'a public network')
+	assert.equal(isDevChain('Custom', devGenesis), false)
+	assert.equal(isDevChain('Development', VARA_MAINNET_GENESIS), false, 'mainnet never counts as dev')
+	assert.equal(isDevChain('Development', VARA_MAINNET_GENESIS.toUpperCase().replace('0X', '0x')), false)
+})
+
+test('hot-wallet seeds must be real mnemonics or 32-byte hex (P4A-10)', () => {
+	assert.equal(seedProblem(ISSUER_WORDS), undefined)
+	assert.equal(seedProblem(`${ISSUER_WORDS}//keeper`), undefined, 'with a derivation path')
+	assert.equal(seedProblem(`0x${'ab'.repeat(32)}`), undefined)
+	assert.equal(seedProblem('//Alice'), undefined, 'dev seeds pass here; the chain check refuses them off dev chains')
+	for (const weak of ['changeme', 'TODO', 'a'.repeat(32), 'correct horse battery staple', `0x${'ab'.repeat(16)}`]) {
+		assert.match(seedProblem(weak) ?? '', /mnemonic/, weak)
+	}
 })

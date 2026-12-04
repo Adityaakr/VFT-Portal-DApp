@@ -39,8 +39,9 @@ async function main() {
 	const chain = (await read(api.rpc.system.chain(), 'chain name')).toString()
 	// Part of the text every sponsorship request signs; published in /health for the frontend.
 	const genesis = api.genesisHash.toHex()
-	if ((isDevSeed(cfg.issuerSeed) || isDevSeed(cfg.keeperSeed)) && !isDevChain(chain, cfg.node)) {
-		throw new Error(`ISSUER_SEED / KEEPER_SEED is a public dev seed; refusing to use it on "${chain}"`)
+	const chainType = (await read(api.rpc.system.chainType(), 'chain type')).type
+	if ((isDevSeed(cfg.issuerSeed) || isDevSeed(cfg.keeperSeed)) && !isDevChain(chainType, genesis)) {
+		throw new Error(`ISSUER_SEED / KEEPER_SEED is a public dev seed; refusing to use it on "${chain}" (${chainType}, genesis ${genesis})`)
 	}
 	const issuer = await GearKeyring.fromSuri(cfg.issuerSeed)
 	const keeperSigner = await GearKeyring.fromSuri(cfg.keeperSeed)

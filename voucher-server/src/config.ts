@@ -1,4 +1,5 @@
 import { DEV_PHRASE } from '@polkadot/keyring'
+import { mnemonicValidate } from '@polkadot/util-crypto'
 import type { HexString } from '@gear-js/api'
 
 const PLANCK_PER_VARA = 10n ** 12n
@@ -43,6 +44,28 @@ function proxyHops(env: Env): number {
 	return num(env, 'TRUST_PROXY_HOPS', legacy === 'true' ? '1' : '0', 0, 10)
 }
 
+/**
+ * Why `seed` cannot be a hot wallet's secret, or undefined when it can. Accepted: a BIP-39
+ * mnemonic of 12 to 24 words with a valid checksum (optionally followed by a `//derivation`),
+ * 0x + 64 hex characters (a raw 32-byte seed), or a public dev seed, which the service accepts
+ * only on a dev chain. Anything else (`changeme`, `TODO`, a short password) would be padded into
+ * a raw seed anyone can guess (P4A-10).
+ */
+export function seedProblem(seed: string): string | undefined {
+	if (isDevSeed(seed) || /^0x[0-9a-fA-F]{64}$/.test(seed)) return undefined
+	const slash = seed.indexOf('/')
+	const words = (slash === -1 ? seed : seed.slice(0, slash)).trim().split(/\s+/)
+	if ([12, 15, 18, 21, 24].includes(words.length) && mnemonicValidate(words.join(' '))) return undefined
+	return 'must be a 12 to 24 word BIP-39 mnemonic (optionally with a //derivation) or 0x + 64 hex characters'
+}
+
+function seed(env: Env, key: string): string {
+	const v = str(env, key)
+	const problem = seedProblem(v)
+	if (problem) throw new Error(`${key} ${problem}`)
+	return v
+}
+
 /** Every setting, validated. Throws on the first bad value so the service never starts on a guess. */
 export function loadConfig(env: Env) {
 	const launchpad = str(env, 'LAUNCHPAD_ADDRESS')
@@ -50,8 +73,8 @@ export function loadConfig(env: Env) {
 	return {
 		node: str(env, 'NODE_ADDRESS', 'ws://127.0.0.1:9944'),
 		launchpad: launchpad as HexString,
-		issuerSeed: str(env, 'ISSUER_SEED'),
-		keeperSeed: str(env, 'KEEPER_SEED'),
+		issuerSeed: seed(env, 'ISSUER_SEED'),
+		keeperSeed: seed(env, 'KEEPER_SEED'),
 		// Gas a sponsored Launch may use; the voucher is sized from the chain's own gas price.
 		// Gear vouchers can be limited to programs, never to one method: a voucher pays for any
 		// launchpad message until it is spent or expires, so its size and lifetime are the only
@@ -93,8 +116,15 @@ export function isDevSeed(seed: string): boolean {
 	return seed.startsWith('//') || seed.startsWith(DEV_PHRASE)
 }
 
-/** A throwaway chain, where dev seeds are the normal way to run. */
-export function isDevChain(chain: string, node: string): boolean {
-	const host = URL.canParse(node) ? new URL(node).hostname : ''
-	return chain === 'Development' || chain.includes('Local') || ['localhost', '127.0.0.1', '[::1]'].includes(host)
+/** Genesis hash of Vara mainnet: never a dev chain, whatever its node reports. */
+export const VARA_MAINNET_GENESIS = '0xfe1b4c55fd4d668101126434206571a7838a8b6b93a6d1b95d607e78e6c53763'
+
+/**
+ * A throwaway chain, where dev seeds are the normal way to run. Decided by what the chain says
+ * about itself (`system_chainType`: `gear --dev` is Development, a local testnet is Local, a
+ * public network is Live) and by its genesis hash, never by how the node is reached: a mainnet
+ * node on localhost or behind a tunnel is still mainnet (P4A-10).
+ */
+export function isDevChain(chainType: string, genesis: string): boolean {
+	return (chainType === 'Development' || chainType === 'Local') && genesis.toLowerCase() !== VARA_MAINNET_GENESIS
 }
