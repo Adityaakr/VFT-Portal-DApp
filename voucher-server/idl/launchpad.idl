@@ -143,6 +143,10 @@ type Launch = struct {
   /// Block after which `lock` is ignored: its holder can no longer be waiting on any reply, so
   /// it trapped or ran out of gas after an await and anyone may resume.
   lock_expires_at: u32,
+  /// Message that holds `lock`. Only that message releases it or applies a step's result, so a
+  /// continuation that resumes after its lock expired and was taken over cannot undo the new
+  /// holder's work (audit 2026-12-03, M-01).
+  lock_owner: opt message_id,
   pair: actor_id,
   pair_created_by_us: bool,
   wvara_is_token0: bool,
@@ -152,6 +156,10 @@ type Launch = struct {
   /// deposit can lower the first and raise the second at once, so a resume after a lost reply
   /// tells from them whether it landed; reserves are moved by anyone and are not trusted.
   pre_add_balances: opt struct { u256, u256 },
+  /// Block our last `AddLiquidity` was sent. A resume that finds the pool's wVARA missing waits
+  /// `PAIR_SETTLE_BLOCKS` from here for the pair to finish (refund or mint) before it concludes
+  /// that the pair kept it.
+  deposit_sent_at: u32,
   lp_burned: u256,
   roles_renounced: bool,
   created_at: u32,
@@ -177,6 +185,11 @@ type LaunchState = enum {
   Graduated,
   Failed,
   Aborted,
+  /// The pair took the pool's wVARA without minting liquidity and kept it (a pair handler that
+  /// timed out mid-deposit). The pool is no longer counted as held; after the graduation
+  /// timeout `Unwind` takes back whatever RivrDEX returned and opens the exit (audit 2026-12-03,
+  /// H-02).
+  Stuck,
 };
 
 /// A trade whose VFT transfer is in flight. The curve state has already been moved; the

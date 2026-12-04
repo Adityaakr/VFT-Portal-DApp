@@ -414,3 +414,94 @@ async fn m01_a_late_continuation_cannot_release_someone_elses_lock() {
         assert_solvent(&h).await;
     }
 }
+
+// ------------------------------------------------------------------------------- H-02
+
+/// A sold-out launch whose token sorts after wVARA, so the pair pulls the pool's wVARA first.
+async fn ready_launch_wvara_token0(h: &Harness, prefix: &str) -> ActorId {
+    for i in 0..60u8 {
+        let token = h.launch(&format!("{prefix} {}", (b'a' + (i % 26)) as char).repeat(1 + i as usize / 26), "WT").await;
+        if h.wvara < token {
+            h.buy(token, BUYER, vara(1_000)).await;
+            return token;
+        }
+    }
+    core::panic!("no token sorted after wVARA");
+}
+
+/// By name, so this test also builds against the code before the fix (no `Stuck` there).
+fn is_stuck(state: &LaunchState) -> bool {
+    format!("{state:?}") == "Stuck"
+}
+
+struct StallOutcome {
+    stuck_seen: bool,
+    final_state: LaunchState,
+}
+
+/// Sends the deposit step through a slow queue (`msgs` messages at 3 Ggas per block), then 101
+/// blocks in which nothing runs: longer than the pair's own 100-block reply timeout, so the
+/// pair's handler can time out after it pulled the pool's wVARA.
+async fn stall_the_deposit(msgs: u32) -> StallOutcome {
+    let h = setup().await;
+    let bystander = ready_launch(&h, "Bystander", "BY").await;
+    assert_eq!(grad(&h, bystander).await.unwrap(), GradStep::FindOrCreatePair);
+    let token = ready_launch_wvara_token0(&h, "Stall").await;
+    drive_to(&h, token, GradStep::AddLiquidity).await;
+    let system = h.system();
+    let program = system.get_program(h.launchpad_id).unwrap();
+    program.send_bytes_with_gas(KEEPER, encode_call("Launchpad", "Graduate", (token,)), 700 * GIGA, 0);
+    let (mut processed, mut blocks) = (0u32, 0u32);
+    while processed < msgs && blocks < 90 {
+        processed += system.run_next_block_with_allowance(3 * GIGA).total_processed;
+        blocks += 1;
+    }
+    for _ in 0..101 {
+        system.run_next_block_with_allowance(1);
+    }
+    system.run_to_block(system.block_height() + 6);
+    // The keeper keeps calling, long enough for any refund to arrive and the settle wait to pass.
+    let mut stuck_seen = false;
+    for _ in 0..8 {
+        let _ = grad(&h, token).await;
+        let info = h.info(token).await;
+        stuck_seen |= is_stuck(&info.state);
+        if info.state == LaunchState::Graduated || is_stuck(&info.state) {
+            break;
+        }
+        // Half of `PAIR_SETTLE_BLOCKS`: the wait before a missing pool counts as kept.
+        system.run_to_block(system.block_height() + 1_520);
+    }
+    // Whatever happened, the launch can be finished: listed, or unwound after the timeout.
+    let info = h.info(token).await;
+    if info.state != LaunchState::Graduated {
+        assert!(is_stuck(&info.state) || info.state == LaunchState::Failed, "msgs {msgs}: {:?}", info.state);
+        let since = info.failed_since.expect("failure recorded");
+        system.run_to_block((since + 1_001).max(system.block_height() + 1));
+        let unwind = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+        assert!(matches!(unwind, Ok(Ok(()))), "msgs {msgs}: unwind of {:?} -> {}", info.state, err_text(&unwind));
+    }
+    let final_state = h.info(token).await.state;
+    // The bystander's wVARA was never touched: it lists normally afterwards.
+    grad_to_done(&h, bystander).await;
+    assert_eq!(h.info(bystander).await.state, LaunchState::Graduated, "msgs {msgs}: bystander");
+    assert_solvent(&h).await;
+    StallOutcome { stuck_seen, final_state }
+}
+
+/// H-02: a stall longer than the pair's reply timeout during the deposit. The pair used to keep
+/// the pool's wVARA while the launchpad booked "nothing landed": the launch could neither list
+/// nor unwind, and every other launch's unwind failed on the shared balance. Now every stall
+/// position ends listed or unwound, the bystander lists, and the stuck case is reached.
+#[tokio::test]
+async fn h02_a_pair_that_keeps_the_pool_blocks_nobody() {
+    let mut stuck = Vec::new();
+    for msgs in (60..=110).step_by(2) {
+        let out = stall_the_deposit(msgs).await;
+        println!("H-02 stall after {msgs} messages: stuck {} final {:?}", out.stuck_seen, out.final_state);
+        if out.stuck_seen {
+            stuck.push(msgs);
+        }
+    }
+    assert!(!stuck.is_empty(), "no stall position left the pool in the pair: the Stuck path was not exercised");
+}

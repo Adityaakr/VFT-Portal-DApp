@@ -32,6 +32,10 @@ pub enum CallError {
     Retry,
     /// The message's lock expired and was taken over while it waited; its result is dropped.
     LockLost,
+    /// The pair took the pool's wVARA without minting liquidity and has not given it back.
+    PoolStuck,
+    /// The launchpad holds fewer curve tokens than the pool needs (a pair kept them).
+    TokenShortfall,
 }
 
 impl CallError {
@@ -46,6 +50,8 @@ impl CallError {
             CallError::WvaraShortfall => "the launchpad holds less wVARA than its books expect",
             CallError::Retry => "nothing landed; run the step again",
             CallError::LockLost => "the lock expired and another call took over",
+            CallError::PoolStuck => "the pair kept the pool's wVARA without minting liquidity",
+            CallError::TokenShortfall => "the launchpad holds fewer tokens than the pool needs",
         }
     }
 

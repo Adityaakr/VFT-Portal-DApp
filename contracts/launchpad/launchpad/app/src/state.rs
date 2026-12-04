@@ -71,6 +71,11 @@ pub enum LaunchState {
     Graduated,
     Failed,
     Aborted,
+    /// The pair took the pool's wVARA without minting liquidity and kept it (a pair handler that
+    /// timed out mid-deposit). The pool is no longer counted as held; after the graduation
+    /// timeout `Unwind` takes back whatever RivrDEX returned and opens the exit (audit 2026-12-03,
+    /// H-02).
+    Stuck,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, TypeInfo)]
@@ -211,6 +216,10 @@ pub struct Launch {
     /// deposit can lower the first and raise the second at once, so a resume after a lost reply
     /// tells from them whether it landed; reserves are moved by anyone and are not trusted.
     pub pre_add_balances: Option<(U256, U256)>,
+    /// Block our last `AddLiquidity` was sent. A resume that finds the pool's wVARA missing waits
+    /// `PAIR_SETTLE_BLOCKS` from here for the pair to finish (refund or mint) before it concludes
+    /// that the pair kept it.
+    pub deposit_sent_at: u32,
     pub lp_burned: U256,
     pub roles_renounced: bool,
     pub created_at: u32,
@@ -300,6 +309,14 @@ pub struct State {
     pub wvara_in_flight: HashMap<MessageId, (ActorId, WvaraOp, u128)>,
     /// (day index, launches accepted that day); see `Config::max_launches_per_day`.
     pub launches_today: (u32, u32),
+    /// Launch whose message holds the program-wide wVARA lock (valid while that launch's own lock
+    /// is held). Wrapping, depositing and unwrapping are serialised, so every read of the shared
+    /// wVARA balance is exact: nobody else's mint, burn or deposit can be half done meanwhile
+    /// (audit 2026-12-03, C-01, H-02, M-02).
+    pub wvara_owner: Option<ActorId>,
+    /// Launch with an `AddLiquidity` whose outcome is not settled yet. Its pool is already off
+    /// `wvara_expected`; no other wVARA step may start until it is settled.
+    pub deposit_outstanding: Option<ActorId>,
     /// Set by `set_admin`; becomes the admin once it calls `accept_admin`.
     pub pending_admin: Option<ActorId>,
 }
@@ -329,7 +346,41 @@ impl State {
             wvara_in_flight: HashMap::new(),
             launches_today: (0, 0),
             pending_admin: None,
+            wvara_owner: None,
+            deposit_outstanding: None,
         }
+    }
+
+    /// Whether `token` may start a step that moves or reads the shared wVARA balance now: no
+    /// other launch holds the wVARA lock, no mint or burn awaits its reply and no other launch
+    /// has a deposit outstanding.
+    pub fn wvara_free_for(&self, token: &ActorId, now: u32) -> bool {
+        let held_elsewhere = self
+            .wvara_owner
+            .is_some_and(|t| t != *token && self.launches.get(&t).is_some_and(|l| l.lock_held(now)));
+        let deposit_elsewhere = self.deposit_outstanding.is_some_and(|t| t != *token);
+        !held_elsewhere && !deposit_elsewhere && self.wvara_in_flight.is_empty()
+    }
+
+    /// Releases `token`'s lock, and the wVARA lock with it, if message `owner` holds them.
+    pub fn release_launch_lock(&mut self, token: ActorId, owner: MessageId) {
+        let launch = self.launch_mut(&token);
+        if launch.lock_owner == Some(owner) {
+            launch.release_lock(owner);
+            if self.wvara_owner == Some(token) {
+                self.wvara_owner = None;
+            }
+        }
+    }
+
+    /// Records a wVARA mint or burn that was just sent. A burn takes its amount off
+    /// `wvara_expected` at once (pessimistic booking): the shared balance then never counts
+    /// wVARA that may already be gone. An error reply puts it back.
+    pub fn track_wvara_sent(&mut self, id: MessageId, token: ActorId, op: WvaraOp, amount: u128) {
+        if op == WvaraOp::Unwrap {
+            self.wvara_expected = self.wvara_expected.saturating_sub(amount);
+        }
+        self.wvara_in_flight.insert(id, (token, op, amount));
     }
 
     /// Books `amount` (held by the program, no longer owed elsewhere) as claimable by `to`.
@@ -352,6 +403,9 @@ impl State {
         if let Some((token, op, amount)) = self.wvara_in_flight.remove(&reply_to) {
             if !is_error {
                 self.book_wvara_op(token, op, amount, value);
+            } else if op == WvaraOp::Unwrap {
+                // The burn was reverted: the wVARA is still ours.
+                self.wvara_expected += amount;
             }
         }
     }
@@ -370,8 +424,8 @@ impl State {
                 l.escrow -= amount;
             }
             WvaraOp::Unwrap => {
+                // `wvara_expected` was lowered when the burn was sent.
                 let credited = received.min(amount);
-                self.wvara_expected = self.wvara_expected.saturating_sub(amount);
                 let l = self.launch_mut(&token);
                 l.wrapped = false;
                 l.escrow += credited;
@@ -510,7 +564,8 @@ mod tests {
         assert!(l.wrapped);
         assert_eq!((l.escrow, st.wvara_expected, st.total_liabilities), (400, 600, 400));
 
-        st.wvara_in_flight.insert(burn, (token, WvaraOp::Unwrap, 600));
+        st.track_wvara_sent(burn, token, WvaraOp::Unwrap, 600);
+        assert_eq!(st.wvara_expected, 0, "a burn is off the books once sent");
         st.on_reply(burn, false, 600);
         let l = st.launch(&token);
         assert!(!l.wrapped);
@@ -532,7 +587,7 @@ mod tests {
         st.owe(400);
         st.wvara_expected = 600;
         let burn = MessageId::from(9u64);
-        st.wvara_in_flight.insert(burn, (token, WvaraOp::Unwrap, 600));
+        st.track_wvara_sent(burn, token, WvaraOp::Unwrap, 600);
         st.on_reply(burn, false, 0);
         let l = st.launch(&token);
         assert!(!l.wrapped);
@@ -541,9 +596,26 @@ mod tests {
         let burn2 = MessageId::from(10u64);
         st.launch_mut(&token).wrapped = true;
         st.wvara_expected = 600;
-        st.wvara_in_flight.insert(burn2, (token, WvaraOp::Unwrap, 600));
+        st.track_wvara_sent(burn2, token, WvaraOp::Unwrap, 600);
         st.on_reply(burn2, false, 250);
         assert_eq!((st.launch(&token).escrow, st.total_liabilities), (650, 650), "only the 250 that arrived");
+    }
+
+    /// H-02: a reverted burn puts its amount back on the books; a booked one does not.
+    #[test]
+    fn h02_a_reverted_burn_is_restored_on_the_books() {
+        let token = ActorId::from(7u64);
+        let mut st = State::new(zeroed(), ActorId::zero());
+        let mut launch: Launch = zeroed();
+        launch.wrapped = true;
+        st.launches.insert(token, launch);
+        st.wvara_expected = 900;
+        let burn = MessageId::from(11u64);
+        st.track_wvara_sent(burn, token, WvaraOp::Unwrap, 600);
+        assert_eq!(st.wvara_expected, 300);
+        st.on_reply(burn, true, 0);
+        assert_eq!(st.wvara_expected, 900);
+        assert!(st.launch(&token).wrapped);
     }
 
     #[test]
