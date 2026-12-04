@@ -505,3 +505,82 @@ async fn h02_a_pair_that_keeps_the_pool_blocks_nobody() {
     }
     assert!(!stuck.is_empty(), "no stall position left the pool in the pair: the Stuck path was not exercised");
 }
+
+// ------------------------------------------------------------------------------- M-10
+
+/// An unwound launch: failed for real at `ApproveWvara` (after paying the pair fee), timed out,
+/// unwound.
+async fn aborted_launch(h: &Harness, token: ActorId) {
+    drive_to(h, token, GradStep::ApproveWvara).await;
+    h.set_wvara_paused(true);
+    assert!(grad(h, token).await.is_err());
+    h.set_wvara_paused(false);
+    let since = h.info(token).await.failed_since.unwrap();
+    h.system().run_to_block(since + 1_001);
+    h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
+    assert_eq!(h.info(token).await.state, LaunchState::Aborted);
+}
+
+/// M-10 (P5-03): after an unwind the exit was a race down the frozen curve with a 1 % fee: the
+/// first seller got several times his money back and the last a fraction. Now every holder
+/// redeems the same share of the escrow per token, whatever the order, and pays no fee.
+#[tokio::test]
+async fn m10_unwind_redemption_is_pro_rata_whatever_the_order() {
+    let h = setup().await;
+    let system = h.system();
+    let token = h.launch("Fair Exit", "FE").await;
+    h.buy(token, BUYER2, vara(100)).await; // early and cheap
+    h.buy(token, BUYER, vara(1_000)).await; // late, completes the curve
+    assert_eq!(h.info(token).await.state, LaunchState::Ready);
+    aborted_launch(&h, token).await;
+
+    let info = h.info(token).await;
+    let (escrow, sold) = (info.escrow, info.curve_supply - info.real_remaining);
+    let fees = (info.creator_fees, info.protocol_fees);
+    let mut paid = 0u128;
+    // The early buyer leaves first, in two parts; the late buyer last.
+    let early = vft_balance(system, token, actor(BUYER2));
+    let late = vft_balance(system, token, actor(BUYER));
+    assert_eq!(early + late, sold);
+    for (who, amount) in [(BUYER2, early / 2), (BUYER2, early - early / 2), (BUYER, late)] {
+        let quote = h.svc().quote_sell(token, amount).await.unwrap();
+        let receipt = h.sell(token, who, amount).await;
+        assert_eq!(U256::from(receipt.vara), quote.amount_out, "the quote is what is paid");
+        assert_eq!(quote.fee_vara, 0, "no exit fee");
+        // Same rate for everyone: escrow * amount / sold, to the planck.
+        let fair = (U256::from(escrow) * amount / sold).low_u128();
+        assert!(receipt.vara.abs_diff(fair) <= 1, "{} vs fair {fair}", receipt.vara);
+        paid += receipt.vara;
+    }
+    assert!(escrow - paid <= 2, "the escrow is paid out to the last planck ({} left)", escrow - paid);
+    let after = h.info(token).await;
+    assert_eq!((after.creator_fees, after.protocol_fees), fees, "redemptions charge no fee");
+    assert_solvent(&h).await;
+}
+
+// ------------------------------------------------------------------------------- P2A-02
+
+/// P2A-02 / M-08: the 1 VARA `CreatePair` fee was fronted by the operating reserve and never
+/// charged to an unwound launch, so launches between step 2 and `Settle`, or unwound, ate into
+/// the reserve until `balance >= liabilities` broke. It is now charged to the launch's escrow
+/// when paid: the reserve is untouched at every step, listed or unwound.
+async fn free_reserve(h: &Harness) -> i128 {
+    h.program_balance() as i128 - h.liabilities().await as i128
+}
+
+#[tokio::test]
+async fn p2a02_the_pair_fee_never_comes_out_of_the_reserve() {
+    let h = setup().await;
+    let listed = ready_launch(&h, "Fee Listed", "FL").await;
+    let unwound = ready_launch(&h, "Fee Unwound", "FU").await;
+    let reserve = free_reserve(&h).await;
+    assert_eq!(grad(&h, listed).await.unwrap(), GradStep::FindOrCreatePair);
+    assert_eq!(grad(&h, listed).await.unwrap(), GradStep::ApproveToken);
+    assert!(h.info(listed).await.pair_created_by_us);
+    assert_eq!(free_reserve(&h).await, reserve, "creating the pair did not touch the reserve");
+    aborted_launch(&h, unwound).await;
+    assert!(h.info(unwound).await.pair_created_by_us);
+    assert_eq!(free_reserve(&h).await, reserve, "an unwound launch paid its own pair fee");
+    grad_to_done(&h, listed).await;
+    assert_eq!(free_reserve(&h).await, reserve, "a listed launch paid its own pair fee");
+}

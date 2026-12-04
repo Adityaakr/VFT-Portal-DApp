@@ -188,8 +188,9 @@ async fn failed_step_is_resumable_and_charges_the_pair_fee_once() {
     let info = h.info(token).await;
     assert_eq!(info.state, LaunchState::Failed);
     assert!(!info.lock);
-    assert!(info.pair_created_by_us, "the pair fee was fronted by the reserve");
-    assert_eq!(h.liabilities().await, liabilities_ready - pool_vara);
+    assert!(info.pair_created_by_us, "the pair fee was paid");
+    // Charged to the launch's escrow when it was paid, never fronted by the reserve (P2A-02).
+    assert_eq!(h.liabilities().await, liabilities_ready - pool_vara - vara(PAIR_FEE_VARA));
 
     h.set_wvara_paused(false);
     loop {
@@ -231,15 +232,18 @@ async fn unwind_after_wrap_recovers_the_pool_vara_for_sellers() {
     let info = h.info(token).await;
     assert_eq!(info.state, LaunchState::Aborted);
     assert!(!info.wrapped && !info.lock);
-    assert_eq!(info.escrow, escrow_ready, "pool VARA is back in escrow");
+    // The pool VARA is back; the pair fee the launch paid is borne by its holders (P2A-02).
+    assert!(info.pair_created_by_us);
+    assert_eq!(info.escrow, escrow_ready - vara(PAIR_FEE_VARA), "pool VARA is back in escrow");
     assert_eq!(vft_balance(h.system(), h.wvara, h.launchpad_id), U256::zero());
     assert_eq!(h.liabilities().await, info.escrow + info.creator_fees + info.protocol_fees);
     assert!(h.program_balance() >= h.liabilities().await);
 
-    // Holders can exit at the frozen curve; nobody can buy.
+    // Holders redeem pro-rata, fee-free (M-10); nobody can buy.
     let held = vft_balance(h.system(), token, actor(BUYER));
+    let expected = (U256::from(info.escrow) * held / (info.curve_supply - info.real_remaining)).low_u128();
     let receipt = h.sell(token, BUYER, held).await;
-    assert!(receipt.vara > 0);
+    assert_eq!(receipt.vara, expected);
     let buy = h
         .svc()
         .buy(token, U256::zero(), u32::MAX)

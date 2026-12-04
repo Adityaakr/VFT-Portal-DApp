@@ -201,6 +201,27 @@ fn apply_buy(st: &mut State, token: ActorId, buyer: ActorId, plan: &BuyPlan) -> 
     pending
 }
 
+/// What selling `amount` pays (gross, fee split), or why `sell` refuses it. While trading this is
+/// the curve, less the trade fee. After an unwind it is a fee-free pro-rata redemption of the
+/// escrow, `escrow * amount / sold`, so the order in which holders leave changes nothing and
+/// any shortfall (a written-off pool, the pair fee) is shared (audit 2026-12-03, M-10, P5-03).
+fn sell_payout(launch: &Launch, amount: U256) -> Result<(u128, curve::FeeSplit), &'static str> {
+    if launch.state == LaunchState::Aborted {
+        let sold = launch.sold();
+        if amount > sold {
+            return Err("EscrowExhausted");
+        }
+        let gross = (U256::from(launch.escrow) * amount / sold).low_u128();
+        return Ok((gross, curve::split_fee(gross, 0, 0)));
+    }
+    let gross = curve::sell_vara_out(launch.virtual_vara, launch.virtual_tokens, amount);
+    if gross > U256::from(launch.escrow) {
+        return Err("EscrowExhausted");
+    }
+    let gross = gross.low_u128();
+    Ok((gross, curve::split_fee(gross, launch.fee_bps, launch.creator_fee_bps)))
+}
+
 fn revert_trade(st: &mut State, token: ActorId, pending: &PendingTrade) {
     let launch = st.launch_mut(&token);
     launch.virtual_vara = pending.prev_virtual_vara;
@@ -812,12 +833,7 @@ impl<'a> LaunchpadService<'a> {
             if amount.is_zero() {
                 panic!("ZeroInput")
             }
-            let gross = curve::sell_vara_out(launch.virtual_vara, launch.virtual_tokens, amount);
-            if gross > U256::from(launch.escrow) {
-                panic!("EscrowExhausted")
-            }
-            let gross = gross.low_u128();
-            let split = curve::split_fee(gross, launch.fee_bps, launch.creator_fee_bps);
+            let (gross, split) = sell_payout(launch, amount).unwrap_or_else(|reason| panic!("{reason}"));
             if split.net < min_vara_out {
                 panic!("Slippage")
             }
@@ -842,7 +858,7 @@ impl<'a> LaunchpadService<'a> {
                 stuck: false,
                 expires_at: lock_deadline(exec::block_height(), 1, &gas),
             };
-            launch.virtual_vara -= U256::from(gross);
+            launch.virtual_vara = launch.virtual_vara.saturating_sub(U256::from(gross));
             launch.virtual_tokens += amount;
             launch.real_remaining += amount;
             launch.escrow -= gross;
@@ -1275,11 +1291,9 @@ impl<'a> LaunchpadService<'a> {
     pub fn quote_sell(&self, token: ActorId, tokens_in: U256) -> Quote {
         self.with_state(|st| {
             let launch = st.launch(&token);
-            let gross = curve::sell_vara_out(launch.virtual_vara, launch.virtual_tokens, tokens_in);
-            // `sell` rejects more than the escrow holds (EscrowExhausted); quote nothing for it.
-            let gross = if gross > U256::from(launch.escrow) { 0 } else { gross.low_u128() };
-            let split = curve::split_fee(gross, launch.fee_bps, launch.creator_fee_bps);
-            let vs = launch.virtual_vara - U256::from(gross);
+            // What `sell` would pay; nothing for an amount it would reject.
+            let (gross, split) = sell_payout(launch, tokens_in).unwrap_or((0, curve::split_fee(0, 0, 0)));
+            let vs = launch.virtual_vara.saturating_sub(U256::from(gross));
             let vt = launch.virtual_tokens + tokens_in;
             Quote {
                 side: Side::Sell,
@@ -1616,16 +1630,37 @@ impl<'a> LaunchpadService<'a> {
         let mut pair = wire::factory_get_pair(factory, wvara, launch.token, gas).await?;
         self.guard(&launch.token)?;
         if pair.is_zero() {
-            // The fee is paid from the operating reserve for now (escrow must keep covering every
-            // sell-back in case graduation is unwound); Settle charges it to the graduation fee.
-            // Flagged before the await, so a continuation starved after the pair exists cannot
-            // drop the charge; only a send that never went out or was rejected clears it.
-            self.with_state_mut(|st| st.launch_mut(&launch.token).pair_created_by_us = true);
-            let created = wire::factory_create_pair(factory, wvara, launch.token, launch.pair_creation_fee, gas).await;
+            // The pair fee is charged to this launch's escrow when it is sent: out of the
+            // graduation fee if the token lists, out of the holders' redemption if it is unwound.
+            // The operating reserve never fronts it (audit 2026-12-03, P2A-02, M-08). Booked
+            // before the await, so a continuation starved after the pair exists cannot drop the
+            // charge; a send that never went out, or a rejection (the factory refunds the value),
+            // gives it back. A trap after a rejection keeps the charge: the program then holds
+            // the fee above its books, never below (P2B-13).
+            let fee = launch.pair_creation_fee;
+            let charged = self.with_state_mut(|st| {
+                let l = st.launch_mut(&launch.token);
+                if l.escrow < fee {
+                    return false;
+                }
+                l.escrow -= fee;
+                l.pair_created_by_us = true;
+                st.settle(fee);
+                true
+            });
+            if !charged {
+                return Err(CallError::Arithmetic);
+            }
+            let created = wire::factory_create_pair(factory, wvara, launch.token, fee, gas).await;
             if let Err(err) = created {
                 if matches!(err, CallError::Send | CallError::Reply) {
                     self.guard(&launch.token)?;
-                    self.with_state_mut(|st| st.launch_mut(&launch.token).pair_created_by_us = false);
+                    self.with_state_mut(|st| {
+                        let l = st.launch_mut(&launch.token);
+                        l.pair_created_by_us = false;
+                        l.escrow += fee;
+                        st.owe(fee);
+                    });
                 }
                 return Err(err);
             }
@@ -1882,15 +1917,12 @@ impl<'a> LaunchpadService<'a> {
         self.with_state_mut(|st| {
             let l = st.launch_mut(&launch.token);
             l.roles_renounced = renounced;
-            // The pair fee (paid from the reserve at step 2) is charged to the graduation fee here.
-            let pair_fee = if l.pair_created_by_us { l.pair_creation_fee.min(l.escrow) } else { 0 };
-            l.escrow -= pair_fee;
-            // What is left of the graduation fee is split between the creator and the treasury.
+            // The pair fee already left the escrow when the pair was created. What is left of the
+            // graduation fee is split between the creator and the treasury.
             let to_creator = l.escrow * l.graduation_creator_share_bps as u128 / curve::BPS;
             l.creator_fees += to_creator;
             l.protocol_fees += l.escrow - to_creator;
             l.escrow = 0;
-            st.settle(pair_fee);
         });
         Ok(())
     }
