@@ -10,7 +10,7 @@
     "migrations:generate": "sqd migration:generate",
     "migrations:apply": "sqd migration:apply",
     "serve": "squid-graphql-server serve",
-    "serve:prod": "squid-graphql-server --max-root-fields 10 --max-response-size 100000 --sql-statement-timeout 5000 --subscription-max-response-size 10000 --validation-max-errors 10 --dumb-cache in-memory --dumb-cache-ttl 1000 --dumb-cache-size 100 --dumb-cache-max-age 1000",
+    "serve:prod": "node lib/server/serve.js",
     "format": "prettier --write \"src/**/*.ts\"",
     "start": "npm run migrations:apply && node lib/main.js",
     "test": "npm run build && node --test test/*.test.mjs"
