@@ -1,14 +1,17 @@
-import { GearApi, HexString } from '@gear-js/api'
+import type { HexString } from '@gear-js/api'
 import type { KeyringPair } from '@polkadot/keyring/types'
-import { Sails, TransactionBuilder } from 'sails-js'
 
 import type { DailyBudget } from './rate-limit.ts'
+import { withTimeout } from './util.ts'
+
+export { withTimeout }
 
 export type LaunchView = {
 	state: string
 	step: string
 	ready_at: number | string
 	fail_retryable: boolean
+	fail_reason?: string
 	failed_since: number | string | null
 	graduation_timeout_blocks: number | string
 	busy: { stuck: boolean; expires_at: number | string } | null
@@ -26,19 +29,30 @@ export type KeeperAction = 'graduate' | 'unwind' | 'reconcile' | 'none'
  */
 const UNWINDABLE_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara', 'AddLiquidity']
 
-export function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-	let timer: ReturnType<typeof setTimeout>
-	return Promise.race([
-		p,
-		new Promise<T>((_, reject) => {
-			timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms)
-		}),
-	]).finally(() => clearTimeout(timer))
+/**
+ * States in which the keeper has nothing left to do. `Stuck` (a deposit took wVARA but minted
+ * no LP) needs an operator, not more messages. A trade in flight still needs a Reconcile.
+ */
+const TERMINAL_STATES = ['Graduated', 'Aborted', 'Stuck']
+/** States the keeper drives forward. Anything else (Trading, or a state it does not know) only waits. */
+const ACTIVE_STATES = ['Ready', 'Graduating', 'Failed']
+
+/**
+ * Panics that mean another message holds the launch right now (a graduation lock, a trade or a
+ * wrap in flight, a reconcile). They are the contract's own panic texts; the keeper did not
+ * cause them, so they never slow it down.
+ */
+const CONTENTION_PANICS = ['GraduationInProgress', 'TradeInProgress', 'ReconcileInProgress']
+
+export function isContention(message: string): boolean {
+	return CONTENTION_PANICS.some((p) => message.includes(p))
 }
 
 /**
- * Exponential backoff per key (`token:action`) so an action that keeps failing does not burn gas
- * every tick. It never gives up: from `maxFailures` on, the key is retried every `maxMs`.
+ * Backoff per key (`token:action`) so an action that keeps failing does not burn gas every
+ * block. The first `fastRetries` failures are retried at once (in the next block); after that
+ * the delay doubles from `baseMs`. From `maxFailures` on, the key is retried every `maxMs`.
+ * Failures the keeper did not cause (`contended`) never grow the delay.
  */
 export class Backoff {
 	private state = new Map<string, { failures: number; nextAt: number }>()
@@ -47,7 +61,8 @@ export class Backoff {
 		private readonly baseMs = 6_000,
 		private readonly maxMs = 3_600_000,
 		private readonly maxFailures = 12,
-		private readonly now: () => number = Date.now
+		private readonly now: () => number = Date.now,
+		private readonly fastRetries = 0
 	) {}
 
 	ready(key: string): boolean {
@@ -57,14 +72,29 @@ export class Backoff {
 
 	failed(key: string) {
 		const failures = this.failures(key) + 1
-		const delay = failures >= this.maxFailures ? this.maxMs : Math.min(this.maxMs, this.baseMs * 2 ** failures)
+		const delay =
+			failures <= this.fastRetries
+				? 0
+				: failures >= this.maxFailures
+					? this.maxMs
+					: Math.min(this.maxMs, this.baseMs * 2 ** (failures - this.fastRetries))
 		this.state.set(key, { failures, nextAt: this.now() + delay })
+	}
+
+	/** Someone else held the launch: try again at once, without counting it as our failure. */
+	contended(key: string) {
+		this.state.set(key, { failures: this.failures(key), nextAt: 0 })
 	}
 
 	/** Clears the failures; `minGapMs` keeps the key parked for that long all the same. */
 	succeeded(key: string, minGapMs = 0) {
 		if (minGapMs > 0) this.state.set(key, { failures: 0, nextAt: this.now() + minGapMs })
 		else this.state.delete(key)
+	}
+
+	/** Forgets the failures, e.g. once a failure turns out to be someone else's. */
+	reset(key: string) {
+		this.state.delete(key)
 	}
 
 	failures(key: string): number {
@@ -103,15 +133,20 @@ export function decide(launch: LaunchView, head: number): KeeperAction {
 			if (timedOut && unwindable) return 'unwind'
 			return launch.fail_retryable ? 'graduate' : 'none'
 		}
+		// Trading, and every state the keeper does not drive (Graduated, Aborted, Stuck, or one
+		// added later): nothing to send.
 		default:
 			return 'none'
 	}
 }
 
-/** Nothing is left for the keeper to do, now or later. */
-export function isSettled(launch: LaunchView): boolean {
-	return (launch.state === 'Graduated' || launch.state === 'Aborted') && !launch.busy
+/** Nothing is left for the keeper to do, now or later (unless an event says otherwise). */
+export function isTerminal(launch: LaunchView): boolean {
+	return TERMINAL_STATES.includes(launch.state) && !launch.busy
 }
+
+/** @deprecated name kept for callers of the first version: same as `isTerminal`. */
+export const isSettled = isTerminal
 
 const FN: Record<Exclude<KeeperAction, 'none'>, 'Graduate' | 'Unwind' | 'Reconcile'> = {
 	graduate: 'Graduate',
@@ -121,11 +156,35 @@ const FN: Record<Exclude<KeeperAction, 'none'>, 'Graduate' | 'Unwind' | 'Reconci
 const PAGE = 100
 /** Every chain read is bounded, so one hung RPC call cannot stall the keeper. */
 const READ_MS = 20_000
-/** Settled launches are skipped; this often they are all read again in case that was wrong. */
-const RESCAN_TICKS = 100
 /** A griefer who keeps forcing stuck trades gets at most one Reconcile per launch per this. */
 const RECONCILE_GAP_MS = 30_000
 const ALERT_EVERY_MS = 300_000
+
+/** One keeper message as sails-js builds it (the subset the keeper uses). */
+export type KeeperTx = {
+	withAccount(account: KeyringPair, options?: { nonce?: number; tip?: bigint }): unknown
+	withGas(gas: bigint): unknown
+	calculateGas(): Promise<unknown>
+	readonly gasInfo: { min_limit: { toString(): string } } | undefined
+	signAndSend(): Promise<{ response: () => Promise<unknown> }>
+}
+
+/** The launchpad service as sails-js exposes it (the subset the keeper uses). */
+export type LaunchpadPort = {
+	queries: {
+		LaunchCount(): { call(): Promise<unknown> }
+		LaunchesPage(offset: number, limit: number): { call(): Promise<unknown> }
+		LaunchInfo(token: HexString): { call(): Promise<unknown> }
+	}
+	functions: Record<'Graduate' | 'Unwind' | 'Reconcile', (token: HexString) => KeeperTx>
+}
+
+/** Chain reads the keeper needs besides the launchpad. */
+export type KeeperChain = {
+	head(): Promise<number>
+	/** The keeper account's free balance, in planck. */
+	balance(): Promise<bigint>
+}
 
 export type KeeperOptions = {
 	/** Planck charged per unit of gas (`gearBank.gasMultiplier`). */
@@ -136,30 +195,112 @@ export type KeeperOptions = {
 	budget: DailyBudget
 	/** Balance that must stay in the account on top of one message's gas. */
 	keepAlivePlanck: bigint
+	/** Tip on every keeper transaction, so a 1-planck tip cannot order a griefer ahead of it (H-01). */
+	tipPlanck: bigint
+	/** The tip doubles with each consecutive failed or contested attempt on a launch, up to this. */
+	maxTipPlanck: bigint
+	/** Own failures retried in the very next block before backing off. */
+	fastRetries?: number
+	/** Launches found since the last pass, read per pass. */
+	newPerTick?: number
+	/** Launches still trading, re-read per pass in rotation (events bring the urgent ones sooner). */
+	coldPerTick?: number
+	/** Launches the keeper is driving, read per pass at most. */
+	hotPerTick?: number
+	readConcurrency?: number
+	/** Keeper messages awaiting their block or reply at once. */
+	maxInFlight?: number
+	submitTimeoutMs?: number
+	replyTimeoutMs?: number
+	now?: () => number
 }
 
 export type KeeperResult = { token: HexString; action: KeeperAction; result: unknown }
+export type Dispatched = { token: HexString; action: Exclude<KeeperAction, 'none'> }
 
+type Place = 'fresh' | 'hot' | 'cold' | 'terminal'
+
+/** Runs `f` over `items` with at most `limit` calls in flight. */
+async function mapLimit<T, R>(items: T[], limit: number, f: (t: T) => Promise<R>): Promise<R[]> {
+	const out: R[] = new Array(items.length)
+	let next = 0
+	const worker = async () => {
+		while (next < items.length) {
+			const i = next++
+			out[i] = await f(items[i])
+		}
+	}
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker))
+	return out
+}
+
+/** The gas estimate already hit another message's lock: sending now would only panic. */
+class ContendedError extends Error {}
+
+class ReplyError extends Error {
+	constructor(readonly err: unknown) {
+		super(JSON.stringify(err, (_, x) => (typeof x === 'bigint' ? x.toString() : x)))
+	}
+}
+
+/**
+ * Drives launches through graduation, unwind and reconcile.
+ *
+ * Each pass (one per block) reads only the launches that need attention: the ones it is driving
+ * (Ready, Graduating, Failed, or with a trade in flight), the ones found since the last pass, and
+ * a fixed slice of the launches still trading, in rotation. Launches that are finished for good
+ * are never read again. So a pass costs the same at 10 launches and at 10 000 (M-21).
+ *
+ * Messages are sent without waiting: a pass never stands behind a transaction that is slow to be
+ * included, at most one message per launch is in flight, and each is signed with the next free
+ * nonce counting the keeper's transactions still in the pool.
+ *
+ * Against a griefer who makes the keeper's `Graduate` fail (H-01): a failure the keeper did not
+ * cause (another message holds the launch, or someone else's message failed the step) is
+ * retried in the next block without backing off, every transaction carries a tip that doubles
+ * with each consecutive failure, and the first such failure is an ALERT.
+ */
 export class Keeper {
-	/** When the last complete pass ended (ms since epoch); 0 before the first. */
+	/** When the last pass ended (ms since epoch); 0 before the first. */
 	lastTickAt = 0
 	private running = false
-	private ticks = 0
+	private lastHead = 0
 	private tokens: HexString[] = []
-	private readonly settled = new Set<HexString>()
-	private readonly backoff = new Backoff()
+	private readonly place = new Map<HexString, Place>()
+	private cursor = 0
+	private readonly inflight = new Map<HexString, Promise<void>>()
+	private readonly backoff: Backoff
 	private readonly alerted = new Map<string, number>()
+	/** Consecutive failed or contested attempts per launch, since its last success. */
+	private readonly streak = new Map<HexString, number>()
+	/** Blocks in which the keeper's own failing `Graduate` may have stamped `failed_since`. */
+	private readonly ownFailure = new Map<HexString, { from: number; to: number }>()
+	/** The `failed_since` already examined per launch. */
+	private readonly seenFailure = new Map<HexString, string>()
+	private readonly unknownStates = new Set<string>()
+	private balance?: bigint
+	private readonly o: Required<Omit<KeeperOptions, 'budget'>> & { budget: DailyBudget }
 
 	constructor(
-		private readonly api: GearApi,
-		private readonly sails: Sails,
+		private readonly chain: KeeperChain,
+		private readonly svc: LaunchpadPort,
 		private readonly signer: KeyringPair,
-		private readonly opts: KeeperOptions,
+		opts: KeeperOptions,
 		private readonly log: (msg: string) => void = console.log
-	) {}
-
-	private get svc() {
-		return this.sails.services.Launchpad
+	) {
+		this.o = {
+			fastRetries: 3,
+			newPerTick: 200,
+			coldPerTick: 50,
+			hotPerTick: 100,
+			readConcurrency: 8,
+			maxInFlight: 8,
+			submitTimeoutMs: 60_000,
+			replyTimeoutMs: 120_000,
+			now: Date.now,
+			...opts,
+		}
+		this.backoff = new Backoff(6_000, 3_600_000, 12, this.o.now, this.o.fastRetries)
 	}
 
 	private read<T>(p: Promise<T>, what: string): Promise<T> {
@@ -168,25 +309,231 @@ export class Keeper {
 
 	/** Logs a line an operator must act on, at most once per `ALERT_EVERY_MS` per kind. */
 	private alert(kind: string, msg: string) {
-		if (Date.now() - (this.alerted.get(kind) ?? 0) < ALERT_EVERY_MS) return
-		this.alerted.set(kind, Date.now())
+		const now = this.o.now()
+		const last = this.alerted.get(kind)
+		if (last !== undefined && now - last < ALERT_EVERY_MS) return
+		this.alerted.set(kind, now)
 		this.log(`[keeper] ALERT ${msg}`)
+	}
+
+	private setPlace(token: HexString, place: Place) {
+		this.place.set(token, place)
+	}
+
+	/** Something happened to `token` (an event): read it in the next pass, whatever it was. */
+	wake(token: HexString) {
+		this.setPlace(token.toLowerCase() as HexString, 'hot')
+	}
+
+	/**
+	 * A `GraduationFailed` event. If the keeper has no message in flight for that launch and did
+	 * not just fail it itself, the failure is somebody else's: alert at once and retry without
+	 * waiting out any backoff (H-01).
+	 */
+	onGraduationFailed(token: HexString, detail: { step?: unknown; reason?: unknown } = {}) {
+		const t = token.toLowerCase() as HexString
+		this.wake(t)
+		if (this.inflight.has(t)) return
+		const own = this.ownFailure.get(t)
+		if (own && this.lastHead <= own.to) return
+		this.alert(
+			`foreign-event:${t}`,
+			`GraduationFailed for ${t} at ${String(detail.step)} (${String(detail.reason)}) from a message the keeper did not send; retrying every block`
+		)
+		this.backoff.reset(`${t}:graduate`)
 	}
 
 	/** The launch list only grows, so only the new tail is fetched. */
 	private async refreshTokens() {
-		if (this.ticks++ % RESCAN_TICKS === 0) {
-			this.tokens = []
-			this.settled.clear()
-		}
 		const count = Number(await this.read(this.svc.queries.LaunchCount().call(), 'LaunchCount'))
 		while (this.tokens.length < count) {
-			const page = (await this.read(
-				this.svc.queries.LaunchesPage(this.tokens.length, PAGE).call(),
-				'LaunchesPage'
-			)) as HexString[]
+			const page = (await this.read(this.svc.queries.LaunchesPage(this.tokens.length, PAGE).call(), 'LaunchesPage')) as HexString[]
 			if (!page.length) break
-			this.tokens.push(...page)
+			for (const raw of page) {
+				const t = raw.toLowerCase() as HexString
+				this.tokens.push(t)
+				if (!this.place.has(t)) this.setPlace(t, 'fresh')
+			}
+		}
+	}
+
+	/** The launches this pass reads: driven ones, new ones, and a slice of the trading ones. */
+	private pick(): HexString[] {
+		const hot: HexString[] = []
+		const fresh: HexString[] = []
+		for (const [t, p] of this.place) {
+			if (this.inflight.has(t)) continue
+			if (p === 'hot' && hot.length < this.o.hotPerTick) hot.push(t)
+			else if (p === 'fresh' && fresh.length < this.o.newPerTick) fresh.push(t)
+		}
+		const cold: HexString[] = []
+		for (let scanned = 0; scanned < this.tokens.length && cold.length < this.o.coldPerTick; scanned++) {
+			const t = this.tokens[this.cursor]
+			this.cursor = (this.cursor + 1) % this.tokens.length
+			if (this.place.get(t) === 'cold' && !this.inflight.has(t)) cold.push(t)
+		}
+		return [...hot, ...fresh, ...cold]
+	}
+
+	private classify(token: HexString, info: LaunchView) {
+		if (info.busy || ACTIVE_STATES.includes(info.state)) return this.setPlace(token, 'hot')
+		if (isTerminal(info)) return this.setPlace(token, 'terminal')
+		if (info.state !== 'Trading' && !this.unknownStates.has(info.state)) {
+			this.unknownStates.add(info.state)
+			this.log(`[keeper] launch state "${info.state}" is not one the keeper drives; leaving such launches alone`)
+		}
+		this.setPlace(token, 'cold')
+	}
+
+	/** A `failed_since` the keeper's own message did not stamp is someone else's failure (H-01). */
+	private checkFailure(token: HexString, info: LaunchView) {
+		if (info.state !== 'Failed' || info.failed_since === null) return
+		const since = String(info.failed_since)
+		if (this.seenFailure.get(token) === since) return
+		this.seenFailure.set(token, since)
+		const own = this.ownFailure.get(token)
+		const at = Number(info.failed_since)
+		if (own && at >= own.from && at <= own.to) return
+		this.alert(
+			`foreign:${token}:${since}`,
+			`graduation of ${token} failed at block ${since} (step ${info.step}: ${info.fail_reason ?? '?'}) in a message the keeper did not send; retrying every block`
+		)
+		this.backoff.reset(`${token}:graduate`)
+	}
+
+	/** One pass; returns the messages it sent (their outcome is logged when it arrives). */
+	async tick(head?: number): Promise<Dispatched[]> {
+		if (this.running) return []
+		this.running = true
+		try {
+			this.lastHead = head ?? (await this.read(this.chain.head(), 'head'))
+			await this.refreshTokens()
+			await this.refreshBalance()
+			const picked = this.pick()
+			const infos = await mapLimit(picked, this.o.readConcurrency, (t) =>
+				this.read(this.svc.queries.LaunchInfo(t).call(), 'LaunchInfo').then(
+					(i) => i as LaunchView | null,
+					(e) => {
+						// One unreadable launch must not hide the others.
+						this.log(`[keeper] cannot read ${t}: ${String(e)}`)
+						return undefined
+					}
+				)
+			)
+			const sent: Dispatched[] = []
+			for (const [i, token] of picked.entries()) {
+				const info = infos[i]
+				if (info === undefined) continue
+				if (info === null) {
+					this.setPlace(token, 'cold')
+					continue
+				}
+				this.classify(token, info)
+				this.checkFailure(token, info)
+				let action = decide(info, this.lastHead)
+				// An unwind the contract keeps refusing must not park a launch that can still graduate.
+				if (action === 'unwind' && info.fail_retryable && !this.backoff.ready(`${token}:unwind`)) action = 'graduate'
+				if (action === 'none' || this.inflight.has(token)) continue
+				if (!this.backoff.ready(`${token}:${action}`)) continue
+				if (this.inflight.size >= this.o.maxInFlight) break
+				if (action === 'unwind') {
+					this.alert(
+						`unwind:${token}`,
+						`unwinding ${token}: its graduation has failed since block ${String(info.failed_since)}, past its timeout`
+					)
+				}
+				this.dispatch(token, action)
+				sent.push({ token, action })
+			}
+			this.lastTickAt = this.o.now()
+			return sent
+		} finally {
+			this.running = false
+		}
+	}
+
+	/** Charges the budget with what the account really lost since the last pass. */
+	private async refreshBalance() {
+		const before = this.balance
+		this.balance = await this.read(this.chain.balance(), 'keeper balance')
+		if (before !== undefined && before > this.balance) this.o.budget.spend(before - this.balance)
+	}
+
+	/** Resolves when every message sent so far has its outcome. */
+	async idle() {
+		while (this.inflight.size) await Promise.allSettled([...this.inflight.values()])
+	}
+
+	private dispatch(token: HexString, action: Exclude<KeeperAction, 'none'>) {
+		const job = this.send(token, action)
+			.catch((e) => this.log(`[keeper] ${action} ${token} crashed: ${String(e)}`))
+			.finally(() => this.inflight.delete(token))
+		this.inflight.set(token, job)
+	}
+
+	private tipFor(token: HexString): bigint {
+		const doublings = BigInt(Math.min(this.streak.get(token) ?? 0, 30))
+		const tip = this.o.tipPlanck << doublings
+		return tip < this.o.maxTipPlanck ? tip : this.o.maxTipPlanck
+	}
+
+	/** Another message held the launch: no backoff, a higher tip, and an ALERT the first time. */
+	private contended(token: HexString, key: string, action: string, reason: string) {
+		this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
+		this.backoff.contended(key)
+		this.alert(
+			`contended:${token}`,
+			`${action} ${token} was blocked (${reason}): another message holds this launch; retrying every block, tip now ${this.tipFor(token)} planck`
+		)
+	}
+
+	private async send(token: HexString, action: Exclude<KeeperAction, 'none'>) {
+		const key = `${token}:${action}`
+		const name = FN[action]
+		const { maxGas, valuePerGas, keepAlivePlanck, budget } = this.o
+		// Spend guards: neither is the launch's fault, so neither counts as a failure.
+		if ((this.balance ?? 0n) < maxGas * valuePerGas + keepAlivePlanck) {
+			this.alert('balance', `keeper ${this.signer.address} holds ${this.balance} planck, too little to send; top it up`)
+			return
+		}
+		const tip = this.tipFor(token)
+		const tx = this.svc.functions[name](token)
+		// nonce -1: the next nonce counting our transactions still in the pool, never a reused one.
+		tx.withAccount(this.signer, { nonce: -1, tip })
+		let gas: bigint
+		try {
+			gas = await this.gasFor(tx, name, this.backoff.failures(key) === 0)
+		} catch (e) {
+			if (e instanceof ContendedError) return this.contended(token, key, action, e.message)
+			throw e
+		}
+		const cost = gas * valuePerGas + tip
+		if (!budget.covers(cost)) {
+			this.alert('budget', `daily keeper budget reached; not sending ${action} ${token}`)
+			return
+		}
+		const sentAt = this.lastHead
+		try {
+			tx.withGas(gas)
+			const { response } = await withTimeout(tx.signAndSend(), this.o.submitTimeoutMs, `${name} submit`)
+			const result = (await withTimeout(response(), this.o.replyTimeoutMs, `${name} reply`)) as
+				| { ok?: unknown; err?: unknown }
+				| undefined
+			if (result && typeof result === 'object' && 'err' in result) throw new ReplyError(result.err)
+			this.backoff.succeeded(key, action === 'reconcile' ? RECONCILE_GAP_MS : 0)
+			this.streak.delete(token)
+			this.log(`[keeper] ${action} ${token} -> ${JSON.stringify(result)}`)
+		} catch (e) {
+			const message = String(e)
+			if (isContention(message)) return this.contended(token, key, action, message)
+			// Our own message failed the step (it may have stamped `failed_since`).
+			if (e instanceof ReplyError) this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
+			this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
+			this.backoff.failed(key)
+			this.log(`[keeper] ${action} ${token} failed: ${message}`)
+			if (this.backoff.alerting(key)) {
+				this.alert(key, `${action} ${token} failed ${this.backoff.failures(key)} times; retrying hourly, needs an operator`)
+			}
 		}
 	}
 
@@ -195,93 +542,27 @@ export class Keeper {
 	 * itself is used when estimation fails and on every retry, so a low estimate cannot keep
 	 * starving a step (a starved step counts as a failure towards the unwind timeout).
 	 */
-	private async gasFor(tx: TransactionBuilder<unknown>, what: string, estimate: boolean): Promise<bigint> {
-		const { maxGas } = this.opts
+	private async gasFor(tx: KeeperTx, what: string, estimate: boolean): Promise<bigint> {
+		const { maxGas } = this.o
 		if (!estimate) return maxGas
 		try {
 			await withTimeout(tx.calculateGas(), READ_MS, `${what} gas estimate`)
-			const gas = (BigInt(tx.gasInfo.min_limit.toString()) * 3n) / 2n
+			const gas = (BigInt(tx.gasInfo!.min_limit.toString()) * 3n) / 2n
 			return gas < maxGas ? gas : maxGas
-		} catch {
+		} catch (e) {
+			if (isContention(String(e))) throw new ContendedError(String(e))
 			return maxGas
 		}
 	}
 
-	private balance(): Promise<bigint> {
-		return this.read(this.api.balance.findOut(this.signer.address), 'keeper balance').then((b) => b.toBigInt())
-	}
-
-	/** One pass over every unsettled launch; returns the actions taken. */
-	async tick(): Promise<KeeperResult[]> {
-		if (this.running) return []
-		this.running = true
-		try {
-			const head = (await this.read(this.api.rpc.chain.getHeader(), 'head')).number.toNumber()
-			await this.refreshTokens()
-			let balance = await this.balance()
-			const done: KeeperResult[] = []
-			for (const token of this.tokens) {
-				if (this.settled.has(token)) continue
-				let info: LaunchView | null
-				try {
-					info = (await this.read(this.svc.queries.LaunchInfo(token).call(), 'LaunchInfo')) as LaunchView | null
-				} catch (e) {
-					// One unreadable launch must not hide the others.
-					this.log(`[keeper] cannot read ${token}: ${String(e)}`)
-					continue
-				}
-				if (!info) continue
-				if (isSettled(info)) {
-					this.settled.add(token)
-					continue
-				}
-				let action = decide(info, head)
-				// An unwind the contract keeps refusing must not park a launch that can still graduate.
-				if (action === 'unwind' && info.fail_retryable && !this.backoff.ready(`${token}:unwind`)) action = 'graduate'
-				const key = `${token}:${action}`
-				if (action === 'none' || !this.backoff.ready(key)) continue
-
-				// Spend guards: neither is the launch's fault, so neither counts as a failure.
-				const { maxGas, valuePerGas, keepAlivePlanck, budget } = this.opts
-				if (balance < maxGas * valuePerGas + keepAlivePlanck) {
-					this.alert('balance', `keeper ${this.signer.address} holds ${balance} planck, too little to send; top it up`)
-					break
-				}
-				const tx = this.svc.functions[FN[action]](token).withAccount(this.signer)
-				const gas = await this.gasFor(tx, FN[action], this.backoff.failures(key) === 0)
-				const cost = gas * valuePerGas
-				if (!budget.covers(cost)) {
-					this.alert('budget', `daily keeper budget reached; not sending ${action} ${token}`)
-					break
-				}
-				try {
-					tx.withGas(gas)
-					const { response } = await withTimeout(tx.signAndSend(), 60_000, `${FN[action]} submit`)
-					const result = (await withTimeout(response(), 120_000, `${FN[action]} reply`)) as
-						| { ok?: unknown; err?: unknown }
-						| undefined
-					if (result && 'err' in result) throw new Error(JSON.stringify(result.err))
-					this.backoff.succeeded(key, action === 'reconcile' ? RECONCILE_GAP_MS : 0)
-					this.log(`[keeper] ${action} ${token} -> ${JSON.stringify(result)}`)
-					done.push({ token, action, result })
-				} catch (e) {
-					// One stuck launch must not block the others; retried with exponential backoff.
-					this.backoff.failed(key)
-					this.log(`[keeper] ${action} ${token} failed: ${String(e)}`)
-					if (this.backoff.alerting(key)) {
-						this.alert(key, `${action} ${token} failed ${this.backoff.failures(key)} times; retrying hourly, needs an operator`)
-					}
-				}
-				// Charge what the message really took (unused gas is refunded); if the balance
-				// cannot be read, assume all of it.
-				const after = await this.balance().catch(() => balance - cost)
-				budget.spend(balance > after ? balance - after : 0n)
-				balance = after
-			}
-			this.lastTickAt = Date.now()
-			return done
-		} finally {
-			this.running = false
+	/** For /health. */
+	status() {
+		const count = (p: Place) => [...this.place.values()].filter((x) => x === p).length
+		return {
+			address: this.signer.address,
+			balance: this.balance?.toString() ?? null,
+			inFlight: this.inflight.size,
+			launches: { driving: count('hot'), trading: count('cold'), new: count('fresh'), finished: count('terminal') },
 		}
 	}
 }

@@ -1,5 +1,5 @@
 import { HttpError } from './app.ts'
-import { withTimeout } from './keeper.ts'
+import { describeError, withTimeout } from './util.ts'
 import type { DailyBudget, IssueLimiter, StateFile, VoucherRecord } from './rate-limit.ts'
 
 type Hex = `0x${string}`
@@ -260,23 +260,7 @@ export class Issuer<Tx = unknown> {
 	}
 }
 
-/** A readable one-line description of anything thrown, including chain error objects. */
-export function describeError(e: unknown): string {
-	if (e instanceof Error) return e.message || e.name
-	if (typeof e === 'string') return e
-	if (e && typeof e === 'object') {
-		const o = e as { method?: unknown; name?: unknown; docs?: unknown }
-		if (typeof o.method === 'string' || typeof o.name === 'string') {
-			return `${String(o.method ?? o.name)}${typeof o.docs === 'string' && o.docs ? `: ${o.docs}` : ''}`
-		}
-		try {
-			return JSON.stringify(e, (_, x) => (typeof x === 'bigint' ? x.toString() : x))
-		} catch {
-			// fall through
-		}
-	}
-	return String(e)
-}
+export { describeError }
 
 /** The part of a polkadot-js extrinsic `submitTx` uses. */
 export type Signable<Result> = {

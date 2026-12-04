@@ -114,6 +114,12 @@ export function loadConfig(env: Env) {
 		stateFileInit: yesNo(env, 'STATE_FILE_INIT'),
 		keeperMs: num(env, 'KEEPER_INTERVAL_MS', '6000', 1000, 600_000),
 		keeperMaxGas: BigInt(num(env, 'KEEPER_MAX_GAS', '700000000000', 1e9, 750e9)),
+		// Tip on every keeper transaction, doubled per consecutive failed or blocked attempt on a
+		// launch up to the maximum, so a griefer's 1-planck tip cannot order it behind (H-01).
+		keeperTipPlanck: vara(env, 'KEEPER_TIP_VARA', '0.01', 0, 100),
+		keeperMaxTipPlanck: vara(env, 'KEEPER_MAX_TIP_VARA', '1', 0, 1000),
+		// Own failures retried in the next block before exponential backoff starts.
+		keeperFastRetries: num(env, 'KEEPER_FAST_RETRIES', '3', 0, 20),
 		keeperDailyBudgetPlanck: vara(env, 'KEEPER_DAILY_BUDGET_VARA', '2000', 0.001, 1e9),
 	}
 }

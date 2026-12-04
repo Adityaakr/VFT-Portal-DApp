@@ -14,7 +14,7 @@ import { HttpError, createHandler } from './app.ts'
 import { ReplayGuard } from './auth.ts'
 import { isDevChain, isDevSeed, loadConfig } from './config.ts'
 import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
-import { Keeper, withTimeout } from './keeper.ts'
+import { Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -89,12 +89,23 @@ async function main() {
 	sails.setApi(api)
 	sails.setProgramId(cfg.launchpad)
 	const launchpad = sails.services.Launchpad.queries
-	const keeper = new Keeper(api, sails, keeperSigner, {
-		valuePerGas,
-		maxGas: cfg.keeperMaxGas,
-		budget: new DailyBudget(cfg.keeperDailyBudgetPlanck, store.ok ? store.data.keeperBudget : undefined, saveQuietly),
-		keepAlivePlanck: api.existentialDeposit.toBigInt(),
-	})
+	const keeper = new Keeper(
+		{
+			head: async () => (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber(),
+			balance: async () => (await read(api.balance.findOut(keeperSigner.address), 'keeper balance')).toBigInt(),
+		},
+		sails.services.Launchpad as unknown as LaunchpadPort,
+		keeperSigner,
+		{
+			valuePerGas,
+			maxGas: cfg.keeperMaxGas,
+			budget: new DailyBudget(cfg.keeperDailyBudgetPlanck, store.ok ? store.data.keeperBudget : undefined, saveQuietly),
+			keepAlivePlanck: api.existentialDeposit.toBigInt(),
+			tipPlanck: cfg.keeperTipPlanck,
+			maxTipPlanck: cfg.keeperMaxTipPlanck,
+			fastRetries: cfg.keeperFastRetries,
+		}
+	)
 
 	const send = (tx: SubmittableExtrinsic<'promise'>) =>
 		submitTx(tx, issuer, {
@@ -205,9 +216,22 @@ async function main() {
 				: `[voucher] TRUST_PROXY_HOPS=${cfg.proxyHops}: per-IP limits use the ${cfg.proxyHops}. X-Forwarded-For entry from the right`
 		)
 	})
+	// One pass per block, so a retry can go out in the very next block (H-01); the interval is a
+	// fallback should the head subscription stall.
+	const tick = (head?: number) => keeper.tick(head).catch((e) => console.error(`[keeper] tick failed: ${describeError(e)}`))
+	api.rpc.chain.subscribeNewHeads((h) => void tick(h.number.toNumber())).catch((e) =>
+		console.error(`[keeper] cannot follow new blocks, polling every ${cfg.keeperMs} ms: ${describeError(e)}`)
+	)
 	setInterval(() => {
-		keeper.tick().catch((e) => console.error('[keeper] tick failed', e))
+		if (Date.now() - keeper.lastTickAt >= cfg.keeperMs) void tick()
 	}, cfg.keeperMs)
+	// Events bring launches that need the keeper into the next pass, whatever the scan order.
+	const events = sails.services.Launchpad.events
+	const watch = (name: string, f: (e: Record<string, unknown>) => void) =>
+		events[name].subscribe(f).catch((e: unknown) => console.error(`[keeper] cannot watch ${name} events: ${describeError(e)}`))
+	watch('Ready', (e) => keeper.wake(e.token as HexString))
+	watch('TradeStuck', (e) => keeper.wake(e.token as HexString))
+	watch('GraduationFailed', (e) => keeper.onGraduationFailed(e.token as HexString, e))
 	setInterval(() => {
 		issuerService.sweep().catch((e) => console.error(`[voucher] sweep failed: ${describeError(e)}`))
 	}, SWEEP_MS)

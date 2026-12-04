@@ -520,3 +520,23 @@ test('a missing state file is reported, and in production disables issuing until
 	assert.equal(loadConfig({ ...base, STATE_FILE_INIT: 'yes' }).stateFileInit, true)
 	assert.throws(() => loadConfig({ ...base, STATE_FILE_INIT: 'true' }), /yes or no/)
 })
+
+test('contested attempts never grow the backoff; own failures get fast retries first (H-01)', () => {
+	let now = 0
+	const b = new Backoff(1000, 60_000, 12, () => now, 2)
+	for (let i = 0; i < 20; i++) {
+		b.contended('t:graduate')
+		assert.equal(b.ready('t:graduate'), true, `contested attempt ${i}: retry at once`)
+	}
+	assert.equal(b.failures('t:graduate'), 0)
+	b.failed('t:graduate')
+	assert.equal(b.ready('t:graduate'), true, 'fast retry 1')
+	b.failed('t:graduate')
+	assert.equal(b.ready('t:graduate'), true, 'fast retry 2')
+	b.failed('t:graduate')
+	assert.equal(b.ready('t:graduate'), false, 'then the backoff')
+	now += 2000
+	assert.equal(b.ready('t:graduate'), true)
+	b.reset('t:graduate')
+	assert.equal(b.failures('t:graduate'), 0)
+})
