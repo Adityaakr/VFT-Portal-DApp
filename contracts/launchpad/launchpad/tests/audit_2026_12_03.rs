@@ -637,3 +637,105 @@ async fn m06_fee_terms_are_capped() {
     let shrink = h.svc().set_raise_target(vara(RAISE_VARA) / 2).with_params(admin).await;
     assert!(err_text(&shrink).contains("BadConfig"), "a smaller raise cannot lift the fee over its cap");
 }
+
+// ------------------------------------------------------------------------------- M-07
+
+async fn try_launch(h: &Harness, m: launchpad_client::TokenMeta) -> String {
+    let res = h.svc().launch(m, [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
+    if matches!(res, Ok(Ok(_))) { String::from("accepted") } else { err_text(&res) }
+}
+
+/// M-07 (P2C-07, P5-08): look-alike names, reused symbols, reserved brands and markup were all
+/// accepted next to the originals. Every case from the report is now refused, and honest
+/// distinct names still pass.
+#[tokio::test]
+async fn m07_look_alikes_reused_symbols_and_reserved_names_are_refused() {
+    let h = setup().await;
+    for (name, symbol) in [("Pepe Coin", "PEPE"), ("Illuminati", "ILL"), ("DOGECOIN", "DOGE")] {
+        assert_eq!(try_launch(&h, meta(name, symbol)).await, "accepted", "{name}");
+    }
+    let names = [
+        "Pepe Coin.", "Pepe Coin'", "Pepe-Coin", "Pepe_Coin", "PepeCoin", "Pepe C0in", "Pepe Coln", "Pepe",
+        "Pepe Official", "Pepe (Official)", "The Real Pepe", "P e p e", "IIIuminati", "lIluminati", "D0GECOIN",
+        "DOGECOlN",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        let out = try_launch(&h, meta(name, &format!("X{i}A"))).await;
+        assert!(out.contains("NameTaken") || out.contains("BadName"), "{name}: {out}");
+    }
+    for symbol in ["PEPE", "pepe", "PEP3", "ILL", "1LL", "DOGE", "D0GE"] {
+        let out = try_launch(&h, meta("Fresh Name", symbol)).await;
+        assert!(out.contains("SymbolTaken") || out.contains("BadSymbol"), "{symbol}: {out}");
+    }
+    for (name, symbol) in [
+        ("Tokenator Official", "TKNO"),
+        ("Wrapped VARA", "WV"),
+        ("Fresh One", "WVARA"),
+        ("Vara Network", "VN"),
+        ("Tether USD", "TUSD"),
+        ("Fresh Two", "USDT"),
+        ("Bitcoin Gold", "BG"),
+    ] {
+        let out = try_launch(&h, meta(name, symbol)).await;
+        assert!(out.contains("ReservedName"), "{name}/{symbol}: {out}");
+    }
+    for name in ["<b>Bold</b>", "<img src=x onerror=alert(1)>", "[click](https://evil.example)", "=1+1", "-1", "\"quoted\""] {
+        let out = try_launch(&h, meta(name, "MK")).await;
+        assert!(out.contains("BadName"), "{name}: {out}");
+    }
+    for symbol in ["<svg/onload=1>", "=HYPERLINK", "A B", "", "SEVENTEENCHARSXXX"] {
+        let out = try_launch(&h, meta("Markup Free", symbol)).await;
+        assert!(out.contains("BadSymbol"), "{symbol}: {out}");
+    }
+    assert!(h.svc().symbol_taken("p3pe".into()).await.unwrap());
+    assert!(h.svc().symbol_taken("usdt".into()).await.unwrap());
+    assert!(!h.svc().symbol_taken("FRSH".into()).await.unwrap());
+    for (name, symbol) in [("Moon Rocket", "MOON"), ("Sun Rocket", "SUN"), ("Pepe Classic", "PEPEC")] {
+        assert_eq!(try_launch(&h, meta(name, symbol)).await, "accepted", "{name}");
+    }
+}
+
+/// P2C-11 / P2C-12: the image had no scheme rule and links only needed an `https://` prefix;
+/// the description took invisible and bidi characters but refused a line break.
+#[tokio::test]
+async fn p2c11_12_links_and_descriptions_are_plain() {
+    let h = setup().await;
+    let mut i = 0u32;
+    let mut with = |edit: &dyn Fn(&mut launchpad_client::TokenMeta)| {
+        i += 1;
+        let mut m = meta(&format!("Link Case {}", (b'a' + i as u8) as char), &format!("LC{}", (b'A' + i as u8) as char));
+        edit(&mut m);
+        m
+    };
+    let bad_images = ["javascript:alert(1)", "data:image/png;base64,AAAA", "http://tracker.example/p.gif", "ipfs://short", ""];
+    for image in bad_images {
+        let out = try_launch(&h, with(&|m| m.image = image.into())).await;
+        assert!(out.contains("BadLink"), "image {image}: {out}");
+    }
+    let bad_links = [
+        "https://tokenator.club@evil.example/x",
+        "https://",
+        "https://evil.example/\"><script>",
+        "https://evil.example/<x>",
+        "https://localhost/x",
+        "javascript:alert(1)",
+        "https://-bad-.example",
+    ];
+    for link in bad_links {
+        let out = try_launch(&h, with(&|m| m.website = Some(link.into()))).await;
+        assert!(out.contains("BadLink"), "link {link}: {out}");
+    }
+    let out = try_launch(&h, with(&|m| m.website = Some(format!("https://a.example/{}", "x".repeat(300))))).await;
+    assert!(out.contains("LinkTooLong"), "{out}");
+    for text in ["zero\u{200B}width", "bidi\u{200F}mark", "line\u{2028}sep", "tag\u{E0041}", "blank\u{3164}", "stack e\u{301}\u{301}\u{301}", "cr\r"] {
+        let out = try_launch(&h, with(&|m| m.description = text.into())).await;
+        assert!(out.contains("BadDescription"), "{text:?}: {out}");
+    }
+    let ok = try_launch(&h, with(&|m| {
+        m.description = "Two lines,\nboth fine. Café é.".into();
+        m.image = "https://images.example/logo.png".into();
+        m.website = Some("https://tokenator-fan.example/about?x=1#top".into());
+    }))
+    .await;
+    assert_eq!(ok, "accepted");
+}

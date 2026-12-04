@@ -160,7 +160,7 @@ async fn hostile_metadata_is_rejected() {
     let mut link = meta("Bad Link", "BL");
     link.website = Some("javascript:alert(1)".into());
     let res = h.svc().launch(link, [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
-    assert!(err_text(&res).contains("LinkTooLong"), "{}", err_text(&res));
+    assert!(err_text(&res).contains("BadLink"), "{}", err_text(&res));
 }
 
 /// Whatever gas an `unwind` carries, another launch's wVARA is never spent. If the unwind is

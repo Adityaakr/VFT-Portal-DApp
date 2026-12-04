@@ -459,7 +459,7 @@ async fn fb_limits_and_name_uniqueness() {
     assert!(err_text(&r).contains("BadDescription"));
     // case / whitespace / unicode
     assert!(launch("Doge".into(), "D1", 0).await.unwrap().is_ok());
-    assert!(err_text(&launch(" DOGE ".into(), "D2", 0).await).contains("NameTaken"));
+    assert!(err_text(&launch("DOGE.".into(), "D2", 0).await).contains("NameTaken"));
     let homoglyphs = [
         ("Ｄｏｇｅ", "fullwidth"),
         ("Dоge", "cyrillic o"),
@@ -477,10 +477,10 @@ async fn fb_limits_and_name_uniqueness() {
         }
     }
     println!("look-alike names accepted next to 'Doge': {accepted:?}");
-    // Only the genuinely different ASCII name "Do ge" may pass; every Unicode look-alike is refused.
-    assert!(accepted.iter().all(|l| *l == "inner space"), "look-alikes accepted: {accepted:?}");
-    // symbol uniqueness is not enforced
-    assert!(launch("Other".into(), "D1", 0).await.unwrap().is_ok());
+    // Every look-alike is refused, the inner-space one included (M-07).
+    assert!(accepted.is_empty(), "look-alikes accepted: {accepted:?}");
+    // symbols are unique too (M-07)
+    assert!(err_text(&launch("Other".into(), "D1", 0).await).contains("SymbolTaken"));
     // oversized metadata (image URL is unbounded)
     let mut m = meta("Huge Image", "HI");
     m.image = "i".repeat(60_000);

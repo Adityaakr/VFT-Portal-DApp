@@ -167,7 +167,7 @@ pub fn meta(name: &str, symbol: &str) -> TokenMeta {
         name: name.into(),
         symbol: symbol.into(),
         description: "A curve-launched token".into(),
-        image: "ipfs://image".into(),
+        image: "ipfs://bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku".into(),
         website: None,
         telegram: None,
         twitter: None,

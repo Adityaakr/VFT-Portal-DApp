@@ -293,6 +293,8 @@ pub struct State {
     pub launches: HashMap<ActorId, Launch>,
     pub launch_order: Vec<ActorId>,
     pub names: HashSet<String>,
+    /// Look-alike keys of every symbol launched (audit 2026-12-03, M-07).
+    pub symbols: HashSet<String>,
     pub last_launch_by_creator: HashMap<ActorId, u32>,
     /// Sell proceeds below the existential deposit, claimable once they add up to it.
     pub pending_payouts: HashMap<(ActorId, ActorId), u128>,
@@ -338,6 +340,7 @@ impl State {
             launches: HashMap::new(),
             launch_order: Vec::new(),
             names: HashSet::new(),
+            symbols: HashSet::new(),
             last_launch_by_creator: HashMap::new(),
             pending_payouts: HashMap::new(),
             total_liabilities: 0,

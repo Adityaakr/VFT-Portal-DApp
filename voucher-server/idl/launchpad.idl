@@ -282,6 +282,8 @@ service Launchpad {
   query PendingPayout : (token: actor_id, who: actor_id) -> u128;
   query QuoteBuy : (token: actor_id, vara_in: u128) -> Quote;
   query QuoteSell : (token: actor_id, tokens_in: u256) -> Quote;
+  /// Whether `symbol` (up to look-alikes) is taken or reserved.
+  query SymbolTaken : (symbol: str) -> bool;
   query TotalLiabilities : () -> u128;
 
   events {
