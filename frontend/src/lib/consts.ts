@@ -1,4 +1,29 @@
 import { HexString } from '@gear-js/api'
+import { deployEnv, stagingProblems } from '../../env-check.mjs'
+
+/**
+ * `production`, `staging` or `development` (NEXT_PUBLIC_DEPLOY_ENV; env-check.mjs refuses a bad
+ * value at build time). Every value below is read as a literal `process.env.NEXT_PUBLIC_*`, so it
+ * is the one inlined into the bundle.
+ */
+export const DEPLOY_ENV = deployEnv({
+	NEXT_PUBLIC_DEPLOY_ENV: process.env.NEXT_PUBLIC_DEPLOY_ENV,
+	NODE_ENV: process.env.NODE_ENV,
+})
+
+// A staging bundle never runs on a production fallback below or against a production service
+// (audit L1-06). next.config.mjs already refuses to build such a configuration; this is the same
+// check where the values are used.
+if (DEPLOY_ENV === 'staging') {
+	const problems = stagingProblems({
+		NEXT_PUBLIC_EXPLORER: process.env.NEXT_PUBLIC_EXPLORER,
+		NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS: process.env.NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS,
+		NEXT_PUBLIC_VOUCHER_API: process.env.NEXT_PUBLIC_VOUCHER_API,
+		NEXT_PUBLIC_LAUNCHPAD_ADDRESS: process.env.NEXT_PUBLIC_LAUNCHPAD_ADDRESS,
+		NEXT_PUBLIC_CONTRACT_ADDRESS: process.env.NEXT_PUBLIC_CONTRACT_ADDRESS,
+	})
+	if (problems.length) throw new Error(`Staging build misconfigured: ${problems.join('; ')}`)
+}
 
 const publicEnv = (value: string | undefined, fallback: string) =>
 	value && value.trim() ? value : fallback
