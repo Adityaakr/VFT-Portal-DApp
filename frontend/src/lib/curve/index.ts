@@ -56,8 +56,16 @@ export const lockHeld = (launch: Launch, headBlock?: number) =>
 export const isTradable = (launch: Launch | null | undefined, headBlock?: number) =>
 	!!launch && launch.state === 'Trading' && !launch.busy && !lockHeld(launch, headBlock)
 
+/**
+ * States in which `sell` is a fee-free, pro-rata redemption of the VARA the launch still holds:
+ * an unwound graduation (`Aborted`) and one whose pool VARA a pair kept (`Stuck`). The contract
+ * prices it; the UI always shows the on-chain `quote_sell`.
+ */
+const REDEEM_STATES = ['Aborted', 'Stuck']
+export const isRedeemState = (launch: Launch | null | undefined) => !!launch && REDEEM_STATES.includes(String(launch.state))
+
 export const canSell = (launch: Launch | null | undefined, headBlock?: number) =>
-	!!launch && (launch.state === 'Trading' || launch.state === 'Aborted') && !launch.busy && !lockHeld(launch, headBlock)
+	!!launch && (launch.state === 'Trading' || isRedeemState(launch)) && !launch.busy && !lockHeld(launch, headBlock)
 
 /** A trade whose token transfer never settled: flagged stuck, or past the block it could still
  * be waiting on. Anyone may send `reconcile` for it (mirrors the keeper's rule). */
@@ -90,14 +98,19 @@ export const rivrdexPoolUrl = (pair: string) => `${rivrdexBase()}/pool/${encodeU
 export const rivrdexTradeUrl = (token: string, pair: string) =>
 	`${rivrdexBase()}/trade?token=${encodeURIComponent(token)}&pair=${encodeURIComponent(pair)}`
 
-export const STATUS_LABEL: Record<CurveStatus, string> = {
+export const STATUS_LABEL: Record<CurveStatus | 'Stuck', string> = {
 	Trading: 'On curve',
 	Ready: 'Curve complete',
 	Graduating: 'Graduating',
 	Graduated: 'Graduated',
 	Failed: 'Graduation paused',
-	Aborted: 'Sell-back only',
+	Aborted: 'Redeem only',
+	Stuck: 'Graduation stuck',
 }
+
+/** Label of a launch state; a state this build does not know yet gets a neutral label, not a crash. */
+export const statusLabel = (state: unknown): string =>
+	(STATUS_LABEL as Record<string, string>)[String(state)] ?? 'Closed'
 
 export const GRAD_STEP_INDEX: Record<string, number> = {
 	WrapVara: 1,
@@ -126,6 +139,11 @@ const BEFORE_DEPOSIT_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'A
  */
 export const isUnwindableNow = (launch: Launch, headBlock?: number) => {
 	if (headBlock === undefined || lockHeld(launch, headBlock) || launch.busy) return false
+	// `Stuck` (the pair kept the pool VARA): unwind takes back what RivrDEX returned once the
+	// launch's graduation timeout has passed since the failure. Provisional until the contract's
+	// rule is published in the IDL; gas estimation refuses a call that would fail before signing.
+	if (String(launch.state) === 'Stuck')
+		return launch.failed_since !== null && headBlock >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
 	if (launch.state !== 'Failed') return false
 	if (!BEFORE_DEPOSIT_STEPS.includes(String(launch.step))) return false
 	if (launch.liquidity_added || launch.pre_add_balances !== null) return false

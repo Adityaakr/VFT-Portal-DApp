@@ -662,6 +662,12 @@ export function CurveTokenView({ token, meta: rawMeta }: { token: HexString; met
 					{launch.fail_retryable ? 'Anyone can retry it from the trade panel.' : 'It cannot be retried; it can be unwound once eligible.'}
 				</p>
 			)}
+			{String(launch.state) === 'Stuck' && (
+				<p className="rounded-xl border border-[#FF4F4F]/50 bg-[#FF4F4F]/[8%] px-4 py-3 text-[13px] text-[#FF4F4F]">
+					Graduation is stuck: the RivrDEX pair kept the pool VARA without creating the pool. Holders can redeem their
+					tokens for the VARA the launch still holds; after the graduation timeout anyone can unwind it.
+				</p>
+			)}
 			<div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:grid-rows-[auto_1fr] xl:grid-cols-[300px_minmax(0,1fr)_360px]">
 				{/* The feed matches the centre column's height and scrolls inside itself; it never drives row height. */}
 				<div className="relative hidden min-w-0 xl:col-start-1 xl:row-span-2 xl:row-start-1 xl:block xl:self-stretch">

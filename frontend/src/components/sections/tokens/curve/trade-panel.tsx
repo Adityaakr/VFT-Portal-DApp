@@ -17,6 +17,7 @@ import {
 	GRAD_STEP_INDEX,
 	GRAD_STEPS_TOTAL,
 	isReconcilable,
+	isRedeemState,
 	isTradable,
 	isUnwindableNow,
 	minOutWithSlippage,
@@ -72,8 +73,17 @@ function parseAmount(side: Side, raw: string, decimals: number | undefined): big
 	}
 }
 
+/** What a redemption is, per state. Amounts always come from the contract's own `quote_sell`. */
+const REDEEM_TEXT: Record<string, string> = {
+	Aborted:
+		'Graduation was unwound and buying is closed. Redeeming returns your share of the VARA this launch holds, in proportion to the tokens you hand back, with no fee.',
+	Stuck:
+		'The RivrDEX pair kept this launch’s pool VARA without creating the pool, so graduation cannot finish and buying is closed. Redeeming returns your share of the VARA this launch still holds, in proportion to the tokens you hand back, with no fee. After the graduation timeout anyone can unwind to recover what RivrDEX returns.',
+}
+
 export function TradePanel({ token, launch, symbol }: Props) {
-	const aborted = launch.state === 'Aborted'
+	// Sell-only: an unwound or stuck launch, where selling is a fee-free pro-rata redemption.
+	const aborted = isRedeemState(launch)
 	const [side, setSide] = useState<Side>(aborted ? 'sell' : 'buy')
 	const [amount, setAmount] = useState('')
 	// Exact balance chosen with the 100 % chip, so no dust is left behind.
@@ -105,7 +115,9 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const priceAfter = quote ? big(quote.price_after_e18) : price
 	const impactBps = price > ZERO ? Math.abs(Number(((priceAfter - price) * BigInt(10000)) / price)) : 0
 	const feePct = (Number(launch.fee_bps) / 100).toString()
-	const highImpact = !!quote && impactBps > CURVE.IMPACT_CONFIRM_BPS
+	const sellWord = aborted ? 'Redeem' : 'Sell'
+	// A redemption is pro rata, not a curve trade: it has no price impact to confirm.
+	const highImpact = !aborted && !!quote && impactBps > CURVE.IMPACT_CONFIRM_BPS
 	const tradeKey = `${side}:${amountUnits}`
 	const impactAccepted = impactAcceptedFor === tradeKey
 
@@ -146,7 +158,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 
 	const onSubmit = () => {
 		if (!walletAccount) return setWalletOpen(true)
-		return run(side === 'buy' ? 'Buying' : 'Approve 1/2, then sell 2/2', async () => {
+		return run(side === 'buy' ? 'Buying' : `Approve 1/2, then ${sellWord.toLowerCase()} 2/2`, async () => {
 			if (side === 'buy') {
 				const receipt = await buy(token, amountUnits, minOut)
 				alert.success(
@@ -156,10 +168,11 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				)
 			} else {
 				const { receipt, deferred } = await sell(token, amountUnits, minOut)
+				const done = aborted ? 'Redeemed' : 'Sold'
 				alert.success(
 					deferred
-						? `Sold. ${formatVara(big(receipt.vara))} VARA is held for you until your payouts reach 1 VARA; claim it below.`
-						: `Sold for ${formatVara(big(receipt.vara))} VARA`
+						? `${done}. ${formatVara(big(receipt.vara))} VARA is held for you until your payouts reach 1 VARA; claim it below.`
+						: `${done} for ${formatVara(big(receipt.vara))} VARA`
 				)
 			}
 			setAmount('')
@@ -182,7 +195,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const onUnwind = () =>
 		run('Unwinding', async () => {
 			await unwind(token)
-			alert.success('Graduation unwound. Holders can now sell back at the curve price.')
+			alert.success('Graduation unwound. Holders can now redeem their tokens for the VARA the launch holds.')
 		})
 
 	if (launch.state === 'Graduated') {
@@ -215,13 +228,11 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				}}
 				options={[
 					{ value: 'buy', label: 'Buy', disabled: aborted },
-					{ value: 'sell', label: 'Sell' },
+					{ value: 'sell', label: sellWord },
 				]}
 			/>
 			{aborted && (
-				<p className="text-[12px] text-[#FDFDFD]/80">
-					Graduation was unwound. You can sell back at the frozen curve price; buying is closed.
-				</p>
+				<p className="text-[12px] text-[#FDFDFD]/80">{REDEEM_TEXT[String(launch.state)] ?? REDEEM_TEXT.Aborted}</p>
 			)}
 
 			<Input
@@ -285,8 +296,8 @@ export function TradePanel({ token, launch, symbol }: Props) {
 						out > ZERO ? (side === 'buy' ? `${fmtTokens(out)} ${symbol}` : `${formatVara(out)} VARA`) : '—'
 					}
 				/>
-				<Row label="Price impact" value={quote ? `${(impactBps / 100).toFixed(2)} %` : '—'} />
-				<Row label={`Fee ${feePct} %`} value={quote ? `${formatVara(big(quote.fee_vara))} VARA` : '—'} />
+				{!aborted && <Row label="Price impact" value={quote ? `${(impactBps / 100).toFixed(2)} %` : '—'} />}
+				<Row label={aborted ? 'Fee' : `Fee ${feePct} %`} value={quote ? `${formatVara(big(quote.fee_vara))} VARA` : '—'} />
 				<Row
 					label="Min received"
 					value={
@@ -372,13 +383,13 @@ export function TradePanel({ token, launch, symbol }: Props) {
 					) : side === 'buy' ? (
 						`Buy ${symbol}`
 					) : (
-						`Sell ${symbol}`
+						`${sellWord} ${symbol}`
 					)}
 				</button>
 			)}
-			{side === 'sell' && !aborted && (
+			{side === 'sell' && (
 				<p className="text-center text-[11px] text-[#FDFDFD]/60">
-					Selling takes two signatures: an approval, then the sale.
+					{aborted ? 'Redeeming' : 'Selling'} takes two signatures: an approval, then the {aborted ? 'redemption' : 'sale'}.
 				</p>
 			)}
 			<p className="text-center text-[11px] text-[#FDFDFD]/60">

@@ -1,6 +1,6 @@
 'use client'
 
-import { STATUS_LABEL } from '@/lib/curve'
+import { statusLabel } from '@/lib/curve'
 import type { Launch } from '@/lib/sails/launchpad'
 import { cn } from '@/lib/utils'
 
@@ -13,7 +13,7 @@ export function StatusBadge({ launch, className }: { launch: Launch; className?:
 				className
 			)}
 		>
-			{STATUS_LABEL[launch.state]}
+			{statusLabel(launch.state)}
 		</span>
 	)
 }

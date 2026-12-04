@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest'
+
+import { canGraduateNow, canSell, isRedeemState, isTradable, isUnwindableNow, statusLabel } from '@/lib/curve'
+import type { Launch } from '@/lib/sails/launchpad'
+import { makeLaunch } from './fixtures/launch'
+
+// The contract adds `Stuck`, and makes selling on Aborted/Stuck launches a pro-rata redemption.
+const withState = (state: string, over: Partial<Launch> = {}) => makeLaunch({ ...over, state: state as Launch['state'] })
+
+describe('launch states the UI did not know about', () => {
+	it('labels Stuck and survives an unknown state', () => {
+		expect(statusLabel('Stuck')).toBe('Graduation stuck')
+		expect(statusLabel('Aborted')).toBe('Redeem only')
+		expect(statusLabel('SomethingNew')).toBe('Closed')
+		expect(statusLabel(undefined)).toBe('Closed')
+	})
+
+	it('treats Aborted and Stuck as redeem-only: no buys, sells allowed', () => {
+		for (const state of ['Aborted', 'Stuck']) {
+			const l = withState(state)
+			expect(isRedeemState(l)).toBe(true)
+			expect(canSell(l, 10)).toBe(true)
+			expect(isTradable(l, 10)).toBe(false)
+			expect(canGraduateNow(l, 10)).toBe(false)
+		}
+		expect(isRedeemState(withState('Trading'))).toBe(false)
+	})
+
+	it('closes everything on an unknown state', () => {
+		const l = withState('SomethingNew')
+		expect(isRedeemState(l)).toBe(false)
+		expect(canSell(l, 10)).toBe(false)
+		expect(isTradable(l, 10)).toBe(false)
+		expect(canGraduateNow(l, 10)).toBe(false)
+		expect(isUnwindableNow(l, 10_000)).toBe(false)
+	})
+
+	it('offers Unwind on a Stuck launch only after its timeout', () => {
+		const l = withState('Stuck', { failed_since: 100, graduation_timeout_blocks: 50 })
+		expect(isUnwindableNow(l, 149)).toBe(false)
+		expect(isUnwindableNow(l, 150)).toBe(true)
+		expect(isUnwindableNow({ ...l, busy: null, lock: true, lock_expires_at: 1000 }, 150)).toBe(false)
+	})
+})

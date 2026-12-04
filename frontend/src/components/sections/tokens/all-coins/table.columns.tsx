@@ -196,7 +196,7 @@ export function CoinStatus({ token }: { token: Token }) {
 		READY: 'Curve complete',
 		GRADUATING: 'Graduating',
 		FAILED: 'Paused',
-		ABORTED: 'Sell-back',
+		ABORTED: 'Redeem only',
 	}
 	if (OTHER[launch.status]) {
 		return (
@@ -204,6 +204,14 @@ export function CoinStatus({ token }: { token: Token }) {
 				<span className="font-ps2p w-max rounded-sm bg-white p-1 text-[8px] uppercase text-black">
 					{OTHER[launch.status]}
 				</span>
+			</div>
+		)
+	}
+	// A status this build does not know (the contract and indexer may add states) is not shown as live.
+	if (launch.status !== 'TRADING' && launch.status !== 'STUCK' && launch.status !== 'GRADUATED') {
+		return (
+			<div className="flex justify-center">
+				<span className="font-ps2p w-max rounded-sm bg-white p-1 text-[8px] uppercase text-black">Closed</span>
 			</div>
 		)
 	}
