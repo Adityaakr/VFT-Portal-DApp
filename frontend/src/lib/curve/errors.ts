@@ -58,7 +58,7 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	// Claims and payouts
 	NothingToClaim: 'There is nothing to claim.',
 	BelowExistentialDeposit:
-		'The payout is below the network’s existential deposit (1 VARA) for an empty account and is kept for you; claim it once your account holds VARA.',
+		'The amount is below the network’s existential deposit (1 VARA), which cannot be sent to an account. It is kept for you and can be claimed once your pending amounts for this token reach 1 VARA.',
 	// Generic
 	InsufficientGas: 'The message did not carry enough gas for this step. Nothing was changed; please try again.',
 	Unauthorized: 'This account is not allowed to do that.',

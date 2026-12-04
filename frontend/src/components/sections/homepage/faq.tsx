@@ -13,6 +13,7 @@ import {
 	ALLOWANCE_RISK,
 	DEFAULT_SPLIT,
 	POOL_RISK,
+	STUCK_POOL_RISK,
 	WVARA_RISK,
 	graduationFeeText,
 	sellApprovalText,
@@ -101,6 +102,7 @@ const CURVE_QA = [
 				</p>
 				<p>{POOL_RISK}</p>
 				<p>{WVARA_RISK}</p>
+				<p>{STUCK_POOL_RISK}</p>
 			</>
 		),
 	},

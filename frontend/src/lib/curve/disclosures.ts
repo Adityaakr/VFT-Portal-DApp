@@ -40,6 +40,36 @@ export const WVARA_RISK =
 	'Pools pair the token with wVARA, the Vara–Ethereum bridge token. The bridge operators can pause wVARA, which stops graduation and unwinding for every launch, and a faulty bridge mint would lower the value of the wVARA in every pool.'
 
 /**
+ * Holding up a graduation (audit H-01; owners' decision 17). A step that only ran out of gas is not
+ * a failure (service.rs `graduate`), so paying gas every block delays a graduation without failing it.
+ */
+export const GRADUATION_DELAY_RISK =
+	'Anyone can hold up a graduation by keeping it busy and paying gas for every block they do so. That only delays it: it does not fail the graduation or start an unwind, and graduation continues once they stop.'
+
+/**
+ * A RivrDEX pair that keeps a deposit (audit H-02; owners' decision 17): the launch becomes `Stuck`,
+ * is unwindable after its graduation timeout, and `unwind_wrapped` takes the pool VARA back only if
+ * RivrDEX returned it by then; otherwise it is written off and the exit opens with the escrow left.
+ */
+export const STUCK_POOL_RISK =
+	'If a RivrDEX pool takes a launch’s VARA without issuing LP tokens, the launch is marked stuck. Once its graduation timeout has passed, anyone can unwind it, and holders redeem pro-rata, without a fee, from the VARA the contract still holds. The VARA the pool kept is not recovered unless RivrDEX returns it before the unwind.'
+
+/**
+ * No way out for VARA except the launch flows (audit P2A-06, P2C-17; owners' decision 18): the
+ * launchpad pays only sellers, refunds, the creator, the launch's treasury and pending payouts.
+ */
+export const NO_WITHDRAWAL =
+	'The contract has no withdrawal function. No admin can take a launch’s VARA, the contract’s reserve or VARA sent to it by mistake.'
+
+/**
+ * Amounts below the existential deposit and rounding (audit P2A-01, P2A-09, P2A-10, P2A-12; owners'
+ * decision 18): `pay_or_park` parks a payout below the deposit per (launch, account), and
+ * `claim_payout` / `claim_creator_fees` refuse it until it reaches the deposit (BelowExistentialDeposit).
+ */
+export const SMALL_AMOUNTS =
+	'A payout smaller than Vara’s existential deposit cannot be sent to an account. The contract keeps it for that account and launch, and the account can claim it once such amounts add up to the deposit; a smaller remainder stays in the contract. Amounts are rounded to the smallest unit (planck), and what rounding leaves after every holder has exited stays in the contract.'
+
+/**
  * Allowances on a curve token (audit P3-13). The transfer lock makes an approval given before
  * graduation look harmless, but the allowance stays and works once transfers open.
  */

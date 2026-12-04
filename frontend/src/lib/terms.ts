@@ -3,9 +3,22 @@
  * the SHA-256 of `termsText()` on chain as `terms_hash` (audit P4C-15: it used to hash only the
  * version label, so the hash said nothing about what the creator accepted). Any change to the
  * text changes the hash; bump the version with it. v3 (2026-12-04): the admin timelock and fee
- * caps (H-03, M-06), the launch fee and buy caps (M-05, M-09) and allowances (P3-13).
+ * caps (H-03, M-06), the launch fee and buy caps (M-05, M-09), allowances (P3-13), and graduation
+ * delay, stuck pools, no withdrawal and small amounts (H-01, H-02, P2A-01/06/09/10/12, P2C-17).
  */
-import { ADMIN_POWERS, ALLOWANCE_RISK, DEFAULT_SPLIT, LAUNCH_FEE_AND_CAPS, POOL_RISK, WVARA_RISK, graduationFeeText } from './curve/disclosures'
+import {
+	ADMIN_POWERS,
+	ALLOWANCE_RISK,
+	DEFAULT_SPLIT,
+	GRADUATION_DELAY_RISK,
+	LAUNCH_FEE_AND_CAPS,
+	NO_WITHDRAWAL,
+	POOL_RISK,
+	SMALL_AMOUNTS,
+	STUCK_POOL_RISK,
+	WVARA_RISK,
+	graduationFeeText,
+} from './curve/disclosures'
 import { formatBps } from './curve/terms'
 
 export const TERMS_VERSION = 'tokenator-curve-terms-v3'
@@ -16,6 +29,7 @@ export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] =
 		[
 			'Tokenator is an interface to smart contracts on Vara Network. It lets you create tokens and trade them on a bonding curve. The contracts are open source and anyone can call them without this website.',
 			`Trades settle in the Curve Launch contract. ${ADMIN_POWERS}`,
+			NO_WITHDRAWAL,
 		],
 	],
 	[
@@ -28,6 +42,8 @@ export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] =
 			POOL_RISK,
 			WVARA_RISK,
 			'If graduation keeps failing before any liquidity reaches the pool, anyone can unwind it once the launch’s graduation timeout has passed, and holders can then redeem their tokens for the VARA the curve holds. Buying stays closed after an unwind.',
+			STUCK_POOL_RISK,
+			GRADUATION_DELAY_RISK,
 		],
 	],
 	[
@@ -43,6 +59,7 @@ export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] =
 		[
 			'Token prices can fall to zero. Most curve tokens never sell out. Smart contracts can contain bugs. Only use VARA you can afford to lose.',
 			ALLOWANCE_RISK,
+			SMALL_AMOUNTS,
 			'Removing a token from this interface does not remove it from the chain.',
 		],
 	],
