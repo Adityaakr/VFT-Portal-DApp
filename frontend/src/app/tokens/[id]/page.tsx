@@ -3,7 +3,8 @@ import {
 	type IToken,
 } from '@/components/sections/tokens/single-token/single-token'
 import { notFound } from 'next/navigation'
-import { CURVE_ENABLED, EXPLORER } from '@/lib/consts'
+import { CURVE_ENABLED } from '@/lib/consts'
+import { serverIndexerFetch } from '@/lib/indexer/server'
 import { ChainToken } from '@/components/sections/tokens/curve/chain-token'
 import { isValidHexString } from '@/lib/utils'
 
@@ -32,24 +33,7 @@ async function getData(id: string) {
           }
       }`
 
-	const options = {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ query, variables: { id } }),
-	}
-
-	const res = await fetch(EXPLORER.BACK, {
-		...options,
-		cache: 'no-store',
-		next: { tags: ['balance', 'token'] },
-	})
-
-	if (!res.ok) {
-		// This will activate the closest `error.js` Error Boundary
-		throw new Error('Failed to fetch data')
-	}
-
-	return res.json()
+	return serverIndexerFetch(query, { id })
 }
 
 type ITokenResponse = {

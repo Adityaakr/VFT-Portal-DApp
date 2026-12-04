@@ -1,7 +1,7 @@
 import { notFound } from 'next/navigation'
 
 import { BurnCoin } from '@/components/sections/tokens/burn/burn'
-import { EXPLORER } from '@/lib/consts'
+import { serverIndexerFetch } from '@/lib/indexer/server'
 import { HexString } from '@gear-js/api'
 
 async function getData(id: string) {
@@ -16,22 +16,7 @@ async function getData(id: string) {
           }
       }`
 
-	const options = {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ query, variables: { id } }),
-	}
-
-	try {
-		const res = await fetch(EXPLORER.BACK, options)
-		if (!res.ok) {
-			throw new Error('Failed to fetch data')
-		}
-		return await res.json()
-	} catch (error) {
-		console.error('Error fetching data:', error)
-		throw error // Re-throw to handle it in the calling context
-	}
+	return serverIndexerFetch(query, { id })
 }
 
 type ITokenResponse = {

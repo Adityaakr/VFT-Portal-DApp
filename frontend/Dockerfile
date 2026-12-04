@@ -77,6 +77,8 @@ ENV NEXT_PUBLIC_TURNSTILE_SITE_KEY=${NEXT_PUBLIC_TURNSTILE_SITE_KEY}
 ENV NEXT_TELEMETRY_DISABLED=1
 # The Content-Security-Policy is always enforced (src/proxy.ts). Set CSP_REPORT_URI at run time
 # (docker run -e CSP_REPORT_URI=https://...) to receive violation reports.
+# GQL_TRUSTED_CLIENT_TOKEN is a run-time secret too (docker run -e GQL_TRUSTED_CLIENT_TOKEN=...):
+# never a build ARG, so it is in no image layer and never in the browser bundle.
 
 RUN addgroup --system --gid 1001 nodejs
 RUN adduser --system --uid 1001 nextjs
