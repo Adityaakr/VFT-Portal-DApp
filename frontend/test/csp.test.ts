@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { NextRequest } from 'next/server'
 
@@ -88,3 +89,15 @@ describe('M-17: static security headers', () => {
 		expect(all.find((h) => h.key === 'Content-Security-Policy')!.value).toContain("frame-ancestors 'none'")
 	})
 })
+
+describe('the proxy builds the CSP from the build-time public env (the browser bundle’s values)', () => {
+	it('reads every NEXT_PUBLIC_* origin csp.ts uses as a literal process.env access, never process.env as a whole', () => {
+		const proxySrc = readFileSync(`${__dirname}/../src/proxy.ts`, 'utf8')
+		const cspSrc = readFileSync(`${__dirname}/../src/lib/csp.ts`, 'utf8')
+		const used = [...new Set([...cspSrc.matchAll(/'(NEXT_PUBLIC_[A-Z_]+)'/g)].map((m) => m[1]))]
+		expect(used.length).toBeGreaterThan(3)
+		for (const name of used) expect(proxySrc, name).toContain(`process.env.${name}`)
+		expect(proxySrc).not.toMatch(/vars: process\.env\b|reportingEndpoints\(process\.env\)/)
+	})
+})
+
