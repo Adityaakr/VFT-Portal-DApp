@@ -3,6 +3,7 @@ import { decodeAddress } from '@polkadot/util-crypto'
 
 import { ReplayGuard, SIGNATURE_WINDOW_MS, verifySponsorSignature } from './auth.ts'
 import { IssueLimiter, SlidingCap, clientIp, ipBucket, normaliseAddress, proxyWarning } from './rate-limit.ts'
+import { TURNSTILE_TOKEN_MAX, type TurnstileGate } from './turnstile.ts'
 
 /** Requests allowed to wait for the issuer at once; each can take a block or more. */
 export const MAX_QUEUED = 20
@@ -84,6 +85,8 @@ export type VoucherRoute = {
 	attempts: SlidingCap
 	/** Signature checks, all clients together: bounds the CPU a flood of forged requests takes. */
 	verifications: SlidingCap
+	/** Cloudflare Turnstile (M-20): checked last, right before issuing (see turnstile.ts). */
+	turnstile: TurnstileGate
 	/** Requests waiting for the issuer right now. */
 	queued: () => number
 	/** Issues one voucher to `spender` (re-checks the wallet limit inside the issuer's queue). */
@@ -99,6 +102,22 @@ export type AppDeps = {
 	/** Status and body of `GET /health`. */
 	health: () => { status: number; body: Record<string, unknown> }
 	voucher?: VoucherRoute
+}
+
+/**
+ * The `turnstileToken` of a request body. Absent is 403 (the page did not run the widget);
+ * present but not a token-shaped string is a malformed body (400).
+ */
+export function turnstileToken(value: unknown): string {
+	if (value === undefined || value === null || value === '') {
+		throw new HttpError(403, 'verification required: turnstileToken is missing', { code: 'TURNSTILE_REQUIRED' })
+	}
+	if (typeof value !== 'string' || value.length > TURNSTILE_TOKEN_MAX) {
+		throw new HttpError(400, `turnstileToken must be a string of at most ${TURNSTILE_TOKEN_MAX} characters`, {
+			code: 'TURNSTILE_MALFORMED',
+		})
+	}
+	return value
 }
 
 /** The HTTP handler of the service: `GET /health` and `POST /voucher`. */
@@ -130,7 +149,11 @@ export function createHandler(deps: AppDeps) {
 
 		try {
 			if (!v.storeOk()) throw new HttpError(503, 'sponsorship is paused')
-			// Cheapest checks first; the signature, the only costly step, comes last (M-19).
+			if (v.turnstile.mode === 'missing') {
+				throw new HttpError(503, 'sponsorship is off: the captcha is not configured', { code: 'TURNSTILE_NOT_CONFIGURED' })
+			}
+			// Cheapest checks first; the signature and then the Turnstile call, the only costly
+			// steps, come last (M-19, M-20).
 			const forwarded = req.headers['x-forwarded-for']
 			const proxy = proxyWarning(forwarded, v.proxyHops)
 			if (proxy && !warned.has(proxy.kind)) {
@@ -160,6 +183,8 @@ export function createHandler(deps: AppDeps) {
 					throw new HttpError(400, `this service sponsors ${field} ${expected}`, { [field]: expected })
 				}
 			}
+			// Only its shape here; Cloudflare is asked once everything else has passed.
+			const captcha = v.turnstile.mode === 'on' ? turnstileToken(body.turnstileToken) : undefined
 			// A replayed request is 409 whatever happened to the original; a new request from a
 			// wallet that already has its voucher is 429 (P4A-15).
 			if (v.replays.seen(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
@@ -169,6 +194,19 @@ export function createHandler(deps: AppDeps) {
 			const request = { chain: v.genesis, launchpad: v.launchpad, address: spender, timestamp: timestamp as number }
 			if (!verifySponsorSignature(request, body.signature)) {
 				throw new HttpError(401, 'invalid signature')
+			}
+			// Last check before issuing: a request reaches Cloudflare only with a valid signature,
+			// unreplayed, from a wallet and a network under their limits, so it cannot be used to
+			// make this service flood Cloudflare. A refused token counts against nothing: the same
+			// signed request may be retried with a new token.
+			if (v.turnstile.mode === 'on' && captcha !== undefined) {
+				const outcome = await v.turnstile.verify(captcha, ip)
+				if (outcome === 'unavailable') {
+					throw new HttpError(503, 'verification is unavailable, try again shortly', { code: 'TURNSTILE_UNAVAILABLE' })
+				}
+				if (outcome !== 'ok') {
+					throw new HttpError(403, 'verification failed, reload the page and try again', { code: 'TURNSTILE_INVALID' })
+				}
 			}
 
 			// Only a request that passed everything is counted and remembered (the peeks above were

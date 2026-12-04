@@ -16,6 +16,7 @@ import { isDevChain, isDevSeed, loadConfig } from './config.ts'
 import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
 import { Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
+import { turnstileGate } from './turnstile.ts'
 import { WVARA_PAUSE_IDL, WvaraMonitor, wvaraFromConfig } from './wvara.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -215,6 +216,9 @@ async function main() {
 			issuerService.sweep().catch((e) => console.error(`[voucher] sweep failed: ${describeError(e)}`))
 		}, SWEEP_MS)
 
+		// Production without TURNSTILE_SECRET: issuing off and an ERROR now; the keeper is unaffected.
+		const turnstile = turnstileGate(cfg)
+
 		const route: VoucherRoute = {
 			genesis,
 			launchpad: cfg.launchpad,
@@ -228,13 +232,19 @@ async function main() {
 			global,
 			attempts,
 			verifications,
+			turnstile,
 			queued: () => issuerService.queued,
 			issue: (spender) => issuerService.issue(spender),
 			ipTag,
 			log: (m) => console.log(m),
 			error: (m, e) => console.error(m, e),
 		}
-		return { route, issuer: u8aToHex(issuer.publicKey), issuing: () => store.ok && !paused }
+		return {
+			route,
+			issuer: u8aToHex(issuer.publicKey),
+			issuing: () => store.ok && !paused && turnstile.mode !== 'missing',
+			turnstile: turnstile.mode,
+		}
 	}
 
 	const keeperPart = runKeeper && keeperSigner ? await startKeeper(keeperSigner) : undefined
@@ -260,7 +270,9 @@ async function main() {
 						// What a browser needs to build the signed text (see auth.ts `sponsorMessage`).
 						genesis,
 						launchpad: cfg.launchpad,
-						...(apiPart ? { issuer: apiPart.issuer, issuing: apiPart.issuing() } : {}),
+						// turnstile: on (a token is required), off, or missing (production without a
+						// secret: issuing is off). Not part of `ok`, so the keeper is never restarted for it.
+						...(apiPart ? { issuer: apiPart.issuer, issuing: apiPart.issuing(), turnstile: apiPart.turnstile } : {}),
 						...(keeperPart
 							? {
 									keeperTickAgeMs,

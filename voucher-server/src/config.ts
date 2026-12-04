@@ -156,6 +156,10 @@ export function loadConfig(env: Env) {
 		keeperDailyBudgetPlanck: vara(env, 'KEEPER_DAILY_BUDGET_VARA', '2000', 0.001, 1e9),
 		// wVARA whose pause state is watched; by default the launchpad's configured one (H-04).
 		wvaraAddress: optionalHex(env, 'WVARA_ADDRESS'),
+		// Cloudflare Turnstile secret for POST /voucher (M-20); read by the API process only.
+		// Unset in production disables issuing unless ALLOW_VOUCHERS_WITHOUT_TURNSTILE=yes.
+		turnstileSecret: m === 'keeper' ? undefined : env.TURNSTILE_SECRET?.trim() || undefined,
+		allowWithoutTurnstile: yesNo(env, 'ALLOW_VOUCHERS_WITHOUT_TURNSTILE'),
 	}
 }
 

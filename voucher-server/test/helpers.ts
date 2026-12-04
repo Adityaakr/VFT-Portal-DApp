@@ -40,6 +40,7 @@ export function voucherRoute(over: Partial<VoucherRoute> = {}): VoucherRoute {
 		global: new SlidingCap(3600_000, 30),
 		attempts: new SlidingCap(60_000, 1000),
 		verifications: new CountingCap(1000, 1000),
+		turnstile: { mode: 'off' },
 		queued: () => 0,
 		// Like the issuer: the wallet's slot is taken once its voucher is issued.
 		issue: async (spender) => {
@@ -76,6 +77,19 @@ export async function signedRequest(timestamp = Date.now(), chain: `0x${string}`
 		signature: u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(sponsorMessage({ chain, launchpad, address, timestamp: ts }))))),
 	})
 	return { address, body: sign(timestamp), sign }
+}
+
+/** A Turnstile gate that answers `outcome` and records what it was asked. */
+export function stubTurnstile(outcome: 'ok' | 'invalid' | 'unavailable' = 'ok') {
+	const calls: Array<{ token: string; ip: string }> = []
+	const gate = {
+		mode: 'on' as const,
+		verify: async (token: string, ip: string) => {
+			calls.push({ token, ip })
+			return outcome
+		},
+	}
+	return { gate, calls }
 }
 
 /** POST /voucher from the client network `ip` (the route must trust one proxy hop). */
