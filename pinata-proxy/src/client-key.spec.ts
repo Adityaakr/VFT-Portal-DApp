@@ -1,4 +1,4 @@
-import { clientKey } from './client-key';
+import { clientKey, networkKey } from './client-key';
 
 describe('clientKey', () => {
   it('keeps an IPv4 address whole', () => {
@@ -30,5 +30,19 @@ describe('clientKey', () => {
   it('puts anything else in one shared bucket', () => {
     for (const bad of [undefined, '', 'unknown', '1.2.3', 'x::y', '1:2:3'])
       expect(clientKey(bad)).toBe('unknown');
+  });
+
+  it('R-15: groups an IPv6 /64 bucket into its /48; IPv4 has no network', () => {
+    expect(networkKey(clientKey('2001:db8:abcd:12::1'))).toBe(
+      '2001:db8:abcd::/48',
+    );
+    expect(networkKey(clientKey('2001:db8:abcd:ffff::1'))).toBe(
+      '2001:db8:abcd::/48',
+    );
+    expect(networkKey(clientKey('2001:db8:abce:12::1'))).toBe(
+      '2001:db8:abce::/48',
+    );
+    expect(networkKey('203.0.113.7')).toBeUndefined();
+    expect(networkKey('unknown')).toBeUndefined();
   });
 });

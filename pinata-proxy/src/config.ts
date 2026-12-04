@@ -102,8 +102,23 @@ export function requireOrigin(env: Env): boolean {
  * up the daily budget, so running unprotected must be an explicit choice
  * (`ALLOW_UPLOADS_WITHOUT_TURNSTILE=true`).
  */
+/**
+ * Cloudflare's test secrets (always pass, always fail, token already spent) answer hostname
+ * example.com for every site: the hostname is not checked with them, and production refuses
+ * them, since the always-pass one checks nothing. Same rule as voucher-server/src/turnstile.ts
+ * (review 2026-12-04, R-14).
+ */
+export function isTestSecret(secret: string): boolean {
+  return /^[123]x0{31}AA$/.test(secret);
+}
+
 export function turnstileSecret(env: Env): string | undefined {
   const secret = env.TURNSTILE_SECRET?.trim() || undefined;
+  if (secret && isTestSecret(secret) && isProduction(env)) {
+    throw new ConfigError(
+      "TURNSTILE_SECRET is one of Cloudflare's test secrets, which check nothing: not in production.",
+    );
+  }
   if (
     !secret &&
     isProduction(env) &&
@@ -115,6 +130,14 @@ export function turnstileSecret(env: Env): string | undefined {
     );
   }
   return secret;
+}
+
+/**
+ * The Turnstile widget action an upload token must carry, or undefined to not check it. Unset by
+ * default: the frontend's widget sets no action today (review 2026-12-04, R-14).
+ */
+export function turnstileAction(env: Env): string | undefined {
+  return env.TURNSTILE_ACTION?.trim() || undefined;
 }
 
 /** Time in which the whole upload body must arrive (default 20 s: 5 MiB at about 2 Mbit/s). */

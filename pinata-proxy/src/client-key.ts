@@ -50,3 +50,13 @@ export function clientKey(ip: string | undefined): string {
     .map((x) => x.toString(16))
     .join(':')}::/64`;
 }
+
+/**
+ * The network of an IPv6 `clientKey` bucket for the daily share: its /48 (one site usually holds a
+ * whole /48, i.e. 65 536 /64s). Undefined for an IPv4 address or `unknown`, which the per-client
+ * limits already bound (review 2026-12-04, R-15).
+ */
+export function networkKey(key: string): string | undefined {
+  if (!key.endsWith('::/64')) return undefined;
+  return `${key.split(':').slice(0, 3).join(':')}::/48`;
+}

@@ -276,22 +276,10 @@ export class FileController {
   ): Promise<Result[]> {
     const ip = req.ip || 'unknown';
     const key = clientKey(req.ip);
-    if (!files?.length) {
-      throw new BadRequestException('no file');
-    }
-    const types: string[] = [];
-    for (const file of files) {
-      if (!file.size || !file.buffer?.length)
-        throw new BadRequestException('empty file');
-      // The whole file is checked, not only its first bytes (see image-check.ts).
-      const check = inspectImage(file.buffer);
-      if (check.ok === false) {
-        throw new BadRequestException(
-          `only jpeg, png, webp or gif images (${check.reason})`,
-        );
-      }
-      types.push(`${check.type} ${check.width}x${check.height}`);
-    }
+    // The token comes in the multipart body (frontend/src/lib/utils.ts), so it can be read only
+    // after multer; the attempt is already charged in UploadRateGuard, before the body. A request
+    // without a good token stops here, before the whole image is decoded and checked
+    // (review 2026-12-04, R-16).
     if (this.turnstile.enabled) {
       const token = body?.turnstileToken;
       if (
@@ -320,6 +308,22 @@ export class FileController {
           'verification failed, reload the page and try again',
         );
       }
+    }
+    if (!files?.length) {
+      throw new BadRequestException('no file');
+    }
+    const types: string[] = [];
+    for (const file of files) {
+      if (!file.size || !file.buffer?.length)
+        throw new BadRequestException('empty file');
+      // The whole file is checked, not only its first bytes (see image-check.ts).
+      const check = inspectImage(file.buffer);
+      if (check.ok === false) {
+        throw new BadRequestException(
+          `only jpeg, png, webp or gif images (${check.reason})`,
+        );
+      }
+      types.push(`${check.type} ${check.width}x${check.height}`);
     }
     // The upload is now accepted, and only now does it count. No await between the three steps,
     // so concurrent requests cannot pass the same free slot.

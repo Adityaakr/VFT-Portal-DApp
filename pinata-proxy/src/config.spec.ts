@@ -86,6 +86,18 @@ describe('turnstileSecret (M-25)', () => {
     expect(
       turnstileSecret({ NODE_ENV: 'production', TURNSTILE_SECRET: ' s3cret ' }),
     ).toBe('s3cret');
+    // R-14: Cloudflare's test secrets check nothing; only outside production.
+    expect(() =>
+      turnstileSecret({
+        NODE_ENV: 'production',
+        TURNSTILE_SECRET: '1x0000000000000000000000000000000AA',
+      }),
+    ).toThrow(/test secrets/);
+    expect(
+      turnstileSecret({
+        TURNSTILE_SECRET: '1x0000000000000000000000000000000AA',
+      }),
+    ).toBe('1x0000000000000000000000000000000AA');
     expect(
       turnstileSecret({
         NODE_ENV: 'production',

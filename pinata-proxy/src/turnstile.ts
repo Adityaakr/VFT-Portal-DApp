@@ -1,6 +1,11 @@
 import { Injectable, Logger } from '@nestjs/common';
 import * as https from 'https';
-import { turnstileSecret } from './config';
+import {
+  allowedOrigins,
+  isTestSecret,
+  turnstileAction,
+  turnstileSecret,
+} from './config';
 
 export const TURNSTILE_VERIFY_URL =
   'https://challenges.cloudflare.com/turnstile/v0/siteverify';
@@ -61,11 +66,34 @@ export const postForm: PostForm = (url, form, timeoutMs) =>
     req.end(body);
   });
 
+/**
+ * What a good siteverify answer must also say: the widget ran on one of our sites (`hostname`),
+ * and, when TURNSTILE_ACTION is set, for that action. `success` alone only says the token was
+ * solved for our site key, on whatever page shows it (review 2026-12-04, R-14).
+ */
+export type TurnstileExpectation = { hostnames: string[]; action?: string };
+
+/** The hostnames of ALLOWED_ORIGINS and the optional TURNSTILE_ACTION. */
+export function turnstileExpectation(
+  env: Record<string, string | undefined>,
+): TurnstileExpectation {
+  const hostnames: string[] = [];
+  for (const origin of allowedOrigins(env)) {
+    try {
+      hostnames.push(new URL(origin).hostname.toLowerCase());
+    } catch {
+      // Not a URL: matches no hostname.
+    }
+  }
+  return { hostnames, action: turnstileAction(env) };
+}
+
 /** Asks Cloudflare whether the token is good. Network trouble is `unavailable`, never `ok`. */
 export async function verifyTurnstile(
   secret: string,
   token: string,
   remoteIp: string | undefined,
+  expected: TurnstileExpectation,
   post: PostForm = postForm,
   onError: (message: string) => void = () => undefined,
 ): Promise<TurnstileOutcome> {
@@ -73,7 +101,26 @@ export async function verifyTurnstile(
   if (remoteIp) form.remoteip = remoteIp;
   try {
     const answer = await post(TURNSTILE_VERIFY_URL, form, TURNSTILE_TIMEOUT_MS);
-    if (answer?.success === true) return 'ok';
+    if (answer?.success === true) {
+      // Fails closed: no hostname, or one we do not serve, is a refusal.
+      const hostname =
+        typeof answer.hostname === 'string'
+          ? answer.hostname.toLowerCase()
+          : '';
+      if (
+        !isTestSecret(secret) &&
+        (!hostname || !expected.hostnames.includes(hostname))
+      ) {
+        onError(
+          `siteverify token solved on hostname "${String(answer.hostname ?? '').slice(0, 100)}", ` +
+            `not one of ALLOWED_ORIGINS`,
+        );
+        return 'invalid';
+      }
+      if (expected.action !== undefined && answer.action !== expected.action)
+        return 'invalid';
+      return 'ok';
+    }
     const codes: string[] = Array.isArray(answer?.['error-codes'])
       ? answer['error-codes']
       : [];
@@ -100,6 +147,7 @@ export async function verifyTurnstile(
 export class TurnstileService {
   private logger = new Logger(TurnstileService.name);
   private readonly secret = turnstileSecret(process.env);
+  private readonly expected = turnstileExpectation(process.env);
 
   /**
    * False when TURNSTILE_SECRET is unset (outside production, or with
@@ -113,8 +161,13 @@ export class TurnstileService {
     token: string,
     remoteIp: string | undefined,
   ): Promise<TurnstileOutcome> {
-    return verifyTurnstile(this.secret, token, remoteIp, postForm, (m) =>
-      this.logger.error(m),
+    return verifyTurnstile(
+      this.secret,
+      token,
+      remoteIp,
+      this.expected,
+      postForm,
+      (m) => this.logger.error(m),
     );
   }
 }

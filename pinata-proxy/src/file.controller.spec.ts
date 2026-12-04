@@ -298,6 +298,51 @@ describe('upload limits in the controller', () => {
   });
 });
 
+describe('Turnstile before the upload is inspected (review 2026-12-04, R-16)', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('refuses a missing or bad token before the image is checked', async () => {
+    const imageCheck = jest.spyOn(require('./image-check'), 'inspectImage');
+    const { controller, pinata, limits, turnstile } = setup({
+      turnstile: 'invalid',
+    });
+    const req = { ip: '203.0.113.7' };
+    const garbage = file(Buffer.from('<html>'));
+    const missing = await rejection(controller.upload([garbage], {}, req));
+    expect((missing.body as any).code).toBe('TURNSTILE_REQUIRED');
+    const invalid = await rejection(
+      controller.upload([garbage], { turnstileToken: 'tok' }, req),
+    );
+    expect((invalid.body as any).code).toBe('TURNSTILE_INVALID');
+    expect(turnstile.verify).toHaveBeenCalledTimes(1);
+    expect(imageCheck).not.toHaveBeenCalled();
+    expect(pinata.uploadFile).not.toHaveBeenCalled();
+    expect(limits.daily.usage().count).toBe(0);
+  });
+
+  it('a verified token still gets the image check', async () => {
+    const { controller, pinata } = setup({ turnstile: 'ok' });
+    const r = await rejection(
+      controller.upload(
+        [file(Buffer.from('<html>'))],
+        { turnstileToken: 'tok' },
+        { ip: '203.0.113.7' },
+      ),
+    );
+    expect(r.status).toBe(400);
+    expect(pinata.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('the guard charges the attempt before the body is read', () => {
+    const { guard, ctx, limits } = setup();
+    limits.attempts = new SlidingWindowLimiter(2);
+    expect(guard.canActivate(ctx('203.0.113.7'))).toBe(true);
+    expect(guard.canActivate(ctx('203.0.113.7'))).toBe(true);
+    expect(() => guard.canActivate(ctx('203.0.113.7'))).toThrow(HttpException);
+    expect(limits.attempts.hasRoom('203.0.113.7')).toBe(false);
+  });
+});
+
 describe('UploadRateGuard origin check (P4B-13)', () => {
   const status = (fn: () => unknown) => {
     try {

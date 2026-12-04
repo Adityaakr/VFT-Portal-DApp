@@ -134,6 +134,38 @@ describe('DailyCaps soft budget (M-25 / P4B-11)', () => {
   });
 });
 
+describe('DailyCaps per-network share (review 2026-12-04, R-15)', () => {
+  const MiB5 = 5 * 2 ** 20;
+  it('the /64s of one /48 cannot use up the hard ceiling; everyone else still uploads', () => {
+    const d = new DailyCaps(dailyLimitsFromEnv({}));
+    let last = '';
+    // Two 5 MiB uploads from each of 4096 /64s of 2001:db8:1::/48 (about 1000 used to reach it).
+    for (let n = 0; n < 4096; n++)
+      for (let i = 0; i < 2; i++)
+        last = d.tryReserve(`2001:db8:1:${n.toString(16)}::/64`, MiB5, DAY);
+    expect(last).toBe('client');
+    expect(d.usage(DAY).bytes).toBeLessThanOrEqual(2 ** 30); // a tenth of 10 GiB
+    expect(d.tryReserve('2001:db8:1:ffff::/64', MiB5, DAY)).toBe('client');
+    // Other networks and IPv4 clients are not refused.
+    expect(d.check('198.51.100.20', DAY)).toBe('ok');
+    expect(d.tryReserve('198.51.100.20', MiB5, DAY)).toBe('ok');
+    expect(d.tryReserve('2001:db8:2:1::/64', MiB5, DAY)).toBe('ok');
+  });
+
+  it('counts uploads too, refunds the share and resets it at midnight', () => {
+    const d = caps(100, 1_000_000, { perClientAfterSoft: 100 });
+    for (let n = 0; n < 10; n++)
+      expect(d.tryReserve(`2001:db8:1:${n}::/64`, 1, DAY)).toBe('ok');
+    expect(d.tryReserve('2001:db8:1:99::/64', 1, DAY)).toBe('client');
+    expect(d.tryReserve('2001:db8:2::/64', 1, DAY)).toBe('ok');
+    d.refund('2001:db8:1:3::/64', 1, DAY, DAY);
+    expect(d.tryReserve('2001:db8:1:99::/64', 1, DAY)).toBe('ok');
+    expect(d.tryReserve('2001:db8:1:99::/64', 1, DAY + 24 * 3600_000)).toBe(
+      'ok',
+    );
+  });
+});
+
 describe('dailyLimitsFromEnv', () => {
   it('derives a hard ceiling ten times the soft budget and refuses a lower one', () => {
     expect(dailyLimitsFromEnv({})).toEqual({

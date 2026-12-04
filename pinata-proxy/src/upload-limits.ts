@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { networkKey } from './client-key';
 import { intEnv, uploadBodyTimeoutMs } from './config';
 
 /** Sliding window of events per key; idle keys are pruned so the map stays bounded. */
@@ -59,6 +60,17 @@ export type DailyLimits = {
   perClientAfterSoft: number;
 };
 
+/**
+ * Share of the hard ceiling (count and bytes) one network may use per UTC day: a tenth, so at
+ * least ten networks are needed to switch uploads off for everyone. With the default ceiling of
+ * ten times the soft budget the share equals the soft budget. A network is an IPv6 /48
+ * (`networkKey`): per-/64 buckets alone let about 1 000 /64s of one /48 reach the 10 GiB ceiling
+ * (review 2026-12-04, R-15). IPv4 clients have no network share: each address is already bound
+ * by its own limits. A network past its share gets `client`, like a bucket past its soft-cap
+ * share.
+ */
+export const NETWORK_SHARE_OF_HARD = 10;
+
 /** `client`: this client's share is used today; `hard`: the service-wide ceiling is reached. */
 export type DailyVerdict = 'ok' | 'client' | 'hard';
 
@@ -68,6 +80,7 @@ export class DailyCaps {
   private count = 0;
   private bytes = 0;
   private perClient = new Map<string, number>();
+  private perNetwork = new Map<string, { count: number; bytes: number }>();
   private softAnnounced = false;
 
   constructor(
@@ -85,6 +98,7 @@ export class DailyCaps {
       this.count = 0;
       this.bytes = 0;
       this.perClient = new Map();
+      this.perNetwork = new Map();
       this.softAnnounced = false;
     }
   }
@@ -101,6 +115,17 @@ export class DailyCaps {
       this.bytes + bytes > this.limits.hardBytes
     )
       return 'hard';
+    const network = networkKey(key);
+    if (network !== undefined) {
+      const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
+      if (
+        net.count + 1 >
+          Math.ceil(this.limits.hardCount / NETWORK_SHARE_OF_HARD) ||
+        net.bytes + bytes >
+          Math.ceil(this.limits.hardBytes / NETWORK_SHARE_OF_HARD)
+      )
+        return 'client';
+    }
     if (
       this.softReached() &&
       (this.perClient.get(key) ?? 0) >= this.limits.perClientAfterSoft
@@ -123,6 +148,14 @@ export class DailyCaps {
     this.count += 1;
     this.bytes += bytes;
     this.perClient.set(key, (this.perClient.get(key) ?? 0) + 1);
+    const network = networkKey(key);
+    if (network !== undefined) {
+      const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
+      this.perNetwork.set(network, {
+        count: net.count + 1,
+        bytes: net.bytes + bytes,
+      });
+    }
     if (!this.softAnnounced && this.softReached()) {
       this.softAnnounced = true;
       this.onSoftCap(this.usage(now));
@@ -144,6 +177,17 @@ export class DailyCaps {
     const used = this.perClient.get(key) ?? 0;
     if (used <= 1) this.perClient.delete(key);
     else this.perClient.set(key, used - 1);
+    const network = networkKey(key);
+    const net =
+      network === undefined ? undefined : this.perNetwork.get(network);
+    if (network !== undefined && net) {
+      if (net.count <= 1) this.perNetwork.delete(network);
+      else
+        this.perNetwork.set(network, {
+          count: net.count - 1,
+          bytes: Math.max(0, net.bytes - bytes),
+        });
+    }
   }
 
   usage(now = Date.now()): { count: number; bytes: number } {
