@@ -10,31 +10,36 @@ import {
   Transfer,
 } from "../model";
 
+/**
+ * Rows to write at the end of a batch. Updated entities are keyed by id, so an entity touched
+ * many times is written once with its last state, and recording an update costs O(1) whatever
+ * the size of the batch (catch-up and re-index batches touch many thousands of rows).
+ */
 export class BatchService {
   private factory: Factory | null = null;
-  private coins: Coin[] = [];
+  private coins = new Map<string, Coin>();
   private transfers: Transfer[] = [];
   private events: MemcoinFactoryEvent[] = [];
-  private accountBalances: AccountBalance[] = [];
-  private curveLaunches: CurveLaunch[] = [];
-  private curveTrades: CurveTrade[] = [];
-  private curveCandles: CurveCandle[] = [];
+  private accountBalances = new Map<string, AccountBalance>();
+  private curveLaunches = new Map<string, CurveLaunch>();
+  private curveTrades = new Map<string, CurveTrade>();
+  private curveCandles = new Map<string, CurveCandle>();
 
   private coinsToRemove: Coin[] = [];
 
   constructor(private readonly store: Store) {}
 
   async saveAll() {
-    await this.store.save(this.coins);
+    await this.store.save([...this.coins.values()]);
     if (this.factory) {
       await this.store.save(this.factory);
     }
     // Launches reference coins; trades and candles reference launches.
-    await this.store.save(this.curveLaunches);
-    await this.store.save(this.curveTrades);
-    await this.store.save(this.curveCandles);
+    await this.store.save([...this.curveLaunches.values()]);
+    await this.store.save([...this.curveTrades.values()]);
+    await this.store.save([...this.curveCandles.values()]);
     await Promise.all([
-      this.store.save(this.accountBalances),
+      this.store.save([...this.accountBalances.values()]),
       this.store.save(this.transfers),
       this.store.save(this.events),
     ]);
@@ -59,35 +64,35 @@ export class BatchService {
   }
 
   clearAll() {
-    this.coins = [];
+    this.coins = new Map();
     this.transfers = [];
     this.events = [];
-    this.accountBalances = [];
+    this.accountBalances = new Map();
     this.coinsToRemove = [];
-    this.curveLaunches = [];
-    this.curveTrades = [];
-    this.curveCandles = [];
+    this.curveLaunches = new Map();
+    this.curveTrades = new Map();
+    this.curveCandles = new Map();
     this.factory = null;
   }
 
   addCurveLaunch(launch: CurveLaunch) {
-    this.safelyPush("curveLaunches", launch);
+    this.curveLaunches.set(launch.id, launch);
   }
 
   addCurveTrade(trade: CurveTrade) {
-    this.safelyPush("curveTrades", trade);
+    this.curveTrades.set(trade.id, trade);
   }
 
   addCurveCandle(candle: CurveCandle) {
-    this.safelyPush("curveCandles", candle);
+    this.curveCandles.set(candle.id, candle);
   }
 
   addCoinUpdate(coin: Coin) {
-    this.safelyPush("coins", coin);
+    this.coins.set(coin.id, coin);
   }
 
   addBalanceUpdate(balance: AccountBalance) {
-    this.safelyPush("accountBalances", balance);
+    this.accountBalances.set(balance.id, balance);
   }
 
   addTransfer(transfer: Transfer) {
@@ -104,11 +109,5 @@ export class BatchService {
 
   removeCoin(coin: Coin) {
     this.coinsToRemove.push(coin);
-  }
-
-  private safelyPush(entity: string, value: any) {
-    // eslint-disable-next-line @typescript-eslint/ban-ts-comment
-    // @ts-ignore
-    this[entity] = [...this[entity].filter((e) => e.id !== value.id), value];
   }
 }
