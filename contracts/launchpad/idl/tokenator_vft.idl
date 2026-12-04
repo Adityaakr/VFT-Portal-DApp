@@ -18,6 +18,12 @@ type ExternalLinks = struct {
   tokenomics: opt str,
 };
 
+type Role = enum {
+  Admin,
+  Minter,
+  Burner,
+};
+
 constructor {
   New : (init: Init);
   /// Same as `New`, with transfers locked until an admin calls `UnlockTransfers`.
@@ -94,6 +100,26 @@ service Vft {
       value: u256,
     };
     TransfersUnlocked;
+    /// Sent once, by the constructor: who received the initial supply (and holds every role),
+    /// how much, the cap, and whether transfers start locked (audit 2026-12-03, P3-14). A
+    /// separate event from `Minted`, so an indexer that already books the initial supply from the
+    /// factory's or the launchpad's event does not count it twice.
+    Initialized: struct {
+      admin: actor_id,
+      initial_supply: u256,
+      max_supply: u256,
+      transfers_locked: bool,
+    };
+    /// An account gained a role. Emitted only when the role set changed (P3-14).
+    RoleGranted: struct {
+      role: Role,
+      account: actor_id,
+    };
+    /// An account lost a role. Emitted only when the role set changed (P3-14).
+    RoleRevoked: struct {
+      role: Role,
+      account: actor_id,
+    };
   }
 };
 

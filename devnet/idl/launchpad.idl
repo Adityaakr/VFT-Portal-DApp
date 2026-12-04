@@ -27,9 +27,22 @@ type Config = struct {
   /// Share of the graduation fee (after the pair fee) paid to the creator when the token
   /// lists, in basis points; the rest goes to the treasury. Frozen per launch.
   graduation_creator_share_bps: u16,
-  /// Launches the program accepts per day (28 800 blocks). Launching is free, so this is what
+  /// Launches the program accepts per day (28 800 blocks). With the launch fee, this is what
   /// bounds how fast the reserve and the launch cap can be used up.
   max_launches_per_day: u32,
+  /// VARA a creator pays with `Launch`, on top of any first buy, so spam launches cost
+  /// something (audit 2026-12-03, M-05). Booked to the launch's protocol fees (the treasury).
+  /// At most `MAX_LAUNCH_FEE_VARA`; frozen per launch.
+  launch_fee_vara: u128,
+  /// Blocks after a launch during which one buy may take at most `snipe_max_buy_bps` of the
+  /// curve supply (audit 2026-12-03, M-09). Zero turns the window off. Frozen per launch.
+  snipe_window_blocks: u32,
+  /// Most tokens one buy may take during the anti-snipe window, in basis points of the curve
+  /// supply. Frozen per launch.
+  snipe_max_buy_bps: u16,
+  /// Most tokens the creator's own wallet may hold from the curve, in basis points of the curve
+  /// supply (M-09). Frozen per launch. Other wallets of the creator are not covered.
+  creator_max_bps: u16,
   gas: GasConfig,
 };
 
@@ -54,21 +67,6 @@ type GasConfig = struct {
   gas_for_create_pair: u64,
   /// Gas attached to `Pair.AddLiquidity`; must exceed the pair's `gas_for_full_tx`.
   gas_for_add_liquidity: u64,
-};
-
-type TradeReceipt = struct {
-  seq: u64,
-  side: Side,
-  vara: u128,
-  tokens: u256,
-  fee: u128,
-  price_after_e18: u256,
-  completed_curve: bool,
-};
-
-type Side = enum {
-  Buy,
-  Sell,
 };
 
 type LaunchpadError = enum {
@@ -104,6 +102,21 @@ type GradStep = enum {
   Done,
 };
 
+type TradeReceipt = struct {
+  seq: u64,
+  side: Side,
+  vara: u128,
+  tokens: u256,
+  fee: u128,
+  price_after_e18: u256,
+  completed_curve: bool,
+};
+
+type Side = enum {
+  Buy,
+  Sell,
+};
+
 type TokenMeta = struct {
   name: str,
   symbol: str,
@@ -114,6 +127,38 @@ type TokenMeta = struct {
   twitter: opt str,
   discord: opt str,
   tokenomics: opt str,
+};
+
+/// An admin change waiting out the timelock (audit 2026-12-03, H-03, M-06; owners' decision of
+/// 2026-12-04). Pausing buys is not one: it applies at once.
+type AdminChange = enum {
+  RaiseTarget: u128,
+  /// Treasury of launches created after the change; live launches keep theirs.
+  Treasury: actor_id,
+  Gas: GasConfig,
+  Fees: struct {
+    fee_bps: u16,
+    creator_fee_bps: u16,
+    graduation_fee_vara: u128,
+  },
+  Limits: struct {
+    min_trade_vara: u128,
+    min_free_balance: u128,
+    graduation_timeout_blocks: u32,
+    launch_cooldown_blocks: u32,
+  },
+  LaunchPolicy: struct {
+    graduation_creator_share_bps: u16,
+    max_launches_per_day: u32,
+  },
+  LaunchFee: u128,
+  AntiSnipe: struct {
+    snipe_window_blocks: u32,
+    snipe_max_buy_bps: u16,
+    creator_max_bps: u16,
+  },
+  /// Nominates the next admin; it takes over when it calls `AcceptAdmin`.
+  Admin: actor_id,
 };
 
 type Launch = struct {
@@ -177,6 +222,21 @@ type Launch = struct {
   fee_bps: u16,
   creator_fee_bps: u16,
   graduation_creator_share_bps: u16,
+  /// Launch fee the creator paid (booked to `protocol_fees`), M-05.
+  launch_fee: u128,
+  /// Block the anti-snipe window ends (exclusive): until then a buy may take at most
+  /// `snipe_max_tokens` (M-09).
+  snipe_until: u32,
+  snipe_max_tokens: u256,
+  /// Most curve tokens the creator's wallet may hold from the curve (M-09).
+  creator_max_tokens: u256,
+  /// Curve tokens the creator's wallet holds from curve trades (buys minus sells). Transfers
+  /// are locked until graduation, so this is its whole balance; an approved spender can only
+  /// lower it, which makes the cap stricter, never looser.
+  creator_bought: u256,
+  /// The pair's LP token was paused at `BurnLp`, so graduation went on without the burn and the
+  /// LP sits in the launchpad until anyone calls `BurnDeferredLp` (audit 2026-12-03, P3-04).
+  lp_burn_deferred: bool,
 };
 
 type LaunchState = enum {
@@ -214,6 +274,15 @@ type PendingTrade = struct {
   expires_at: u32,
 };
 
+type QueuedChange = struct {
+  id: u64,
+  change: AdminChange,
+  /// First block at which the admin may apply it.
+  eta: u32,
+  /// First block at which it can no longer be applied (it must be queued again).
+  expires_at: u32,
+};
+
 type Quote = struct {
   side: Side,
   amount_in: u256,
@@ -225,12 +294,27 @@ type Quote = struct {
 };
 
 constructor {
-  New : (config: Config);
+  /// `admin_nominee` lets the deployer nominate the final admin (a multisig) at deployment:
+  /// it takes over with `AcceptAdmin`, without waiting out the admin timelock, and the
+  /// deployer stays admin until then (audit 2026-12-03, M-22, H-03).
+  New : (config: Config, admin_nominee: opt actor_id);
 };
 
 service Launchpad {
+  /// The nominee takes over as admin. Changes the previous admin queued are dropped, so the new
+  /// admin starts from an empty timelock.
   AcceptAdmin : () -> null;
+  /// Applies a queued change once its timelock has passed. Admin only. A config change is
+  /// validated again and announced with `ConfigUpdated`; an admin change nominates the new
+  /// admin (`AdminNominated`), who takes over with `AcceptAdmin`.
+  ApplyChange : (id: u64) -> null;
+  /// Finishes an LP burn that `BurnLp` deferred because the pair's LP token was paused
+  /// (P3-04): sends the launchpad's LP for this launch to RivrDEX's dead address. Anyone may
+  /// call it; it fails, changing nothing, while the LP token is still paused.
+  BurnDeferredLp : (token: actor_id) -> result (u256, LaunchpadError);
   Buy : (token: actor_id, min_tokens_out: u256, deadline_block: u32) -> result (TradeReceipt, LaunchpadError);
+  /// Drops a queued change before it is applied. Admin only.
+  CancelChange : (id: u64) -> null;
   /// Pays the creator in the reply itself, which reaches a program caller too.
   ClaimCreatorFees : (token: actor_id) -> result (u128, LaunchpadError);
   /// Pays out what is pending for the caller (deferred sell proceeds, bounced sends) in the
@@ -241,30 +325,29 @@ service Launchpad {
   /// itself they come in the reply (which works for a program treasury, e.g. a multisig);
   /// otherwise they are sent, and a send that bounces waits for the treasury's `ClaimPayout`.
   ClaimProtocolFees : (token: actor_id) -> result (u128, LaunchpadError);
+  /// Withdraws a pending admin nomination at once: it only takes power away, so it needs no
+  /// timelock.
+  ClearAdminNomination : () -> null;
   /// Runs exactly one graduation step. Permissionless; the keeper loops it until `Done`.
   Graduate : (token: actor_id) -> result (GradStep, LaunchpadError);
   /// Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
-  /// curve. Any attached value is the creator's first buy (the voucher only covers gas).
+  /// curve. The attached value pays the launch fee (`Config::launch_fee_vara`, M-05); anything
+  /// above it is the creator's first buy (the voucher only covers gas).
   Launch : (meta: TokenMeta, terms_hash: [u8, 32], first_buy_min_tokens_out: u256) -> result (actor_id, LaunchpadError);
+  /// Puts an admin change in the timelock: it can be applied `ADMIN_DELAY_BLOCKS` (24 hours)
+  /// from now, by the admin, and lapses `ADMIN_GRACE_BLOCKS` after that. Every queued change is
+  /// public (`ChangeQueued`, `QueuedChanges`), so users see a fee, gas, limit or admin change a
+  /// day before it can take effect (audit 2026-12-03, H-03, M-06; owners' decision 2026-12-04).
+  /// A change that would not validate against the current configuration is refused here;
+  /// `ApplyChange` validates again against the configuration it then meets.
+  QueueChange : (change: AdminChange) -> u64;
   /// Resolves a trade whose transfer reply timed out by reading the VFT balance the launchpad
   /// actually holds. Anyone may call it.
   Reconcile : (token: actor_id) -> result (bool, LaunchpadError);
   Sell : (token: actor_id, amount: u256, min_vara_out: u128, deadline_block: u32) -> result (TradeReceipt, LaunchpadError);
-  /// Names the next admin. Nothing changes until that account calls `accept_admin`, so a
-  /// mistyped address cannot lock the admin out.
-  /// Nominating the zero address is refused; nominating the current admin clears a pending
-  /// nomination (P2C-16).
-  SetAdmin : (admin: actor_id) -> null;
-  SetFees : (fee_bps: u16, creator_fee_bps: u16, graduation_fee_vara: u128) -> null;
-  SetGas : (gas: GasConfig) -> null;
-  SetLaunchPolicy : (graduation_creator_share_bps: u16, max_launches_per_day: u32) -> null;
-  SetLimits : (min_trade_vara: u128, min_free_balance: u128, graduation_timeout_blocks: u32, launch_cooldown_blocks: u32) -> null;
+  /// Pauses or resumes buys (and first buys at launch). Not timelocked: an emergency pause, and
+  /// the resume after it, apply at once (H-03). Sells, graduation, unwinds and claims never stop.
   SetPausedBuys : (paused: bool) -> null;
-  SetRaiseTarget : (raise_target_vara: u128) -> null;
-  /// Treasury of launches created from now on; live launches keep the one frozen at creation.
-  /// wVARA, the RivrDEX factory, the LP burn address and the token code cannot be changed after
-  /// deployment: new dependencies need a new launchpad (audit 2026-12-03, C-03).
-  SetTreasury : (treasury: actor_id) -> null;
   /// Accepts value to top up the operating reserve that pays child-program deposits.
   TopUpReserve : () -> u128;
   /// Pulls the pool VARA back out of wVARA after a failed graduation and reopens
@@ -283,6 +366,9 @@ service Launchpad {
   query PausedBuys : () -> bool;
   query PendingAdmin : () -> opt actor_id;
   query PendingPayout : (token: actor_id, who: actor_id) -> u128;
+  /// Changes waiting out the timelock, oldest first (lapsed ones included until the next
+  /// `QueueChange` prunes them).
+  query QueuedChanges : () -> vec QueuedChange;
   query QuoteBuy : (token: actor_id, vara_in: u128) -> Quote;
   query QuoteSell : (token: actor_id, tokens_in: u256) -> Quote;
   /// Whether `symbol` (up to look-alikes) is taken or reserved.
@@ -313,6 +399,11 @@ service Launchpad {
       graduation_fee_vara: u128,
       graduation_creator_share_bps: u16,
       graduation_timeout_blocks: u32,
+      /// Launch fee the creator paid (M-05) and the anti-snipe and creator-cap terms (M-09).
+      launch_fee_vara: u128,
+      snipe_window_blocks: u32,
+      snipe_max_buy_bps: u16,
+      creator_max_bps: u16,
     };
     Bought: struct {
       token: actor_id,
@@ -368,6 +459,19 @@ service Launchpad {
       tokens_in_pool: u256,
       lp_burned: u256,
       roles_renounced: bool,
+      /// The LP token was paused at `BurnLp`: the LP waits in the launchpad for
+      /// `BurnDeferredLp` (P3-04).
+      lp_burn_deferred: bool,
+    };
+    /// `BurnLp` found the pair's LP token paused; graduation went on without the burn (P3-04).
+    LpBurnDeferred: struct {
+      token: actor_id,
+      pair: actor_id,
+    };
+    /// A deferred LP burn reached RivrDEX's dead address.
+    LpBurned: struct {
+      token: actor_id,
+      lp: u256,
     };
     Unwound: struct {
       token: actor_id,
@@ -397,6 +501,18 @@ service Launchpad {
     };
     BuysPausedSet: struct {
       paused: bool
+    };
+    /// An admin change entered the timelock; it can be applied from block `eta` (H-03).
+    ChangeQueued: struct {
+      id: u64,
+      change: AdminChange,
+      eta: u32,
+    };
+    ChangeCancelled: struct {
+      id: u64
+    };
+    ChangeApplied: struct {
+      id: u64
     };
   }
 };

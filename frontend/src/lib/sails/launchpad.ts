@@ -52,10 +52,31 @@ export interface Config {
   */
   graduation_creator_share_bps: number;
   /**
-   * Launches the program accepts per day (28 800 blocks). Launching is free, so this is what
+   * Launches the program accepts per day (28 800 blocks). With the launch fee, this is what
    * bounds how fast the reserve and the launch cap can be used up.
   */
   max_launches_per_day: number;
+  /**
+   * VARA a creator pays with `Launch`, on top of any first buy, so spam launches cost
+   * something (audit 2026-12-03, M-05). Booked to the launch's protocol fees (the treasury).
+   * At most `MAX_LAUNCH_FEE_VARA`; frozen per launch.
+  */
+  launch_fee_vara: number | string | bigint;
+  /**
+   * Blocks after a launch during which one buy may take at most `snipe_max_buy_bps` of the
+   * curve supply (audit 2026-12-03, M-09). Zero turns the window off. Frozen per launch.
+  */
+  snipe_window_blocks: number;
+  /**
+   * Most tokens one buy may take during the anti-snipe window, in basis points of the curve
+   * supply. Frozen per launch.
+  */
+  snipe_max_buy_bps: number;
+  /**
+   * Most tokens the creator's own wallet may hold from the curve, in basis points of the curve
+   * supply (M-09). Frozen per launch. Other wallets of the creator are not covered.
+  */
+  creator_max_bps: number;
   gas: GasConfig;
 }
 
@@ -96,18 +117,6 @@ export interface GasConfig {
   gas_for_add_liquidity: number | string | bigint;
 }
 
-export interface TradeReceipt {
-  seq: number | string | bigint;
-  side: Side;
-  vara: number | string | bigint;
-  tokens: number | string | bigint;
-  fee: number | string | bigint;
-  price_after_e18: number | string | bigint;
-  completed_curve: boolean;
-}
-
-export type Side = "Buy" | "Sell";
-
 export type LaunchpadError = 
   | { SpawnFailed: string }
   | { TransferFailed: null }
@@ -123,6 +132,18 @@ export type LaunchpadError =
 
 export type GradStep = "WrapVara" | "FindOrCreatePair" | "ApproveToken" | "ApproveWvara" | "AddLiquidity" | "BurnLp" | "UnlockTransfers" | "RevokeMinter" | "RevokeBurner" | "RevokeAdmin" | "Settle" | "Done";
 
+export interface TradeReceipt {
+  seq: number | string | bigint;
+  side: Side;
+  vara: number | string | bigint;
+  tokens: number | string | bigint;
+  fee: number | string | bigint;
+  price_after_e18: number | string | bigint;
+  completed_curve: boolean;
+}
+
+export type Side = "Buy" | "Sell";
+
 export interface TokenMeta {
   name: string;
   symbol: string;
@@ -134,6 +155,27 @@ export interface TokenMeta {
   discord: string | null;
   tokenomics: string | null;
 }
+
+/**
+ * An admin change waiting out the timelock (audit 2026-12-03, H-03, M-06; owners' decision of
+ * 2026-12-04). Pausing buys is not one: it applies at once.
+*/
+export type AdminChange = 
+  | { RaiseTarget: number | string | bigint }
+  /**
+   * Treasury of launches created after the change; live launches keep theirs.
+  */
+  | { Treasury: ActorId }
+  | { Gas: GasConfig }
+  | { Fees: { fee_bps: number; creator_fee_bps: number; graduation_fee_vara: number | string | bigint } }
+  | { Limits: { min_trade_vara: number | string | bigint; min_free_balance: number | string | bigint; graduation_timeout_blocks: number; launch_cooldown_blocks: number } }
+  | { LaunchPolicy: { graduation_creator_share_bps: number; max_launches_per_day: number } }
+  | { LaunchFee: number | string | bigint }
+  | { AntiSnipe: { snipe_window_blocks: number; snipe_max_buy_bps: number; creator_max_bps: number } }
+  /**
+   * Nominates the next admin; it takes over when it calls `AcceptAdmin`.
+  */
+  | { Admin: ActorId };
 
 export interface Launch {
   token: ActorId;
@@ -212,6 +254,31 @@ export interface Launch {
   fee_bps: number;
   creator_fee_bps: number;
   graduation_creator_share_bps: number;
+  /**
+   * Launch fee the creator paid (booked to `protocol_fees`), M-05.
+  */
+  launch_fee: number | string | bigint;
+  /**
+   * Block the anti-snipe window ends (exclusive): until then a buy may take at most
+   * `snipe_max_tokens` (M-09).
+  */
+  snipe_until: number;
+  snipe_max_tokens: number | string | bigint;
+  /**
+   * Most curve tokens the creator's wallet may hold from the curve (M-09).
+  */
+  creator_max_tokens: number | string | bigint;
+  /**
+   * Curve tokens the creator's wallet holds from curve trades (buys minus sells). Transfers
+   * are locked until graduation, so this is its whole balance; an approved spender can only
+   * lower it, which makes the cap stricter, never looser.
+  */
+  creator_bought: number | string | bigint;
+  /**
+   * The pair's LP token was paused at `BurnLp`, so graduation went on without the burn and the
+   * LP sits in the launchpad until anyone calls `BurnDeferredLp` (audit 2026-12-03, P3-04).
+  */
+  lp_burn_deferred: boolean;
 }
 
 export type LaunchState = "Trading" | "Ready" | "Graduating" | "Graduated" | "Failed" | "Aborted" | "Stuck";
@@ -241,6 +308,19 @@ export interface PendingTrade {
   expires_at: number;
 }
 
+export interface QueuedChange {
+  id: number | string | bigint;
+  change: AdminChange;
+  /**
+   * First block at which the admin may apply it.
+  */
+  eta: number;
+  /**
+   * First block at which it can no longer be applied (it must be queued again).
+  */
+  expires_at: number;
+}
+
 export interface Quote {
   side: Side;
   amount_in: number | string | bigint;
@@ -258,17 +338,19 @@ export class LaunchpadProgram {
 
   constructor(public api: GearApi, programId?: `0x${string}`) {
     const types: Record<string, any> = {
-      Config: {"vft_code_id":"[u8;32]","addrs":"Addrs","raise_target_vara":"u128","graduation_fee_vara":"u128","pair_creation_fee_vara":"u128","total_supply":"U256","curve_supply":"U256","token_decimals":"u8","fee_bps":"u16","creator_fee_bps":"u16","min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32","graduation_creator_share_bps":"u16","max_launches_per_day":"u32","gas":"GasConfig"},
+      Config: {"vft_code_id":"[u8;32]","addrs":"Addrs","raise_target_vara":"u128","graduation_fee_vara":"u128","pair_creation_fee_vara":"u128","total_supply":"U256","curve_supply":"U256","token_decimals":"u8","fee_bps":"u16","creator_fee_bps":"u16","min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32","graduation_creator_share_bps":"u16","max_launches_per_day":"u32","launch_fee_vara":"u128","snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16","gas":"GasConfig"},
       Addrs: {"rivr_factory":"[u8;32]","wvara":"[u8;32]","lp_dead":"[u8;32]","treasury":"[u8;32]"},
       GasConfig: {"gas_for_vft_init":"u64","gas_for_token_ops":"u64","gas_for_reply_deposit":"u64","reply_timeout":"u32","gas_for_create_pair":"u64","gas_for_add_liquidity":"u64"},
-      TradeReceipt: {"seq":"u64","side":"Side","vara":"u128","tokens":"U256","fee":"u128","price_after_e18":"U256","completed_curve":"bool"},
-      Side: {"_enum":["Buy","Sell"]},
       LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null"}},
       GradStep: {"_enum":["WrapVara","FindOrCreatePair","ApproveToken","ApproveWvara","AddLiquidity","BurnLp","UnlockTransfers","RevokeMinter","RevokeBurner","RevokeAdmin","Settle","Done"]},
+      TradeReceipt: {"seq":"u64","side":"Side","vara":"u128","tokens":"U256","fee":"u128","price_after_e18":"U256","completed_curve":"bool"},
+      Side: {"_enum":["Buy","Sell"]},
       TokenMeta: {"name":"String","symbol":"String","description":"String","image":"String","website":"Option<String>","telegram":"Option<String>","twitter":"Option<String>","discord":"Option<String>","tokenomics":"Option<String>"},
-      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","lock_owner":"Option<[u8;32]>","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","deposit_sent_at":"u32","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16"},
+      AdminChange: {"_enum":{"RaiseTarget":"u128","Treasury":"[u8;32]","Gas":"GasConfig","Fees":{"fee_bps":"u16","creator_fee_bps":"u16","graduation_fee_vara":"u128"},"Limits":{"min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32"},"LaunchPolicy":{"graduation_creator_share_bps":"u16","max_launches_per_day":"u32"},"LaunchFee":"u128","AntiSnipe":{"snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16"},"Admin":"[u8;32]"}},
+      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","lock_owner":"Option<[u8;32]>","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","deposit_sent_at":"u32","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16","launch_fee":"u128","snipe_until":"u32","snipe_max_tokens":"U256","creator_max_tokens":"U256","creator_bought":"U256","lp_burn_deferred":"bool"},
       LaunchState: {"_enum":["Trading","Ready","Graduating","Graduated","Failed","Aborted","Stuck"]},
       PendingTrade: {"side":"Side","trader":"[u8;32]","seq":"u64","vara_gross":"u128","vara_net":"u128","fee_creator":"u128","fee_protocol":"u128","tokens":"U256","prev_virtual_vara":"U256","prev_virtual_tokens":"U256","prev_real_remaining":"U256","prev_escrow":"u128","stuck":"bool","expires_at":"u32"},
+      QueuedChange: {"id":"u64","change":"AdminChange","eta":"u32","expires_at":"u32"},
       Quote: {"side":"Side","amount_in":"U256","amount_out":"U256","fee_vara":"u128","price_after_e18":"U256","completes_curve":"bool","refund_vara":"u128"},
     }
 
@@ -287,15 +369,20 @@ export class LaunchpadProgram {
     return this._program.id;
   }
 
-  newCtorFromCode(code: Uint8Array | Buffer | HexString, config: Config): TransactionBuilder<null> {
+  /**
+   * `admin_nominee` lets the deployer nominate the final admin (a multisig) at deployment:
+   * it takes over with `AcceptAdmin`, without waiting out the admin timelock, and the
+   * deployer stays admin until then (audit 2026-12-03, M-22, H-03).
+  */
+  newCtorFromCode(code: Uint8Array | Buffer | HexString, config: Config, admin_nominee: ActorId | null): TransactionBuilder<null> {
     const builder = new TransactionBuilder<null>(
       this.api,
       this.registry,
       'upload_program',
       null,
       'New',
-      config,
-      'Config',
+      [config, admin_nominee],
+      '(Config, Option<[u8;32]>)',
       'String',
       code,
       async (programId) =>  {
@@ -305,15 +392,20 @@ export class LaunchpadProgram {
     return builder;
   }
 
-  newCtorFromCodeId(codeId: `0x${string}`, config: Config) {
+  /**
+   * `admin_nominee` lets the deployer nominate the final admin (a multisig) at deployment:
+   * it takes over with `AcceptAdmin`, without waiting out the admin timelock, and the
+   * deployer stays admin until then (audit 2026-12-03, M-22, H-03).
+  */
+  newCtorFromCodeId(codeId: `0x${string}`, config: Config, admin_nominee: ActorId | null) {
     const builder = new TransactionBuilder<null>(
       this.api,
       this.registry,
       'create_program',
       null,
       'New',
-      config,
-      'Config',
+      [config, admin_nominee],
+      '(Config, Option<[u8;32]>)',
       'String',
       codeId,
       async (programId) =>  {
@@ -327,6 +419,10 @@ export class LaunchpadProgram {
 export class LaunchpadService {
   constructor(private _program: LaunchpadProgram) {}
 
+  /**
+   * The nominee takes over as admin. Changes the previous admin queued are dropped, so the new
+   * admin starts from an empty timelock.
+  */
   public acceptAdmin(): TransactionBuilder<null> {
     if (!this._program.programId) throw new Error('Program ID is not set');
     return new TransactionBuilder<null>(
@@ -342,6 +438,46 @@ export class LaunchpadService {
     );
   }
 
+  /**
+   * Applies a queued change once its timelock has passed. Admin only. A config change is
+   * validated again and announced with `ConfigUpdated`; an admin change nominates the new
+   * admin (`AdminNominated`), who takes over with `AcceptAdmin`.
+  */
+  public applyChange(id: number | string | bigint): TransactionBuilder<null> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<null>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'ApplyChange',
+      id,
+      'u64',
+      'Null',
+      this._program.programId,
+    );
+  }
+
+  /**
+   * Finishes an LP burn that `BurnLp` deferred because the pair's LP token was paused
+   * (P3-04): sends the launchpad's LP for this launch to RivrDEX's dead address. Anyone may
+   * call it; it fails, changing nothing, while the LP token is still paused.
+  */
+  public burnDeferredLp(token: ActorId): TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'BurnDeferredLp',
+      token,
+      '[u8;32]',
+      'Result<U256, LaunchpadError>',
+      this._program.programId,
+    );
+  }
+
   public buy(token: ActorId, min_tokens_out: number | string | bigint, deadline_block: number): TransactionBuilder<{ ok: TradeReceipt } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
     return new TransactionBuilder<{ ok: TradeReceipt } | { err: LaunchpadError }>(
@@ -353,6 +489,24 @@ export class LaunchpadService {
       [token, min_tokens_out, deadline_block],
       '([u8;32], U256, u32)',
       'Result<TradeReceipt, LaunchpadError>',
+      this._program.programId,
+    );
+  }
+
+  /**
+   * Drops a queued change before it is applied. Admin only.
+  */
+  public cancelChange(id: number | string | bigint): TransactionBuilder<null> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<null>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'CancelChange',
+      id,
+      'u64',
+      'Null',
       this._program.programId,
     );
   }
@@ -416,6 +570,25 @@ export class LaunchpadService {
   }
 
   /**
+   * Withdraws a pending admin nomination at once: it only takes power away, so it needs no
+   * timelock.
+  */
+  public clearAdminNomination(): TransactionBuilder<null> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<null>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'ClearAdminNomination',
+      null,
+      null,
+      'Null',
+      this._program.programId,
+    );
+  }
+
+  /**
    * Runs exactly one graduation step. Permissionless; the keeper loops it until `Done`.
   */
   public graduate(token: ActorId): TransactionBuilder<{ ok: GradStep } | { err: LaunchpadError }> {
@@ -435,7 +608,8 @@ export class LaunchpadService {
 
   /**
    * Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
-   * curve. Any attached value is the creator's first buy (the voucher only covers gas).
+   * curve. The attached value pays the launch fee (`Config::launch_fee_vara`, M-05); anything
+   * above it is the creator's first buy (the voucher only covers gas).
   */
   public launch(meta: TokenMeta, terms_hash: Array<number>, first_buy_min_tokens_out: number | string | bigint): TransactionBuilder<{ ok: ActorId } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -448,6 +622,29 @@ export class LaunchpadService {
       [meta, terms_hash, first_buy_min_tokens_out],
       '(TokenMeta, [u8; 32], U256)',
       'Result<[u8;32], LaunchpadError>',
+      this._program.programId,
+    );
+  }
+
+  /**
+   * Puts an admin change in the timelock: it can be applied `ADMIN_DELAY_BLOCKS` (24 hours)
+   * from now, by the admin, and lapses `ADMIN_GRACE_BLOCKS` after that. Every queued change is
+   * public (`ChangeQueued`, `QueuedChanges`), so users see a fee, gas, limit or admin change a
+   * day before it can take effect (audit 2026-12-03, H-03, M-06; owners' decision 2026-12-04).
+   * A change that would not validate against the current configuration is refused here;
+   * `ApplyChange` validates again against the configuration it then meets.
+  */
+  public queueChange(change: AdminChange): TransactionBuilder<bigint> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<bigint>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'QueueChange',
+      change,
+      'AdminChange',
+      'u64',
       this._program.programId,
     );
   }
@@ -487,86 +684,9 @@ export class LaunchpadService {
   }
 
   /**
-   * Names the next admin. Nothing changes until that account calls `accept_admin`, so a
-   * mistyped address cannot lock the admin out.
-   * Nominating the zero address is refused; nominating the current admin clears a pending
-   * nomination (P2C-16).
+   * Pauses or resumes buys (and first buys at launch). Not timelocked: an emergency pause, and
+   * the resume after it, apply at once (H-03). Sells, graduation, unwinds and claims never stop.
   */
-  public setAdmin(admin: ActorId): TransactionBuilder<null> {
-    if (!this._program.programId) throw new Error('Program ID is not set');
-    return new TransactionBuilder<null>(
-      this._program.api,
-      this._program.registry,
-      'send_message',
-      'Launchpad',
-      'SetAdmin',
-      admin,
-      '[u8;32]',
-      'Null',
-      this._program.programId,
-    );
-  }
-
-  public setFees(fee_bps: number, creator_fee_bps: number, graduation_fee_vara: number | string | bigint): TransactionBuilder<null> {
-    if (!this._program.programId) throw new Error('Program ID is not set');
-    return new TransactionBuilder<null>(
-      this._program.api,
-      this._program.registry,
-      'send_message',
-      'Launchpad',
-      'SetFees',
-      [fee_bps, creator_fee_bps, graduation_fee_vara],
-      '(u16, u16, u128)',
-      'Null',
-      this._program.programId,
-    );
-  }
-
-  public setGas(gas: GasConfig): TransactionBuilder<null> {
-    if (!this._program.programId) throw new Error('Program ID is not set');
-    return new TransactionBuilder<null>(
-      this._program.api,
-      this._program.registry,
-      'send_message',
-      'Launchpad',
-      'SetGas',
-      gas,
-      'GasConfig',
-      'Null',
-      this._program.programId,
-    );
-  }
-
-  public setLaunchPolicy(graduation_creator_share_bps: number, max_launches_per_day: number): TransactionBuilder<null> {
-    if (!this._program.programId) throw new Error('Program ID is not set');
-    return new TransactionBuilder<null>(
-      this._program.api,
-      this._program.registry,
-      'send_message',
-      'Launchpad',
-      'SetLaunchPolicy',
-      [graduation_creator_share_bps, max_launches_per_day],
-      '(u16, u32)',
-      'Null',
-      this._program.programId,
-    );
-  }
-
-  public setLimits(min_trade_vara: number | string | bigint, min_free_balance: number | string | bigint, graduation_timeout_blocks: number, launch_cooldown_blocks: number): TransactionBuilder<null> {
-    if (!this._program.programId) throw new Error('Program ID is not set');
-    return new TransactionBuilder<null>(
-      this._program.api,
-      this._program.registry,
-      'send_message',
-      'Launchpad',
-      'SetLimits',
-      [min_trade_vara, min_free_balance, graduation_timeout_blocks, launch_cooldown_blocks],
-      '(u128, u128, u32, u32)',
-      'Null',
-      this._program.programId,
-    );
-  }
-
   public setPausedBuys(paused: boolean): TransactionBuilder<null> {
     if (!this._program.programId) throw new Error('Program ID is not set');
     return new TransactionBuilder<null>(
@@ -577,41 +697,6 @@ export class LaunchpadService {
       'SetPausedBuys',
       paused,
       'bool',
-      'Null',
-      this._program.programId,
-    );
-  }
-
-  public setRaiseTarget(raise_target_vara: number | string | bigint): TransactionBuilder<null> {
-    if (!this._program.programId) throw new Error('Program ID is not set');
-    return new TransactionBuilder<null>(
-      this._program.api,
-      this._program.registry,
-      'send_message',
-      'Launchpad',
-      'SetRaiseTarget',
-      raise_target_vara,
-      'u128',
-      'Null',
-      this._program.programId,
-    );
-  }
-
-  /**
-   * Treasury of launches created from now on; live launches keep the one frozen at creation.
-   * wVARA, the RivrDEX factory, the LP burn address and the token code cannot be changed after
-   * deployment: new dependencies need a new launchpad (audit 2026-12-03, C-03).
-  */
-  public setTreasury(treasury: ActorId): TransactionBuilder<null> {
-    if (!this._program.programId) throw new Error('Program ID is not set');
-    return new TransactionBuilder<null>(
-      this._program.api,
-      this._program.registry,
-      'send_message',
-      'Launchpad',
-      'SetTreasury',
-      treasury,
-      '[u8;32]',
       'Null',
       this._program.programId,
     );
@@ -803,6 +888,23 @@ export class LaunchpadService {
     );
   }
 
+  /**
+   * Changes waiting out the timelock, oldest first (lapsed ones included until the next
+   * `QueueChange` prunes them).
+  */
+  public queuedChanges(): QueryBuilder<Array<QueuedChange>> {
+    return new QueryBuilder<Array<QueuedChange>>(
+      this._program.api,
+      this._program.registry,
+      this._program.programId,
+      'Launchpad',
+      'QueuedChanges',
+      null,
+      null,
+      'Vec<QueuedChange>',
+    );
+  }
+
   public quoteBuy(token: ActorId, vara_in: number | string | bigint): QueryBuilder<Quote> {
     return new QueryBuilder<Quote>(
       this._program.api,
@@ -858,7 +960,7 @@ export class LaunchpadService {
     );
   }
 
-  public subscribeToLaunchedEvent(callback: (data: { token: ActorId; creator: ActorId; name: string; symbol: string; decimals: number; description: string; image: string; v0: number | string | bigint; t0: number | string | bigint; curve_supply: number | string | bigint; pool_tokens: number | string | bigint; raise_target_vara: number | string | bigint; fee_bps: number; creator_fee_bps: number; terms_hash: Array<number>; vft_code_id: CodeId; addrs: Addrs; graduation_fee_vara: number | string | bigint; graduation_creator_share_bps: number; graduation_timeout_blocks: number }) => void | Promise<void>): Promise<() => void> {
+  public subscribeToLaunchedEvent(callback: (data: { token: ActorId; creator: ActorId; name: string; symbol: string; decimals: number; description: string; image: string; v0: number | string | bigint; t0: number | string | bigint; curve_supply: number | string | bigint; pool_tokens: number | string | bigint; raise_target_vara: number | string | bigint; fee_bps: number; creator_fee_bps: number; terms_hash: Array<number>; vft_code_id: CodeId; addrs: Addrs; graduation_fee_vara: number | string | bigint; graduation_creator_share_bps: number; graduation_timeout_blocks: number; launch_fee_vara: number | string | bigint; snipe_window_blocks: number; snipe_max_buy_bps: number; creator_max_bps: number }) => void | Promise<void>): Promise<() => void> {
     return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
       if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
         return;
@@ -866,7 +968,7 @@ export class LaunchpadService {
 
       const payload = message.payload.toHex();
       if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'Launched') {
-        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","decimals":"u8","description":"String","image":"String","v0":"U256","t0":"U256","curve_supply":"U256","pool_tokens":"U256","raise_target_vara":"u128","fee_bps":"u16","creator_fee_bps":"u16","terms_hash":"[u8; 32]","vft_code_id":"[u8;32]","addrs":"Addrs","graduation_fee_vara":"u128","graduation_creator_share_bps":"u16","graduation_timeout_blocks":"u32"})', message.payload)[2].toJSON() as unknown as { token: ActorId; creator: ActorId; name: string; symbol: string; decimals: number; description: string; image: string; v0: number | string | bigint; t0: number | string | bigint; curve_supply: number | string | bigint; pool_tokens: number | string | bigint; raise_target_vara: number | string | bigint; fee_bps: number; creator_fee_bps: number; terms_hash: Array<number>; vft_code_id: CodeId; addrs: Addrs; graduation_fee_vara: number | string | bigint; graduation_creator_share_bps: number; graduation_timeout_blocks: number });
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","decimals":"u8","description":"String","image":"String","v0":"U256","t0":"U256","curve_supply":"U256","pool_tokens":"U256","raise_target_vara":"u128","fee_bps":"u16","creator_fee_bps":"u16","terms_hash":"[u8; 32]","vft_code_id":"[u8;32]","addrs":"Addrs","graduation_fee_vara":"u128","graduation_creator_share_bps":"u16","graduation_timeout_blocks":"u32","launch_fee_vara":"u128","snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16"})', message.payload)[2].toJSON() as unknown as { token: ActorId; creator: ActorId; name: string; symbol: string; decimals: number; description: string; image: string; v0: number | string | bigint; t0: number | string | bigint; curve_supply: number | string | bigint; pool_tokens: number | string | bigint; raise_target_vara: number | string | bigint; fee_bps: number; creator_fee_bps: number; terms_hash: Array<number>; vft_code_id: CodeId; addrs: Addrs; graduation_fee_vara: number | string | bigint; graduation_creator_share_bps: number; graduation_timeout_blocks: number; launch_fee_vara: number | string | bigint; snipe_window_blocks: number; snipe_max_buy_bps: number; creator_max_bps: number });
       }
     });
   }
@@ -962,7 +1064,7 @@ export class LaunchpadService {
     });
   }
 
-  public subscribeToGraduatedEvent(callback: (data: { token: ActorId; pair: ActorId; wvara_in_pool: number | string | bigint; tokens_in_pool: number | string | bigint; lp_burned: number | string | bigint; roles_renounced: boolean }) => void | Promise<void>): Promise<() => void> {
+  public subscribeToGraduatedEvent(callback: (data: { token: ActorId; pair: ActorId; wvara_in_pool: number | string | bigint; tokens_in_pool: number | string | bigint; lp_burned: number | string | bigint; roles_renounced: boolean; lp_burn_deferred: boolean }) => void | Promise<void>): Promise<() => void> {
     return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
       if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
         return;
@@ -970,7 +1072,39 @@ export class LaunchpadService {
 
       const payload = message.payload.toHex();
       if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'Graduated') {
-        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","pair":"[u8;32]","wvara_in_pool":"u128","tokens_in_pool":"U256","lp_burned":"U256","roles_renounced":"bool"})', message.payload)[2].toJSON() as unknown as { token: ActorId; pair: ActorId; wvara_in_pool: number | string | bigint; tokens_in_pool: number | string | bigint; lp_burned: number | string | bigint; roles_renounced: boolean });
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","pair":"[u8;32]","wvara_in_pool":"u128","tokens_in_pool":"U256","lp_burned":"U256","roles_renounced":"bool","lp_burn_deferred":"bool"})', message.payload)[2].toJSON() as unknown as { token: ActorId; pair: ActorId; wvara_in_pool: number | string | bigint; tokens_in_pool: number | string | bigint; lp_burned: number | string | bigint; roles_renounced: boolean; lp_burn_deferred: boolean });
+      }
+    });
+  }
+
+  /**
+   * `BurnLp` found the pair's LP token paused; graduation went on without the burn (P3-04).
+  */
+  public subscribeToLpBurnDeferredEvent(callback: (data: { token: ActorId; pair: ActorId }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'LpBurnDeferred') {
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","pair":"[u8;32]"})', message.payload)[2].toJSON() as unknown as { token: ActorId; pair: ActorId });
+      }
+    });
+  }
+
+  /**
+   * A deferred LP burn reached RivrDEX's dead address.
+  */
+  public subscribeToLpBurnedEvent(callback: (data: { token: ActorId; lp: number | string | bigint }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'LpBurned') {
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","lp":"U256"})', message.payload)[2].toJSON() as unknown as { token: ActorId; lp: number | string | bigint });
       }
     });
   }
@@ -1065,6 +1199,48 @@ export class LaunchpadService {
       const payload = message.payload.toHex();
       if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'BuysPausedSet') {
         callback(this._program.registry.createType('(String, String, {"paused":"bool"})', message.payload)[2].toJSON() as unknown as { paused: boolean });
+      }
+    });
+  }
+
+  /**
+   * An admin change entered the timelock; it can be applied from block `eta` (H-03).
+  */
+  public subscribeToChangeQueuedEvent(callback: (data: { id: number | string | bigint; change: AdminChange; eta: number }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'ChangeQueued') {
+        callback(this._program.registry.createType('(String, String, {"id":"u64","change":"AdminChange","eta":"u32"})', message.payload)[2].toJSON() as unknown as { id: number | string | bigint; change: AdminChange; eta: number });
+      }
+    });
+  }
+
+  public subscribeToChangeCancelledEvent(callback: (data: { id: number | string | bigint }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'ChangeCancelled') {
+        callback(this._program.registry.createType('(String, String, {"id":"u64"})', message.payload)[2].toJSON() as unknown as { id: number | string | bigint });
+      }
+    });
+  }
+
+  public subscribeToChangeAppliedEvent(callback: (data: { id: number | string | bigint }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'ChangeApplied') {
+        callback(this._program.registry.createType('(String, String, {"id":"u64"})', message.payload)[2].toJSON() as unknown as { id: number | string | bigint });
       }
     });
   }
