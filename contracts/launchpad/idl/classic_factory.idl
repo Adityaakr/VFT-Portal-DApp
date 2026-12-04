@@ -1,0 +1,117 @@
+type InitConfigFactory = struct {
+  meme_code_id: code_id,
+  factory_admin_account: vec actor_id,
+  gas_for_program: u64,
+  gas_for_reply_deposit: u64,
+};
+
+/// The token's constructor argument, field for field the `Init` of `contracts/launchpad/vft`
+/// (and of the Classic token before it).
+type Init = struct {
+  name: str,
+  symbol: str,
+  decimals: u8,
+  description: str,
+  external_links: ExternalLinks,
+  initial_supply: u256,
+  max_supply: u256,
+  admin_id: actor_id,
+};
+
+type ExternalLinks = struct {
+  image: str,
+  website: opt str,
+  telegram: opt str,
+  twitter: opt str,
+  discord: opt str,
+  tokenomics: opt str,
+};
+
+type MemeRecord = struct {
+  name: str,
+  symbol: str,
+  decimals: u8,
+  meme_program_id: actor_id,
+  admins: vec actor_id,
+};
+
+constructor {
+  /// `config.gas_for_reply_deposit` must be at least `MIN_GAS_FOR_REPLY_DEPOSIT`. Duplicate
+  /// admins are dropped.
+  New : (config: InitConfigFactory);
+};
+
+service MemeFactory {
+  /// Admin: adds an admin. Every admin has every admin power.
+  AddAdminToFactory : (admin_actor_id: actor_id) -> null;
+  /// Spawns a token from the configured code with `init` and records it. Attach at least the
+  /// existential deposit: the factory pays the new program's deposit from it and returns the
+  /// rest with the reply. Every refusal (`InsufficientValue`, `BadName`, `BadSymbol`,
+  /// `ReservedName`, `BadLink`, `LinkTooLong`, `BadDescription`, `SupplyError`, `NameTaken`,
+  /// `SymbolTaken`) is a panic before the spawn, so the attached value comes back with the error
+  /// reply. If the spawn itself fails, the reply is the zero address with the whole attached
+  /// value, and `SpawnFailed` is emitted.
+  CreateFungibleProgram : (init: Init) -> actor_id;
+  /// Admin: removes an admin, for handing the factory to a multisig. The last admin stays.
+  RemoveAdminFromFactory : (admin_actor_id: actor_id) -> null;
+  /// Admin: removes a token from the factory's lists (the token program itself is untouched).
+  /// Its name and symbol stay taken, because the token still exists.
+  RemoveMeme : (meme_id: u64) -> null;
+  /// Admin: the code every later token is created from. Takes effect at once.
+  UpdateCodeId : (new_code_id: code_id) -> null;
+  /// Admin: gas for the token's constructor. Too little makes every spawn fail (and refund).
+  UpdateGasForProgram : (new_gas_amount: u64) -> null;
+  /// Admin: gas reserved for handling the spawn's reply, at least `MIN_GAS_FOR_REPLY_DEPOSIT`.
+  UpdateGasForReplyDeposit : (new_gas_amount: u64) -> null;
+  query Admins : () -> vec actor_id;
+  query GasForProgram : () -> u64;
+  query GasForReplyDeposit : () -> u64;
+  query IdToAddress : () -> vec struct { u64, actor_id };
+  /// Number of tokens created so far (the name keeps the live factory's spelling).
+  query MemNumber : () -> u64;
+  query MemeCodeId : () -> code_id;
+  query MemeCoins : () -> vec struct { actor_id, vec struct { u64, MemeRecord } };
+  /// Whether `name` is taken up to look-alikes (as the launchpad's `NameTaken`).
+  query NameTaken : (name: str) -> bool;
+  /// Whether `symbol` (up to look-alikes) is taken or reserved (as the launchpad's `SymbolTaken`).
+  query SymbolTaken : (symbol: str) -> bool;
+
+  events {
+    MemeCreated: struct {
+      meme_id: u64,
+      meme_address: actor_id,
+      init: Init,
+    };
+    MemeRemoved: struct {
+      removed_by: actor_id,
+      meme_id: u64,
+    };
+    GasUpdatedSuccessfully: struct {
+      updated_by: actor_id,
+      new_gas_amount: u64,
+    };
+    CodeIdUpdatedSuccessfully: struct {
+      updated_by: actor_id,
+      new_code_id: code_id,
+    };
+    AdminAdded: struct {
+      updated_by: actor_id,
+      admin_actor_id: actor_id,
+    };
+    GasForReplyDepositUpdated: struct {
+      updated_by: actor_id,
+      new_gas_amount: u64,
+    };
+    AdminRemoved: struct {
+      updated_by: actor_id,
+      admin_actor_id: actor_id,
+    };
+    /// The token program could not be created; `refunded` went back to `creator` with the reply.
+    SpawnFailed: struct {
+      creator: actor_id,
+      refunded: u128,
+      reason: str,
+    };
+  }
+};
+

@@ -750,6 +750,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "classic-factory"
+version = "0.1.0"
+dependencies = [
+ "classic-factory",
+ "classic-factory-app",
+ "gtest",
+ "parity-scale-codec",
+ "sails-idl-gen",
+ "sails-idl-parser",
+ "sails-rs",
+ "tokenator-vft",
+]
+
+[[package]]
+name = "classic-factory-app"
+version = "0.1.0"
+dependencies = [
+ "gstd",
+ "parity-scale-codec",
+ "sails-rs",
+ "scale-info",
+ "tokenator-names",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"

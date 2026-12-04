@@ -1,0 +1,15 @@
+[package]
+name = "classic-factory-app"
+version = "0.1.0"
+edition = "2021"
+rust-version.workspace = true
+
+[dependencies]
+sails-rs.workspace = true
+gstd.workspace = true
+parity-scale-codec.workspace = true
+scale-info.workspace = true
+tokenator-names = { path = "../../names" }
+
+[lints]
+workspace = true
