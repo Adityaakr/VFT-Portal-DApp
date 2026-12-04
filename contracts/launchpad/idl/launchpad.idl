@@ -251,6 +251,8 @@ service Launchpad {
   Sell : (token: actor_id, amount: u256, min_vara_out: u128, deadline_block: u32) -> result (TradeReceipt, LaunchpadError);
   /// Names the next admin. Nothing changes until that account calls `accept_admin`, so a
   /// mistyped address cannot lock the admin out.
+  /// Nominating the zero address is refused; nominating the current admin clears a pending
+  /// nomination (P2C-16).
   SetAdmin : (admin: actor_id) -> null;
   SetFees : (fee_bps: u16, creator_fee_bps: u16, graduation_fee_vara: u128) -> null;
   SetGas : (gas: GasConfig) -> null;
