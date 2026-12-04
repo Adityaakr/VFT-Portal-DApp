@@ -1,7 +1,7 @@
 import type { Account, AlertContainerFactory } from '@gear-js/react-hooks'
 import type { TransactionBuilder } from 'sails-js'
 
-import { ContractError, describeError, explainContractError, rawErrorText } from '../curve/errors'
+import { ContractError, contractErrorKey, describeError, explainContractError, rawErrorText } from '../curve/errors'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '../timeout'
 
 /** Gas estimate margin: the bare estimate can fall short when state moves between estimate and run. */
@@ -59,4 +59,18 @@ const isZeroReply = (reply: unknown) =>
 export function createdTokenId<T>(reply: T): T {
 	if (isZeroReply(reply)) throw new ContractError(CLASSIC_NOT_CREATED)
 	return reply
+}
+
+/** The new Classic factory's name refusals (P3-11), in Classic words: the shared texts speak of curve tokens. */
+export const CLASSIC_ERRORS: Record<string, string> = {
+	NameTaken:
+		'A Classic token with this name, or one that looks the same, already exists (case, spaces, punctuation, look-alike characters and words like Coin, Token or Official are ignored). Choose another name.',
+	SymbolTaken:
+		'A Classic token with this symbol, or one that looks the same (O/0, I/l/1 and so on), already exists. Choose another symbol.',
+}
+
+/** Readable text for a Classic factory panic: Classic wording where it differs, else the shared text. */
+export function explainClassicError(text: string): string {
+	const key = contractErrorKey(text)
+	return key && CLASSIC_ERRORS[key] ? CLASSIC_ERRORS[key] : explainContractError(text)
 }

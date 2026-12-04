@@ -3,8 +3,8 @@ import type { TransactionBuilder } from 'sails-js'
 
 import { readFileSync } from 'node:fs'
 
-import { CLASSIC_NOT_CREATED, GAS_MARGIN_PCT, createdTokenId, executeTransaction } from '@/lib/sails/classic-tx'
-import { describeError } from '@/lib/curve/errors'
+import { CLASSIC_ERRORS, CLASSIC_NOT_CREATED, GAS_MARGIN_PCT, createdTokenId, executeTransaction, explainClassicError } from '@/lib/sails/classic-tx'
+import { CONTRACT_ERRORS, describeError } from '@/lib/curve/errors'
 import { SELF_IN_RECIPIENTS, includesSender } from '@/lib/classic/legacy'
 
 function fakeTx(opts: { gas?: () => Promise<unknown>; reply?: () => Promise<unknown> }) {
@@ -95,8 +95,28 @@ describe('M-12 / P3-11: a failed Classic spawn is not reported as created', () =
 
 	it('the factory hook checks the reply before it says "Successfully"', () => {
 		const hook = readFileSync(`${__dirname}/../src/lib/sails/use-send-message-factory.ts`, 'utf8')
-		const check = hook.indexOf('createdTokenId(await withTimeout(response()')
-		expect(check).toBeGreaterThan(0)
+		const check = hook.indexOf('createdTokenId(reply)')
+		expect(check).toBeGreaterThan(hook.indexOf('const reply = await withTimeout(response()'))
 		expect(check).toBeLessThan(hook.indexOf("alert.success('Successfully')"))
+	})
+})
+
+describe('P3-11: the Classic factory’s name refusals speak of Classic tokens', () => {
+	it('maps NameTaken and SymbolTaken to Classic wording, and everything else to the shared text', () => {
+		expect(explainClassicError("Program panicked with 'NameTaken'")).toBe(CLASSIC_ERRORS.NameTaken)
+		expect(explainClassicError('panicked with SymbolTaken')).toBe(CLASSIC_ERRORS.SymbolTaken)
+		for (const text of Object.values(CLASSIC_ERRORS)) {
+			expect(text).toMatch(/^A Classic token with this/)
+			expect(text).not.toMatch(/curve/i)
+		}
+		expect(explainClassicError("panicked with 'ReservedName'")).toBe(CONTRACT_ERRORS.ReservedName)
+		expect(explainClassicError('something else')).toBe('something else')
+	})
+
+	it('the factory hook uses them for the gas estimate and for a refusal in the reply', () => {
+		const hook = readFileSync(`${__dirname}/../src/lib/sails/use-send-message-factory.ts`, 'utf8')
+		expect(hook).toMatch(/new WouldFailError\(explainClassicError\(rawErrorText\(e\)\)/)
+		expect(hook).toMatch(/new ContractError\(explainClassicError\(rawErrorText\(e\)\)\)/)
+		expect(hook).not.toMatch(/explainContractError/)
 	})
 })

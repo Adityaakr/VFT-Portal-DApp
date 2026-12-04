@@ -10,9 +10,9 @@ import { SailsProgram, Init } from './meme-factory'
 import { ActorId, TransactionBuilder } from 'sails-js'
 import { useAuth } from '../hooks/use-auth'
 import { WouldFailError } from './use-launchpad'
-import { explainContractError, rawErrorText } from '../curve/errors'
+import { ContractError, rawErrorText } from '../curve/errors'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '../timeout'
-import { createdTokenId } from './classic-tx'
+import { createdTokenId, explainClassicError } from './classic-tx'
 
 export enum MessageTypes {
 	CREATE_FUNGIBLE_PROGRAM = 'createFungibleProgram',
@@ -28,12 +28,16 @@ const executeTransaction = async (
 	try {
 		await transaction.calculateGas(true, 10)
 	} catch (e) {
-		throw new WouldFailError(explainContractError(rawErrorText(e)).slice(0, 200))
+		throw new WouldFailError(explainClassicError(rawErrorText(e)).slice(0, 200))
 	}
 
 	const { response, blockHash } = await withTimeout(transaction.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
+	const reply = await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash)).catch((e: unknown) => {
+		// A refusal in the reply (a name taken meanwhile): the factory panicked, so the VARA came back.
+		throw e instanceof Error && e.name === 'TimeoutError' ? e : new ContractError(explainClassicError(rawErrorText(e)))
+	})
 	// A zero-address reply is a failed spawn whose VARA came back with the reply, not a token.
-	const result = createdTokenId(await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash)))
+	const result = createdTokenId(reply)
 
 	alert.success('Successfully')
 
