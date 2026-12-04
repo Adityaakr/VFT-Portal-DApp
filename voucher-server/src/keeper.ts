@@ -22,9 +22,13 @@ export type LaunchView = {
 	/** The message holding the lock (contract 2026-12); not used by the keeper. */
 	lock_owner?: unknown
 	deposit_sent_at?: number | string
+	/** The RivrDEX pair (contract 2026-12). */
+	pair?: string
+	/** The LP token was paused at `BurnLp`: the LP waits in the launchpad for `BurnDeferredLp` (P3-04). */
+	lp_burn_deferred?: boolean
 }
 
-export type KeeperAction = 'graduate' | 'unwind' | 'reconcile' | 'none'
+export type KeeperAction = 'graduate' | 'unwind' | 'reconcile' | 'burnlp' | 'none'
 
 /**
  * Mirrors `GradStep::is_unwindable`: a failure up to and including AddLiquidity can still be
@@ -157,8 +161,12 @@ export function decide(launch: LaunchView, head: number): KeeperAction {
 		// back, then the launch is unwound with whatever came back.
 		case 'Stuck':
 			return timedOut(launch, head) ? 'unwind' : 'none'
-		// Trading, and every state the keeper does not drive (Graduated, Aborted, or one added
-		// later): nothing to send.
+		// Listed, but RivrDEX had paused the LP token at BurnLp: the LP still has to reach the
+		// dead address. `BurnDeferredLp` fails harmlessly while the LP token stays paused (P3-04).
+		case 'Graduated':
+			return launch.lp_burn_deferred ? 'burnlp' : 'none'
+		// Trading, and every state the keeper does not drive (Aborted, or one added later):
+		// nothing to send.
 		default:
 			return 'none'
 	}
@@ -175,16 +183,18 @@ function timedOut(launch: LaunchView, head: number): boolean {
 
 /** Nothing is left for the keeper to do, now or later (unless an event says otherwise). */
 export function isTerminal(launch: LaunchView): boolean {
-	return TERMINAL_STATES.includes(launch.state) && !launch.busy
+	return TERMINAL_STATES.includes(launch.state) && !launch.busy && !launch.lp_burn_deferred
 }
 
 /** @deprecated name kept for callers of the first version: same as `isTerminal`. */
 export const isSettled = isTerminal
 
-const FN: Record<Exclude<KeeperAction, 'none'>, 'Graduate' | 'Unwind' | 'Reconcile'> = {
+type KeeperFn = 'Graduate' | 'Unwind' | 'Reconcile' | 'BurnDeferredLp'
+const FN: Record<Exclude<KeeperAction, 'none'>, KeeperFn> = {
 	graduate: 'Graduate',
 	unwind: 'Unwind',
 	reconcile: 'Reconcile',
+	burnlp: 'BurnDeferredLp',
 }
 const PAGE = 100
 /** Every chain read is bounded, so one hung RPC call cannot stall the keeper. */
@@ -192,6 +202,16 @@ const READ_MS = 20_000
 /** A griefer who keeps forcing stuck trades gets at most one Reconcile per launch per this. */
 const RECONCILE_GAP_MS = 30_000
 const ALERT_EVERY_MS = 300_000
+/**
+ * A deferred LP burn is tried again this long after a failed attempt: it fails (and costs a
+ * failed message's gas) for as long as RivrDEX keeps the LP token paused (P3-04).
+ */
+export const BURN_LP_RETRY_MS = 3_600_000
+/** Deferred burns listed in /health (the count covers all of them). */
+const DEFERRED_LISTED = 20
+
+/** JSON for log lines: bigints as decimal strings. */
+const toJson = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x))
 
 /** One keeper message as sails-js builds it (the subset the keeper uses). */
 export type KeeperTx = {
@@ -209,7 +229,7 @@ export type LaunchpadPort = {
 		LaunchesPage(offset: number, limit: number): { call(): Promise<unknown> }
 		LaunchInfo(token: HexString): { call(): Promise<unknown> }
 	}
-	functions: Record<'Graduate' | 'Unwind' | 'Reconcile', (token: HexString) => KeeperTx>
+	functions: Record<KeeperFn, (token: HexString) => KeeperTx>
 }
 
 /** Chain reads the keeper needs besides the launchpad. */
@@ -357,6 +377,11 @@ export class Keeper {
 	private readonly stuckSeen = new Set<string>()
 	/** When a launch's wait for wVARA was last logged. */
 	private readonly waitLogged = new Map<HexString, number>()
+	/** Graduated launches whose LP burn was deferred (P3-04), and the keeper's attempts to finish it. */
+	private readonly deferred = new Map<
+		HexString,
+		{ since: number; pair: string | null; attempts: number; nextAttemptAt: number; lastError?: string }
+	>()
 	private balance?: bigint
 	/** Planck held back for messages in flight (their gas and tip), not yet seen leaving the balance. */
 	private reserved = 0n
@@ -428,6 +453,37 @@ export class Keeper {
 		this.backoff.reset(`${t}:graduate`)
 	}
 
+	/** An `LpBurnDeferred` event: report it now and try `BurnDeferredLp` in the next pass. */
+	onLpBurnDeferred(token: HexString, pair?: unknown) {
+		const t = token.toLowerCase() as HexString
+		this.wake(t)
+		this.noteDeferral(t, typeof pair === 'string' ? pair : null)
+	}
+
+	/** One ALERT when a deferred LP burn is first seen, by event or by reading the launch. */
+	private noteDeferral(token: HexString, pair: string | null) {
+		const known = this.deferred.get(token)
+		if (known) {
+			known.pair ??= pair
+			return
+		}
+		this.deferred.set(token, { since: this.o.now(), pair, attempts: 0, nextAttemptAt: 0 })
+		this.log(
+			`[keeper] ALERT LP burn of ${token} is deferred: RivrDEX had paused the LP token of pair ${pair ?? '?'}, so the ` +
+				'launch listed without burning its LP, which waits in the launchpad. The keeper tries BurnDeferredLp ' +
+				`every ${BURN_LP_RETRY_MS / 60_000} minutes (anyone may call it); ask RivrDEX to resume the LP token (P3-04)`
+		)
+	}
+
+	/** Keeps the deferral list in step with what the launch says. */
+	private trackDeferral(token: HexString, info: LaunchView) {
+		if (info.lp_burn_deferred) return this.noteDeferral(token, typeof info.pair === 'string' ? info.pair : null)
+		const known = this.deferred.get(token)
+		if (!known || info.state !== 'Graduated') return
+		this.deferred.delete(token)
+		this.log(`[keeper] the deferred LP burn of ${token} is done: its LP reached the dead address`)
+	}
+
 	/** The launch list only grows, so only the new tail is fetched. */
 	private async refreshTokens() {
 		const count = Number(await this.read(this.svc.queries.LaunchCount().call(), 'LaunchCount'))
@@ -463,7 +519,8 @@ export class Keeper {
 	private classify(token: HexString, info: LaunchView) {
 		if (info.busy || ACTIVE_STATES.includes(info.state)) return this.setPlace(token, 'hot')
 		if (isTerminal(info)) return this.setPlace(token, 'terminal')
-		if (info.state !== 'Trading' && !this.unknownStates.has(info.state)) {
+		// A deferred LP burn is retried hourly, so its launch is re-read in the trading rotation.
+		if (info.state !== 'Trading' && !info.lp_burn_deferred && !this.unknownStates.has(info.state)) {
 			this.unknownStates.add(info.state)
 			this.log(`[keeper] launch state "${info.state}" is not one the keeper drives; leaving such launches alone`)
 		}
@@ -515,6 +572,7 @@ export class Keeper {
 				}
 				this.classify(token, info)
 				this.checkFailure(token, info)
+				this.trackDeferral(token, info)
 				let action = decide(info, this.lastHead)
 				if (info.state === 'Failed' && !info.fail_retryable && action === 'none') {
 					this.alert(
@@ -528,10 +586,14 @@ export class Keeper {
 				}
 				if (info.state === 'Stuck') this.reportStuck(token, info)
 				if (action === 'none' || this.inflight.has(token)) continue
-				if (!this.backoff.ready(`${token}:${action}`)) continue
+				if (action === 'burnlp') {
+					// Hourly, whatever the failures: it fails until RivrDEX resumes the LP token.
+					if ((this.deferred.get(token)?.nextAttemptAt ?? 0) > this.o.now()) continue
+				} else if (!this.backoff.ready(`${token}:${action}`)) continue
 				// A paused wVARA fails every step that moves it and every unwind, and a failed step
-				// starts the unwind clock: wait for it to resume (the monitor raises the ALERT).
-				if (action !== 'reconcile' && this.o.wvaraPaused()) continue
+				// starts the unwind clock: wait for it to resume (the monitor raises the ALERT). The
+				// deferred LP burn does not touch wVARA.
+				if (action !== 'reconcile' && action !== 'burnlp' && this.o.wvaraPaused()) continue
 				if (this.inflight.size >= this.o.maxInFlight) break
 				if (action === 'unwind') {
 					this.alert(
@@ -585,6 +647,21 @@ export class Keeper {
 			`[keeper] ALERT launch ${token} is Stuck: the pair kept the pool's wVARA without minting liquidity ` +
 				`(${info.fail_reason ?? '?'}). Ask RivrDEX to return it; the keeper unwinds the launch from block ${at}`
 		)
+	}
+
+	/**
+	 * `BurnDeferredLp` failed, most likely because the LP token is still paused: expected, so no
+	 * backoff growth and no "needs an operator" ALERT (the deferral was alerted once already).
+	 */
+	private burnLpFailed(token: HexString, message: string) {
+		const d = this.deferred.get(token)
+		const next = this.o.now() + BURN_LP_RETRY_MS
+		if (d) {
+			d.attempts += 1
+			d.nextAttemptAt = next
+			d.lastError = message
+		} else this.deferred.set(token, { since: this.o.now(), pair: null, attempts: 1, nextAttemptAt: next, lastError: message })
+		this.log(`[keeper] BurnDeferredLp ${token} failed (is the LP token still paused?): ${message}; next try in ${BURN_LP_RETRY_MS / 60_000} minutes`)
 	}
 
 	/** wVARA is busy with another launch: retry on the next pass, no backoff and no tip rise. */
@@ -651,12 +728,15 @@ export class Keeper {
 			if (result && typeof result === 'object' && 'err' in result) throw new ReplyError(result.err)
 			this.backoff.succeeded(key, action === 'reconcile' ? RECONCILE_GAP_MS : 0)
 			this.streak.delete(token)
-			this.log(`[keeper] ${action} ${token} -> ${JSON.stringify(result)}`)
+			this.log(`[keeper] ${action} ${token} -> ${toJson(result)}`)
+			// Read it again next pass: the launch is finished once its LP is burned.
+			if (action === 'burnlp') this.wake(token)
 		} catch (e) {
 			// Chain errors arrive as objects; log their name and docs, not "[object Object]" (P4A-09).
 			const message = describeError(e)
 			if (isWait(message)) return this.waiting(token, key, action, message)
 			if (isContention(message)) return this.contended(token, key, action, message)
+			if (action === 'burnlp') return this.burnLpFailed(token, message)
 			if (e instanceof ReplyError) {
 				const failed = graduationFailure(e.err)
 				const reason = String(failed?.reason ?? '')
@@ -716,6 +796,18 @@ export class Keeper {
 			canSend: this.canSend,
 			inFlight: this.inflight.size,
 			launches: { driving: count('hot'), trading: count('cold'), new: count('fresh'), finished: count('terminal') },
+			// Listed launches whose LP still waits in the launchpad for BurnDeferredLp (P3-04).
+			lpBurnDeferred: {
+				count: this.deferred.size,
+				launches: [...this.deferred].slice(0, DEFERRED_LISTED).map(([token, d]) => ({
+					token,
+					pair: d.pair,
+					since: d.since,
+					attempts: d.attempts,
+					nextAttemptAt: d.nextAttemptAt,
+					...(d.lastError ? { lastError: d.lastError } : {}),
+				})),
+			},
 		}
 	}
 }

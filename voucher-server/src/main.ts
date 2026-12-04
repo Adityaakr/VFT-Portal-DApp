@@ -164,6 +164,9 @@ async function main() {
 		watch('Ready', (e) => keeper.wake(e.token as HexString))
 		watch('TradeStuck', (e) => keeper.wake(e.token as HexString))
 		watch('GraduationFailed', (e) => keeper.onGraduationFailed(e.token as HexString, e))
+		// A paused LP token deferred the LP burn: alert, then try BurnDeferredLp hourly (P3-04).
+		watch('LpBurnDeferred', (e) => keeper.onLpBurnDeferred(e.token as HexString, e.pair))
+		watch('LpBurned', (e) => keeper.wake(e.token as HexString))
 		return { keeper, wvara }
 	}
 

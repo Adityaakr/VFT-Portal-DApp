@@ -97,6 +97,7 @@ export class MockLaunchpad {
 				Graduate: (t: HexString) => this.tx(t, 'Graduate'),
 				Unwind: (t: HexString) => this.tx(t, 'Unwind'),
 				Reconcile: (t: HexString) => this.tx(t, 'Reconcile'),
+				BurnDeferredLp: (t: HexString) => this.tx(t, 'BurnDeferredLp'),
 			},
 		}
 	}
