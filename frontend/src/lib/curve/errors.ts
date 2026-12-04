@@ -1,0 +1,113 @@
+/**
+ * Readable text for the launchpad's and the curve token's error keys (audit P4C-15: users saw raw
+ * keys such as `transferFailed`). Panics arrive as text containing the key; `LaunchpadError`
+ * results arrive as `{ variant: value }` with lower-camel variant names (sails-js).
+ */
+
+export const CONTRACT_ERRORS: Record<string, string> = {
+	// Launch
+	BadName: 'The name was refused: use printable ASCII letters, digits and spaces (up to 64 characters).',
+	BadSymbol: 'The symbol was refused: use 1 to 16 printable characters without spaces.',
+	BadDescription:
+		'The description was refused: at most 500 characters, without control characters or text-direction overrides.',
+	BadLink:
+		'A link was refused: links must start with https:// (the image with ipfs:// or https://), use printable characters and be at most 256 characters long.',
+	LinkTooLong:
+		'A link was refused: links must start with https://, use printable characters and be at most 256 characters long.',
+	NameTaken: 'A curve token with this name already exists. Choose another name.',
+	SymbolTaken: 'A curve token with this symbol already exists. Choose another symbol.',
+	DailyLaunchLimit: 'Tokenator has reached its launch limit for today. Your token was not launched; please try again tomorrow.',
+	LaunchCooldown: 'This wallet launched a token recently and must wait before launching another.',
+	LaunchCapReached: 'The launchpad has reached its maximum number of launches.',
+	LowReserve: 'The launchpad’s operating reserve is too low to launch right now. Please try again later.',
+	SpawnFailed: 'The token program could not be created. Nothing was charged except gas; please try again.',
+	FirstBuySkipped: 'the first buy could not be made and was refunded',
+	// Trading
+	BuysPaused: 'Buying is paused by the launchpad admin. Selling stays open.',
+	BelowMinTrade: 'The amount is below the minimum trade.',
+	Slippage: 'The price moved beyond your slippage tolerance, so nothing was traded. Check the new quote and try again.',
+	DeadlineExpired: 'The trade was not included in time and expired. Nothing was traded; please try again.',
+	TradeInProgress: 'Another trade on this token is settling. Try again in a few seconds.',
+	NotTrading: 'This token is not trading on the curve any more.',
+	ZeroInput: 'Enter an amount.',
+	ZeroOutput: 'The amount is too small to get anything back.',
+	EscrowExhausted: 'The curve does not hold enough VARA for this sale.',
+	TransferFailed: 'The token transfer failed, so the trade was reverted. Check your balance and approval and try again.',
+	TradeStuck: 'The token transfer did not settle in time. The trade is marked stuck; anyone can resolve it from the token page.',
+	TransfersLocked: 'Curve tokens cannot be sent between wallets before the token graduates.',
+	// Graduation, unwind, reconcile
+	GraduationInProgress: 'A graduation step is already running for this token. Try again in a minute.',
+	NotGraduating: 'This token is not graduating.',
+	NotRetryable: 'This graduation step cannot be retried.',
+	NotUnwindable: 'This graduation cannot be unwound: only a graduation that failed before the deposit can be, after its timeout.',
+	GraduationFailed: 'A graduation step failed.',
+	NotStuck: 'There is no stuck trade to resolve.',
+	ReconcileInProgress: 'The stuck trade is already being resolved.',
+	Unreconcilable: 'The stuck trade cannot be resolved yet.',
+	// Claims and payouts
+	NothingToClaim: 'There is nothing to claim.',
+	BelowExistentialDeposit:
+		'The payout is below the network’s existential deposit (1 VARA) for an empty account and is kept for you; claim it once your account holds VARA.',
+	// Generic
+	InsufficientGas: 'The message did not carry enough gas for this step. Nothing was changed; please try again.',
+	Unauthorized: 'This account is not allowed to do that.',
+	ValueNotAccepted: 'This call does not take VARA.',
+	LaunchNotFound: 'This token is not a launch of this launchpad.',
+	ImmutableConfig: 'That part of the launchpad config cannot be changed.',
+	BadConfig: 'The launchpad config was refused.',
+	CurveParams: 'The launchpad config cannot make a curve.',
+	RaiseBelowGraduationFee: 'The raise target is below the graduation fee.',
+	ReplyDepositFailed: 'A reply deposit failed. Please try again.',
+	ReplyWaitFailed: 'Waiting for a reply failed. Please try again.',
+	LiabilityOverflow: 'The launchpad’s books refused this operation.',
+	LiabilityUnderflow: 'The launchpad’s books refused this operation.',
+	NotPendingAdmin: 'This account is not the nominated admin.',
+}
+
+const KEYS = Object.keys(CONTRACT_ERRORS).sort((a, b) => b.length - a.length)
+const KEY_PATTERN = new RegExp(`\\b(${KEYS.join('|')})\\b`, 'i')
+const byLowerKey = new Map(KEYS.map((k) => [k.toLowerCase(), k]))
+
+/** The known error key in `text` (a panic message, an error string), if any. */
+export function contractErrorKey(text: string): string | undefined {
+	const match = KEY_PATTERN.exec(text)
+	return match ? byLowerKey.get(match[1].toLowerCase()) : undefined
+}
+
+/** Readable text for a panic or error message; the original text when no key is known. */
+export function explainContractError(text: string): string {
+	const key = contractErrorKey(text)
+	return key ? CONTRACT_ERRORS[key] : text
+}
+
+/** An error whose message is already readable (mapped from a contract key or written for users). */
+export class ContractError extends Error {
+	constructor(message: string) {
+		super(message)
+		this.name = 'ContractError'
+	}
+}
+
+const READABLE = new Set(['ContractError', 'WouldFailError', 'TimeoutError'])
+
+/** The raw text of a thrown value, for matching error keys. */
+export const rawErrorText = (e: unknown): string =>
+	e instanceof Error ? e.message : typeof e === 'string' ? e : (JSON.stringify(e) ?? String(e))
+
+/** Readable text for a `LaunchpadError` result (or any thrown value). */
+export function describeError(err: unknown): string {
+	if (typeof err === 'string') return explainContractError(err)
+	if (err instanceof Error) return READABLE.has(err.name) ? err.message : explainContractError(err.message)
+	if (err && typeof err === 'object') {
+		const [variant, value] = Object.entries(err as Record<string, unknown>)[0] ?? ['Error', null]
+		const key = byLowerKey.get(variant.toLowerCase())
+		if (value && typeof value === 'object' && 'reason' in value) {
+			const v = value as { step?: unknown; reason?: unknown; retryable?: unknown }
+			const reason = String(v.reason ?? '').slice(0, 160)
+			return `Graduation step ${String(v.step)} failed${reason ? `: ${explainContractError(reason)}` : ''}${v.retryable ? ' Anyone can retry it.' : ''}`
+		}
+		if (key) return CONTRACT_ERRORS[key]
+		return value ? `${variant}: ${String(value)}` : variant
+	}
+	return String(err)
+}

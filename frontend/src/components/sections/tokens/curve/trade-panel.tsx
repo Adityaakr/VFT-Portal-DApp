@@ -138,7 +138,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 		try {
 			await action()
 		} catch (e) {
-			alert.error(describeError(e instanceof Error ? e.message : e))
+			alert.error(describeError(e))
 		} finally {
 			setPending(false)
 		}

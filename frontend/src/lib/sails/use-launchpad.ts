@@ -12,6 +12,9 @@ import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeRe
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/terms'
 import { frozenTermsMismatch, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
+import { ContractError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
+import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '@/lib/timeout'
+import { checkVoucherService, sponsorshipMessage } from './sponsorship'
 
 type RawSigner = {
 	signRaw?: (raw: { address: string; data: string; type: 'bytes' }) => Promise<{ signature: string }>
@@ -32,31 +35,34 @@ const toHexKey = (address: unknown): string | undefined => {
 	}
 }
 
-let issuerRequest: Promise<string> | undefined
+type VoucherServiceInfo = { issuer: string; genesis: HexString; launchpad: HexString }
+let serviceRequest: Promise<VoucherServiceInfo> | undefined
 
-/** The account that issues Tokenator vouchers, read once from the voucher service. */
-function voucherIssuer(): Promise<string> {
-	if (!issuerRequest) {
-		issuerRequest = (async () => {
+/**
+ * The voucher service's issuer, chain and launchpad, read once from `/health`. Nothing is signed
+ * for a service that sponsors another launchpad or runs on another chain than the wallet's.
+ */
+function voucherService(api: GearApi): Promise<VoucherServiceInfo> {
+	if (!serviceRequest) {
+		serviceRequest = (async () => {
 			const res = await fetch(`${LAUNCHPAD.VOUCHER_API}/health`, {
 				signal: AbortSignal.timeout(VOUCHER_API_TIMEOUT_MS),
 			})
-			if (!res.ok) throw new Error(`voucher service responded ${res.status}`)
-			const issuer = toHexKey(((await res.json()) as { issuer?: unknown }).issuer)
+			const body = (await res.json().catch(() => null)) as unknown
+			// /health answers 503 while the keeper is behind; the identity fields are still valid.
+			if (!body) throw new Error(`voucher service responded ${res.status}`)
+			const checked = checkVoucherService(body, { launchpad: LAUNCHPAD.ADDRESS, genesis: api.genesisHash.toHex() })
+			const issuer = toHexKey(checked.issuer)
 			if (!issuer) throw new Error('voucher service did not name its issuer')
-			return issuer
+			return { issuer, genesis: checked.genesis, launchpad: checked.launchpad }
 		})()
 		// A failed lookup is not cached, so the next launch asks again.
-		issuerRequest.catch(() => {
-			issuerRequest = undefined
+		serviceRequest.catch(() => {
+			serviceRequest = undefined
 		})
 	}
-	return issuerRequest
+	return serviceRequest
 }
-
-/** The exact text the voucher service verifies; any change here must be mirrored there. */
-export const sponsorshipMessage = (publicKey: HexString, timestamp: number) =>
-	`Tokenator gas sponsorship\naddress: ${publicKey.toLowerCase()}\ntimestamp: ${timestamp}`
 
 const utf8ToHex = (text: string) =>
 	`0x${Array.from(new TextEncoder().encode(text), (b) => b.toString(16).padStart(2, '0')).join('')}`
@@ -71,7 +77,8 @@ export const SPONSOR_SIGNATURE_NOTICE =
  * signature. Throws with the reason when the launch cannot be sponsored.
  */
 async function getVoucher(api: GearApi, account: Signer, notify?: (message: string) => void): Promise<HexString> {
-	const issuer = await voucherIssuer()
+	const service = await voucherService(api)
+	const issuer = service.issuer
 
 	try {
 		const head = (await api.rpc.chain.getHeader()).number.toNumber()
@@ -89,16 +96,28 @@ async function getVoucher(api: GearApi, account: Signer, notify?: (message: stri
 	if (!signRaw) throw new Error('this wallet cannot sign messages')
 	notify?.(SPONSOR_SIGNATURE_NOTICE)
 	const timestamp = Date.now()
+	const message = sponsorshipMessage({
+		chain: service.genesis,
+		launchpad: service.launchpad,
+		address: account.decodedAddress,
+		timestamp,
+	})
 	const { signature } = await signRaw.call(account.signer, {
 		address: account.address,
-		data: utf8ToHex(sponsorshipMessage(account.decodedAddress, timestamp)),
+		data: utf8ToHex(message),
 		type: 'bytes',
 	})
 
 	const res = await fetch(`${LAUNCHPAD.VOUCHER_API}/voucher`, {
 		method: 'POST',
 		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ address: account.address, timestamp, signature }),
+		body: JSON.stringify({
+			address: account.address,
+			timestamp,
+			signature,
+			chain: service.genesis,
+			launchpad: service.launchpad,
+		}),
 		signal: AbortSignal.timeout(VOUCHER_API_TIMEOUT_MS),
 	})
 	if (!res.ok) {
@@ -141,33 +160,25 @@ async function run<T>(
 		// `allowOtherPanics = false`: a message that would panic fails here, before the wallet opens.
 		await tx.calculateGas(false, 15)
 	} catch (e) {
-		const reason = errorText(e)
 		// Known contract refusals get plain words instead of the panic text.
-		if (/DailyLaunchLimit/.test(reason))
-			throw new Error('Tokenator has reached its launch limit for today. Your token was not launched; please try again tomorrow.')
-		throw new WouldFailError(reason.slice(0, 200))
+		throw new WouldFailError(explainContractError(rawErrorText(e)).slice(0, 240))
 	}
-	const { response } = await tx.signAndSend()
-	return response()
+	// A transaction or reply that never arrives must not leave the page waiting forever. Errors
+	// from signAndSend pass through unchanged: `launch` tells a refused voucher by their text.
+	const { response, blockHash } = await withTimeout(tx.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
+	try {
+		return await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash))
+	} catch (e) {
+		throw e instanceof Error && e.name === 'TimeoutError' ? e : new ContractError(explainContractError(rawErrorText(e)))
+	}
 }
 
 function unwrap<T>(res: { ok: T } | { err: unknown }): T {
 	if ('ok' in res) return res.ok
-	throw new Error(describeError((res as { err: unknown }).err))
+	throw new ContractError(describeError((res as { err: unknown }).err))
 }
 
-export function describeError(err: unknown): string {
-	if (typeof err === 'string') return err
-	if (err && typeof err === 'object') {
-		const [key, value] = Object.entries(err as Record<string, unknown>)[0] ?? ['Error', null]
-		if (value && typeof value === 'object' && 'reason' in (value as object)) {
-			const v = value as { step?: string; reason?: string }
-			return `${key} at ${v.step}: ${v.reason}`
-		}
-		return value ? `${key}: ${String(value)}` : key
-	}
-	return String(err)
-}
+export { describeError }
 
 /** The launchpad client, or undefined when this build has no launchpad or the node is not connected. */
 const useLaunchpadProgram = () => {
@@ -296,7 +307,7 @@ export const useLaunchpad = () => {
 					}
 				}
 			}
-			throw new Error(describeError(res.err))
+			throw new ContractError(describeError(res.err))
 		},
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 		[account, program, api, canWrite]

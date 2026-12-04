@@ -586,7 +586,7 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 		try {
 			alert.success(`Claimed ${formatVara(await fn(token))} VARA ${what}`)
 		} catch (e) {
-			alert.error(describeError(e instanceof Error ? e.message : e))
+			alert.error(describeError(e))
 		} finally {
 			setBusy(false)
 		}

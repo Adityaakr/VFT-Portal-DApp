@@ -3,6 +3,7 @@ import { AlertContainerFactory } from '@gear-js/react-hooks'
 import clsx, { ClassValue } from 'clsx'
 import { twMerge } from 'tailwind-merge'
 import { ADDRESS } from './consts'
+import { gatewayUrlFor, ipfsUri } from './ipfs'
 
 export const copyToClipboard = async ({
 	alert,
@@ -79,10 +80,8 @@ export function compactFormatNumber(
 	return Intl.NumberFormat('en-US', options).format(num)
 }
 
-export const getGatewayUrl = (ipfsUrl: string) => {
-	const ipfsHash = ipfsUrl.split('ipfs://')[1]
-	return `${ADDRESS.IPFS_GETAWAY}/${ipfsHash}`
-}
+/** Gateway URL of an `ipfs://<cid>` image; throws on anything that is not one. */
+export const getGatewayUrl = (ipfsUrl: string) => gatewayUrlFor(ADDRESS.IPFS_GETAWAY, ipfsUrl)
 
 /** `turnstileToken` is sent only when the build has a Turnstile site key (see `TURNSTILE_SITE_KEY`). */
 export const uploadToIpfs = async (files: File[], turnstileToken?: string) => {
@@ -101,10 +100,10 @@ export const uploadToIpfs = async (files: File[], turnstileToken?: string) => {
 		throw new Error(`Image upload failed: ${reason || response.status}`)
 	}
 
-	const result = await (response.json() as Promise<
-		Record<'ipfsHash', string>[]
-	>)
-	return result.map(({ ipfsHash }) => `ipfs://${ipfsHash}`)
+	const result = (await response.json().catch(() => null)) as unknown
+	if (!Array.isArray(result) || result.length !== files.length)
+		throw new Error('The image upload returned an unexpected answer. Nothing was sent; try again.')
+	return result.map((item) => ipfsUri((item as { ipfsHash?: unknown } | null)?.ipfsHash))
 }
 
 export function parseUnits(value: string, decimals: number) {

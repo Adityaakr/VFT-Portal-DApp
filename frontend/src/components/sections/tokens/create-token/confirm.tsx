@@ -144,9 +144,8 @@ export const ConfirmCreate = ({ data }: Props) => {
 				setIsCreated(true)
 			}
 		} catch (error) {
-			const errorMessage = error instanceof Error ? error.message : describeError(error)
 			console.error('Error sending message:', error)
-			alert.error('Error sending message: ' + errorMessage)
+			alert.error(describeError(error))
 		} finally {
 			setIsPending(false)
 		}
