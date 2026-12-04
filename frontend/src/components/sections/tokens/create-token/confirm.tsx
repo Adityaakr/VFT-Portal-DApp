@@ -14,7 +14,8 @@ import { useMessages } from '@/lib/sails/use-send-message-factory'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Input } from '@/components/ui/input'
 import { describeError, useLaunchpad, vouchersEnabled } from '@/lib/sails/use-launchpad'
-import { formatTokens, formatVara, parseVara } from '@/lib/curve'
+import { formatTokens, formatVara, minOutWithSlippage, parseVara } from '@/lib/curve'
+import { quoteFirstBuy } from '@/lib/curve/math'
 import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
 import { POOL_RISK, raiseSplitText } from '@/lib/curve/disclosures'
 import { formatBps, raiseSplit } from '@/lib/curve/terms'
@@ -29,6 +30,8 @@ const Turnstile = process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY
 interface Props {
 	data: ICreateTokenForm | undefined
 }
+
+const SLIPPAGE_OPTIONS = [50, 100, 300] // bps
 
 function InfoRow({ label, value }: { label: string; value: string }) {
 	return (
@@ -48,6 +51,7 @@ export const ConfirmCreate = ({ data }: Props) => {
 	const [imageLink, setImageLink] = useState('')
 	const [firstBuy, setFirstBuy] = useState('')
 	const [acceptTerms, setAcceptTerms] = useState(false)
+	const [slippageBps, setSlippageBps] = useState(100)
 	const { walletAccount } = useAuth()
 	const sendMessage = useMessages()
 	const { launch, canWrite, config: curveConfig } = useLaunchpad()
@@ -89,7 +93,13 @@ export const ConfirmCreate = ({ data }: Props) => {
 			}
 
 			if (curve) {
+				if (!curveConfig) return
 				const value = firstBuy ? parseVara(firstBuy) : BigInt(0)
+				// The least the first buy may return: the quote on the reviewed config, less the chosen
+				// slippage. If the config changes before the launch lands, the contract refunds the buy.
+				const quote = value > BigInt(0) ? quoteFirstBuy(curveConfig, value) : null
+				if (value > BigInt(0) && !quote) throw new Error('This first buy cannot be quoted on the current launchpad config.')
+				const minTokensOut = quote ? minOutWithSlippage(quote.tokensOut, slippageBps) : BigInt(0)
 				const result = await launch(
 					{
 						name: data.name,
@@ -98,12 +108,16 @@ export const ConfirmCreate = ({ data }: Props) => {
 						...external_links,
 					},
 					value,
-					BigInt(0),
-					(message) => alert.info(message)
+					minTokensOut,
+					(message) => alert.info(message),
+					curveConfig
 				)
 				setCreatedToken(result.token)
 				if (result.firstBuySkipped) {
 					alert.error(`Token launched, but the first buy was refunded (${result.firstBuySkipped}). You can buy from the token page.`)
+				}
+				if (result.termsChanged) {
+					alert.error(`The launchpad’s terms changed while your launch was in flight; your token has: ${result.termsChanged.join(', ')}. See its About tab.`)
 				}
 				setIsCreated(true)
 				return
@@ -145,12 +159,16 @@ export const ConfirmCreate = ({ data }: Props) => {
 			return -BigInt(1)
 		}
 	})()
+	const firstBuyQuote =
+		curveConfig && firstBuyPlanck > BigInt(0) ? quoteFirstBuy(curveConfig, firstBuyPlanck) : null
 	const firstBuyError =
 		firstBuyPlanck < BigInt(0)
 			? 'Enter a VARA amount'
 			: firstBuyPlanck > BigInt(0) && curveConfig && firstBuyPlanck < curveConfig.minTradeVara
 				? `Minimum first buy is ${formatVara(curveConfig.minTradeVara, 0)} VARA`
-				: ''
+				: firstBuyPlanck > BigInt(0) && curveConfig && !firstBuyQuote
+					? 'This amount cannot be quoted on the current launchpad config'
+					: ''
 	// A curve launch waits for the launchpad's on-chain config: fees and supply shown here come from it.
 	const canConfirm =
 		!isPending &&
@@ -337,11 +355,35 @@ export const ConfirmCreate = ({ data }: Props) => {
 											error={firstBuyError}
 											tooltip="Buy at the opening price in the same transaction. It is your VARA, not the voucher's, and it is shown publicly as 'Creator holds X %'."
 										/>
-										{firstBuyPlanck > BigInt(0) && !firstBuyError && (
-											<p className="text-sm text-[#A4AAB6]">
-												You will hold tokens bought with {formatVara(firstBuyPlanck)} VARA at launch. Keep ≥{' '}
-												{formatVara(CURVE.KEEP_VARA, 0)} VARA for gas.
-											</p>
+										{firstBuyQuote && curveConfig && !firstBuyError && (
+											<>
+												<p className="text-sm text-[#A4AAB6]">
+													You receive about {formatTokens(firstBuyQuote.tokensOut, 0, curveConfig.decimals)} {data.symbol} (at
+													least {formatTokens(minOutWithSlippage(firstBuyQuote.tokensOut, slippageBps), 0, curveConfig.decimals)},
+													or the buy is refunded) for {formatVara(firstBuyQuote.grossUsed)} VARA including the trade fee.
+													{firstBuyQuote.completesCurve &&
+														` This buys the whole curve: ${formatVara(firstBuyQuote.refund)} VARA is refunded and the token graduates.`}{' '}
+													Keep ≥ {formatVara(CURVE.KEEP_VARA, 0)} VARA for gas.
+												</p>
+												<div className="flex items-center justify-between gap-3">
+													<span className="text-sm text-[#A4AAB6]">Slippage</span>
+													<div className="flex gap-2">
+														{SLIPPAGE_OPTIONS.map((bps) => (
+															<button
+																key={bps}
+																type="button"
+																onClick={() => setSlippageBps(bps)}
+																className={cn(
+																	'rounded-sm border-2 px-2 py-1 text-[12px] transition',
+																	slippageBps === bps ? 'border-primary text-primary' : 'border-[#2E3B55] hocus:border-primary'
+																)}
+															>
+																{bps / 100} %
+															</button>
+														))}
+													</div>
+												</div>
+											</>
 										)}
 										<label className="flex cursor-pointer items-start gap-3 text-sm">
 											<input

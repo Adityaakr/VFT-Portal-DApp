@@ -11,7 +11,7 @@ import { useAuth } from '@/lib/hooks/use-auth'
 import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeReceipt } from './launchpad'
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/terms'
-import { parseLaunchpadConfig } from '@/lib/curve/terms'
+import { frozenTermsMismatch, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
 
 type RawSigner = {
 	signRaw?: (raw: { address: string; data: string; type: 'bytes' }) => Promise<{ signature: string }>
@@ -121,7 +121,13 @@ export class WouldFailError extends Error {
 	}
 }
 
-export type LaunchResult = { token: HexString; sponsored: boolean; firstBuySkipped?: string }
+export type LaunchResult = {
+	token: HexString
+	sponsored: boolean
+	firstBuySkipped?: string
+	/** Terms the launch froze that differ from the ones the creator reviewed (config changed in between). */
+	termsChanged?: string[]
+}
 
 async function run<T>(
 	tx: TransactionBuilder<T>,
@@ -224,9 +230,19 @@ export const useLaunchpad = () => {
 			meta: TokenMeta,
 			firstBuy: bigint,
 			minTokensOut: bigint,
-			notify?: (message: string) => void
+			notify?: (message: string) => void,
+			reviewed?: LaunchpadTerms
 		): Promise<LaunchResult> => {
 			const { account, program } = requireAccount()
+			// The terms on the confirm screen must still be the launchpad's: a config change since
+			// then (fees, graduation fee, supply) would freeze terms the creator never saw.
+			if (reviewed) {
+				const now = parseLaunchpadConfig(await program.launchpad.config().withAddress(ZERO_ADDRESS).call())
+				if (termsKey(now) !== termsKey(reviewed)) {
+					queryClient.invalidateQueries({ queryKey: ['launchpad-config'] })
+					throw new Error('The launchpad’s terms changed since you reviewed them. Nothing was sent; check the new terms and confirm again.')
+				}
+			}
 			const hash = await termsHash()
 			const send = (voucher?: HexString) =>
 				run(program.launchpad.launch(meta, hash, minTokensOut), account, { value: firstBuy, voucher })
@@ -257,7 +273,14 @@ export const useLaunchpad = () => {
 			if ('ok' in res) {
 				const token = res.ok as HexString
 				invalidate(token)
-				return { token, sponsored: !!voucher }
+				let termsChanged: string[] | undefined
+				if (reviewed) {
+					// A config change that landed between the check above and this launch's block.
+					const info = await program.launchpad.launchInfo(token).withAddress(ZERO_ADDRESS).call().catch(() => null)
+					const diff = info ? frozenTermsMismatch(reviewed, info) : []
+					if (diff.length) termsChanged = diff
+				}
+				return { token, sponsored: !!voucher, termsChanged }
 			}
 			const err = res.err as Record<string, unknown>
 			if (err && typeof err === 'object' && 'firstBuySkipped' in err) {
