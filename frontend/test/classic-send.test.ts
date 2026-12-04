@@ -3,7 +3,8 @@ import type { TransactionBuilder } from 'sails-js'
 
 import { readFileSync } from 'node:fs'
 
-import { GAS_MARGIN_PCT, executeTransaction } from '@/lib/sails/classic-tx'
+import { CLASSIC_NOT_CREATED, GAS_MARGIN_PCT, createdTokenId, executeTransaction } from '@/lib/sails/classic-tx'
+import { describeError } from '@/lib/curve/errors'
 import { SELF_IN_RECIPIENTS, includesSender } from '@/lib/classic/legacy'
 
 function fakeTx(opts: { gas?: () => Promise<unknown>; reply?: () => Promise<unknown> }) {
@@ -70,5 +71,32 @@ describe('P3-10: the send-to-many form refuses a list that contains the sender',
 		expect(form).toMatch(/\|\| selfListed\) return/)
 		expect(form).toMatch(/disabled=\{\s*addresses\.length === 0 \|\|\s*selfListed \|\|/)
 		expect(form).toMatch(/\{selfListed && <p[^>]*>\{SELF_IN_RECIPIENTS\}<\/p>\}/)
+	})
+})
+
+describe('M-12 / P3-11: a failed Classic spawn is not reported as created', () => {
+	it('a zero-address reply throws "not created, your VARA was returned"; a token id passes through', () => {
+		const zero = `0x${'0'.repeat(64)}`
+		expect(() => createdTokenId(zero)).toThrow(CLASSIC_NOT_CREATED)
+		expect(() => createdTokenId(zero.toUpperCase().replace('0X', '0x'))).toThrow(CLASSIC_NOT_CREATED)
+		expect(() => createdTokenId(new Uint8Array(32))).toThrow(CLASSIC_NOT_CREATED)
+		expect(CLASSIC_NOT_CREATED).toMatch(/not created.*sent the VARA you attached back/)
+		const id = `0x${'0'.repeat(63)}1`
+		expect(createdTokenId(id)).toBe(id)
+		// The create page shows the text as it is.
+		let thrown: unknown
+		try {
+			createdTokenId(zero)
+		} catch (e) {
+			thrown = e
+		}
+		expect(describeError(thrown)).toBe(CLASSIC_NOT_CREATED)
+	})
+
+	it('the factory hook checks the reply before it says "Successfully"', () => {
+		const hook = readFileSync(`${__dirname}/../src/lib/sails/use-send-message-factory.ts`, 'utf8')
+		const check = hook.indexOf('createdTokenId(await withTimeout(response()')
+		expect(check).toBeGreaterThan(0)
+		expect(check).toBeLessThan(hook.indexOf("alert.success('Successfully')"))
 	})
 })

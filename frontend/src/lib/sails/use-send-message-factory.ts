@@ -12,6 +12,7 @@ import { useAuth } from '../hooks/use-auth'
 import { WouldFailError } from './use-launchpad'
 import { explainContractError, rawErrorText } from '../curve/errors'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '../timeout'
+import { createdTokenId } from './classic-tx'
 
 export enum MessageTypes {
 	CREATE_FUNGIBLE_PROGRAM = 'createFungibleProgram',
@@ -31,7 +32,8 @@ const executeTransaction = async (
 	}
 
 	const { response, blockHash } = await withTimeout(transaction.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
-	const result = await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash))
+	// A zero-address reply is a failed spawn whose VARA came back with the reply, not a token.
+	const result = createdTokenId(await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash)))
 
 	alert.success('Successfully')
 
