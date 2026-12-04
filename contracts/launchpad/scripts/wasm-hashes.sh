@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BINARYEN_VERSION=132
-programs=(launchpad tokenator_vft)
+programs=(launchpad tokenator_vft classic_factory)
 
 if ! command -v wasm-opt >/dev/null 2>&1; then
     echo "error: wasm-opt (binaryen $BINARYEN_VERSION) is not on PATH; install binaryen $BINARYEN_VERSION" >&2
@@ -24,8 +24,8 @@ if [[ "$found" != "$BINARYEN_VERSION" ]]; then
 fi
 
 rm -rf target/wasm32-gear
-cargo clean --release -p launchpad -p tokenator-vft >/dev/null 2>&1
-cargo build --release --locked -p launchpad -p tokenator-vft 2>&1 | tee /dev/stderr | grep -q "wasm-opt optimizations error" && {
+cargo clean --release -p launchpad -p tokenator-vft -p classic-factory >/dev/null 2>&1
+cargo build --release --locked -p launchpad -p tokenator-vft -p classic-factory 2>&1 | tee /dev/stderr | grep -q "wasm-opt optimizations error" && {
     echo "error: the wasm builder could not run wasm-opt" >&2
     exit 1
 }
