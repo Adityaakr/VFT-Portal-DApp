@@ -1,0 +1,304 @@
+import {
+  FieldNode,
+  FragmentDefinitionNode,
+  GraphQLInputType,
+  GraphQLNamedType,
+  GraphQLSchema,
+  Kind,
+  OperationDefinitionNode,
+  SelectionSetNode,
+  getNamedType,
+  isEnumType,
+  isInputObjectType,
+  isListType,
+  isNonNullType,
+  isObjectType,
+  isInterfaceType,
+  parse,
+  valueFromASTUntyped,
+} from "graphql";
+
+/**
+ * Request check of the GraphQL API (loaded by squid-graphql-server from
+ * lib/server-extension/check.js). Audit 2026-12-03, M-24 / P4B-08 and P4B-09.
+ *
+ * The server's own size estimate (--max-response-size, with @byteWeight in schema.graphql)
+ * prices rows and heavy fields; what it cannot see is cost that does not come from rows: many
+ * aliases of one field, deep or fragment-multiplied selections, and filters or sorts that make
+ * Postgres scan a large table. Those are refused here, before any SQL runs.
+ *
+ * The limits leave room for every query the Tokenator frontend sends (at most 4 root fields,
+ * 4 aliases, about 50 fields and 4 levels; filters on Coin.name only).
+ */
+export const LIMITS = {
+  /** Field selections after expanding fragments (an alias counts as one more selection). */
+  maxSelections: 300,
+  /** Aliased fields after expanding fragments. */
+  maxAliases: 16,
+  /** Nesting of fields; introspection (__schema, __type) may go deeper, once per request. */
+  maxDepth: 6,
+  maxIntrospectionDepth: 16,
+  /** Nesting and number of fields of the input values (where, orderBy, ...). */
+  maxInputDepth: 8,
+  maxInputFields: 200,
+};
+
+/** Substring operators: a leading-wildcard LIKE/ILIKE that no b-tree index serves. */
+const PATTERN_OPS = [
+  "not_containsInsensitive",
+  "containsInsensitive",
+  "not_contains",
+  "contains",
+  "not_startsWith",
+  "startsWith",
+  "not_endsWith",
+  "endsWith",
+];
+
+/** Where substring search is allowed: small tables, and the frontend's coin search. */
+export const PATTERN_FILTER_ALLOWED: Record<string, readonly string[]> = {
+  Coin: ["name", "symbol"],
+};
+
+/**
+ * Large text that is never filtered or sorted on: no index, and a comparison reads every value
+ * (MemcoinFactoryEvent.raw is up to 16 KiB per row, Factory.meta/coinMeta several KiB).
+ */
+export const UNFILTERABLE_FIELDS = new Set([
+  "raw",
+  "meta",
+  "coinMeta",
+  "description",
+  "failReason",
+]);
+
+const ORDER_SUFFIX = /_(ASC|DESC)(_NULLS_(FIRST|LAST))?$/;
+
+export class QueryRefused extends Error {}
+
+interface Cost {
+  selections: number;
+  aliases: number;
+  /** Deepest data field, and deepest field inside __schema/__type. */
+  depth: number;
+  introspectionDepth: number;
+  introspection: number;
+}
+
+/**
+ * Throws QueryRefused when `operation` exceeds LIMITS or filters/sorts in a way the API does
+ * not serve. `fragments` are the named fragments of the document.
+ */
+export function checkOperation(
+  schema: GraphQLSchema,
+  operation: OperationDefinitionNode,
+  fragments: Map<string, FragmentDefinitionNode>,
+  variables: Record<string, unknown> | undefined
+): Cost {
+  if (operation.operation !== "query") {
+    throw new QueryRefused(`only queries are served, not ${operation.operation}s`);
+  }
+  const root = schema.getQueryType();
+  if (!root) throw new QueryRefused("no query type");
+
+  const memo = new Map<string, Cost>();
+  const inFlight = new Set<string>();
+  const inputBudget = { fields: 0 };
+
+  const visitSet = (
+    set: SelectionSetNode,
+    parent: GraphQLNamedType | undefined,
+    depth: number,
+    introspection: boolean
+  ): Cost => {
+    const total: Cost = { selections: 0, aliases: 0, depth: 0, introspectionDepth: 0, introspection: 0 };
+    for (const sel of set.selections) {
+      let c: Cost;
+      if (sel.kind === Kind.FIELD) {
+        c = visitField(sel, parent, depth + 1, introspection);
+      } else if (sel.kind === Kind.INLINE_FRAGMENT) {
+        const type = sel.typeCondition ? schema.getType(sel.typeCondition.name.value) : parent;
+        c = visitSet(sel.selectionSet, type ?? undefined, depth, introspection);
+      } else {
+        c = visitFragment(sel.name.value, depth, introspection);
+      }
+      add(total, c);
+    }
+    return total;
+  };
+
+  // A fragment costs the same wherever it is spread, relative to where it is spread: memoised,
+  // so a fragment used many times (or a chain of them) is priced, never expanded.
+  const visitFragment = (name: string, depth: number, introspection: boolean): Cost => {
+    const fragment = fragments.get(name);
+    if (!fragment) throw new QueryRefused(`unknown fragment ${name}`);
+    const key = `${name}:${introspection}`;
+    let rel = memo.get(key);
+    if (!rel) {
+      if (inFlight.has(key)) throw new QueryRefused(`fragment ${name} spreads itself`);
+      inFlight.add(key);
+      const type = schema.getType(fragment.typeCondition.name.value) ?? undefined;
+      rel = visitSet(fragment.selectionSet, type, 0, introspection);
+      inFlight.delete(key);
+      memo.set(key, rel);
+    }
+    return {
+      ...rel,
+      depth: rel.depth && rel.depth + depth,
+      introspectionDepth: rel.introspectionDepth && rel.introspectionDepth + depth,
+    };
+  };
+
+  const visitField = (
+    field: FieldNode,
+    parent: GraphQLNamedType | undefined,
+    depth: number,
+    introspection: boolean
+  ): Cost => {
+    const name = field.name.value;
+    const isIntrospection = introspection || name === "__schema" || name === "__type";
+    const own: Cost = {
+      selections: 1,
+      aliases: field.alias ? 1 : 0,
+      depth: isIntrospection ? 0 : depth,
+      introspectionDepth: isIntrospection ? depth : 0,
+      introspection: !introspection && isIntrospection ? 1 : 0,
+    };
+    const def =
+      parent && (isObjectType(parent) || isInterfaceType(parent))
+        ? parent.getFields()[name]
+        : undefined;
+    if (def) {
+      for (const arg of field.arguments ?? []) {
+        const argDef = def.args.find((a) => a.name === arg.name.value);
+        if (!argDef) continue;
+        const value = valueFromASTUntyped(arg.value, variables);
+        checkInput(argDef.type, value, 1, inputBudget);
+      }
+    }
+    if (field.selectionSet) {
+      const type = def ? getNamedType(def.type) : undefined;
+      add(own, visitSet(field.selectionSet, type, depth, isIntrospection));
+    }
+    return own;
+  };
+
+  const cost = visitSet(operation.selectionSet, root, 0, false);
+  if (cost.depth > LIMITS.maxDepth) {
+    throw new QueryRefused(`query is nested deeper than ${LIMITS.maxDepth} levels`);
+  }
+  if (cost.introspectionDepth > LIMITS.maxIntrospectionDepth) {
+    throw new QueryRefused(`query is nested deeper than ${LIMITS.maxIntrospectionDepth} levels`);
+  }
+  if (cost.introspection > 1) {
+    throw new QueryRefused("at most one __schema or __type field per request");
+  }
+  if (cost.aliases > LIMITS.maxAliases) {
+    throw new QueryRefused(`query uses ${cost.aliases} aliases; the limit is ${LIMITS.maxAliases}`);
+  }
+  if (cost.selections > LIMITS.maxSelections) {
+    throw new QueryRefused(
+      `query selects ${cost.selections} fields; the limit is ${LIMITS.maxSelections}`
+    );
+  }
+  return cost;
+}
+
+function add(total: Cost, c: Cost) {
+  total.selections += c.selections;
+  total.aliases += c.aliases;
+  total.introspection += c.introspection;
+  total.depth = Math.max(total.depth, c.depth);
+  total.introspectionDepth = Math.max(total.introspectionDepth, c.introspectionDepth);
+  if (!Number.isFinite(total.selections) || total.selections > 1e9) total.selections = Infinity;
+}
+
+/** Walks an argument value with its input type: depth, size, filters and sorts. */
+function checkInput(
+  type: GraphQLInputType,
+  value: unknown,
+  depth: number,
+  budget: { fields: number }
+): void {
+  if (value === null || value === undefined) return;
+  if (depth > LIMITS.maxInputDepth) {
+    throw new QueryRefused(`arguments are nested deeper than ${LIMITS.maxInputDepth} levels`);
+  }
+  if (isNonNullType(type)) return checkInput(type.ofType, value, depth, budget);
+  if (isListType(type)) {
+    if (!Array.isArray(value)) return checkInput(type.ofType, value, depth, budget);
+    for (const item of value) checkInput(type.ofType, item, depth + 1, budget);
+    return;
+  }
+  if (isEnumType(type)) {
+    if (/OrderByInput$/.test(type.name) && typeof value === "string") checkOrder(value);
+    return;
+  }
+  if (!isInputObjectType(type) || typeof value !== "object") return;
+
+  const entity = type.name.endsWith("WhereInput") ? type.name.slice(0, -"WhereInput".length) : undefined;
+  const fields = type.getFields();
+  for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
+    budget.fields += 1;
+    if (budget.fields > LIMITS.maxInputFields) {
+      throw new QueryRefused(`arguments have more than ${LIMITS.maxInputFields} fields`);
+    }
+    if (entity) checkFilter(entity, key);
+    const field = fields[key];
+    if (field) checkInput(field.type, inner, depth + 1, budget);
+  }
+}
+
+function checkFilter(entity: string, key: string) {
+  if (key === "AND" || key === "OR") return;
+  // Keys are <field>_<operator> (field names have no underscore) or a relation's name.
+  const op = PATTERN_OPS.find((o) => key.endsWith(`_${o}`));
+  const field = key.split("_")[0];
+  if (UNFILTERABLE_FIELDS.has(field)) {
+    throw new QueryRefused(`${entity}.${field} cannot be filtered on`);
+  }
+  if (op && !(PATTERN_FILTER_ALLOWED[entity] ?? []).includes(field)) {
+    throw new QueryRefused(
+      `substring filter ${key} is not served on ${entity}; use _eq or _in, or an indexed field`
+    );
+  }
+}
+
+function checkOrder(value: string) {
+  const path = value.replace(ORDER_SUFFIX, "").split("_");
+  const field = path[path.length - 1];
+  if (UNFILTERABLE_FIELDS.has(field)) {
+    throw new QueryRefused(`cannot sort on ${field}`);
+  }
+}
+
+/** Fragments of the request's document; the operation's source holds the whole document. */
+function documentFragments(operation: OperationDefinitionNode): Map<string, FragmentDefinitionNode> {
+  const fragments = new Map<string, FragmentDefinitionNode>();
+  const body = operation.loc?.source.body;
+  if (!body) return fragments;
+  for (const def of parse(body, { noLocation: true }).definitions) {
+    if (def.kind === Kind.FRAGMENT_DEFINITION) fragments.set(def.name.value, def);
+  }
+  return fragments;
+}
+
+/** The hook squid-graphql-server calls for every operation: a string is the error returned. */
+export async function requestCheck(req: {
+  operation: OperationDefinitionNode;
+  request: { variables?: Record<string, unknown> };
+  schema: GraphQLSchema;
+}): Promise<true | string> {
+  try {
+    checkOperation(
+      req.schema,
+      req.operation,
+      documentFragments(req.operation),
+      req.request.variables
+    );
+    return true;
+  } catch (e) {
+    if (e instanceof QueryRefused) return `query refused: ${e.message}`;
+    throw e;
+  }
+}

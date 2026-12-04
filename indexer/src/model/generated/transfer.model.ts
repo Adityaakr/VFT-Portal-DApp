@@ -27,9 +27,11 @@ export class Transfer {
     @StringColumn_({nullable: true})
     extrinsicHash!: string | undefined | null
 
+    @Index_()
     @StringColumn_({nullable: false})
     from!: string
 
+    @Index_()
     @StringColumn_({nullable: false})
     to!: string
 

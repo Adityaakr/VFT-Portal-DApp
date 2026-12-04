@@ -13,6 +13,9 @@ export class Factory {
     @StringColumn_({nullable: false})
     address!: string
 
+    /**
+     * Static program metadata, about 4 kB
+     */
     @StringColumn_({nullable: false})
     meta!: string
 

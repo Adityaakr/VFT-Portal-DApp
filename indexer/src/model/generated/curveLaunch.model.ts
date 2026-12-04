@@ -71,6 +71,9 @@ export class CurveLaunch {
     @StringColumn_({nullable: true})
     gradStep!: string | undefined | null
 
+    /**
+     * At most 500 characters
+     */
     @StringColumn_({nullable: true})
     failReason!: string | undefined | null
 

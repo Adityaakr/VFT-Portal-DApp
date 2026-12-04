@@ -21,6 +21,9 @@ export class Coin {
     @StringColumn_({nullable: false})
     memeId!: string
 
+    /**
+     * At most 64 characters
+     */
     @StringColumn_({nullable: false})
     name!: string
 
@@ -39,6 +42,9 @@ export class Coin {
     @BigIntColumn_({nullable: false})
     circulatingSupply!: bigint
 
+    /**
+     * Links: https or ipfs, at most 256 characters
+     */
     @StringColumn_({nullable: true})
     website!: string | undefined | null
 
@@ -54,6 +60,9 @@ export class Coin {
     @StringColumn_({nullable: true})
     tokenomics!: string | undefined | null
 
+    /**
+     * At most 500 characters
+     */
     @StringColumn_({nullable: false})
     description!: string
 
@@ -85,6 +94,7 @@ export class Coin {
     @ManyToOne_(() => Factory, {nullable: true})
     factory!: Factory
 
+    @Index_()
     @StringColumn_({nullable: false})
     createdBy!: string
 

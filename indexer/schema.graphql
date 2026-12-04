@@ -1,8 +1,12 @@
+# @byteWeight: what a field costs in the API's response-size estimate (--max-response-size),
+# in nodes of about 64 bytes; unmarked scalars cost 1. Set from the field's largest stored value
+# as JSON, so that a query of many heavy fields or aliases is refused before it runs (M-24).
 type Factory @entity {
   id: ID!
   address: String!
-  meta: String!
-  coinMeta: String!
+  "Static program metadata, about 4 kB"
+  meta: String! @byteWeight(value: 128.0)
+  coinMeta: String! @byteWeight(value: 128.0)
   "Curve Launch program this database was first indexed with; the indexer refuses to start with another one"
   launchpadProgram: String
   coins: [Coin!]! @derivedFrom(field: "factory")
@@ -12,19 +16,22 @@ type Coin @entity {
   "Coin address"
   id: ID!
   memeId: String! @index
-  name: String!
+  "At most 64 characters"
+  name: String! @byteWeight(value: 4.0)
   symbol: String!
   decimals: Int!
   initialSupply: BigInt!
   maxSupply: BigInt!
   circulatingSupply: BigInt!
-  website: String
-  telegram: String
-  twitter: String
-  discord: String
-  tokenomics: String
-  description: String!
-  image: String
+  "Links: https or ipfs, at most 256 characters"
+  website: String @byteWeight(value: 4.0)
+  telegram: String @byteWeight(value: 4.0)
+  twitter: String @byteWeight(value: 4.0)
+  discord: String @byteWeight(value: 4.0)
+  tokenomics: String @byteWeight(value: 4.0)
+  "At most 500 characters"
+  description: String! @byteWeight(value: 32.0)
+  image: String @byteWeight(value: 4.0)
   screenshots: [String!]!
   "Admin at creation (and none once a Curve token renounced its roles); role grants and revocations emit no event"
   admins: [String!]!
@@ -33,7 +40,7 @@ type Coin @entity {
   burned: BigInt!
   holders: Int!
   factory: Factory!
-  createdBy: String!
+  createdBy: String! @index
   timestamp: DateTime! @index
   "The size estimate lets the API cost a query that nests balances without a limit (see --max-response-size)"
   balances: [AccountBalance!]! @derivedFrom(field: "coin") @cardinality(value: 100)
@@ -41,7 +48,7 @@ type Coin @entity {
   "CLASSIC for factory VFTs, CURVE for launchpad tokens"
   kind: CoinKind! @index
   "Addresses whose balances are not holders (the launchpad, then the RivrDEX pair)"
-  excludedHolders: [String!]!
+  excludedHolders: [String!]! @byteWeight(value: 4.0)
   curveLaunch: CurveLaunch @derivedFrom(field: "coin")
   "Time of the Killed event: the token program has exited and its balances are gone with it"
   killedAt: DateTime
@@ -84,7 +91,8 @@ type CurveLaunch @entity {
   tradeCount: Int!
   lastSeq: Int!
   gradStep: String
-  failReason: String
+  "At most 500 characters"
+  failReason: String @byteWeight(value: 32.0)
   pair: String
   poolVara: BigInt
   lpBurned: BigInt
@@ -139,18 +147,19 @@ type Transfer @entity {
   blockNumber: Int! @index
   timestamp: DateTime! @index
   extrinsicHash: String @index
-  from: String!
-  to: String!
+  from: String! @index
+  to: String! @index
   amount: BigInt!
   factory: Factory
 }
 
 type MemcoinFactoryEvent @entity {
   id: ID!
-  type: String!
-  raw: String!
-  blockNumber: Int!
-  txHash: String!
+  type: String! @index
+  "The decoded event as JSON, at most 16 KiB (about 32 KiB once escaped in a response)"
+  raw: String! @byteWeight(value: 512.0)
+  blockNumber: Int! @index
+  txHash: String! @index
   factory: Factory
-  timestamp: DateTime!
+  timestamp: DateTime! @index
 }
