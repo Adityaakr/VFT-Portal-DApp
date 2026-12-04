@@ -286,8 +286,6 @@ pub enum WvaraOp {
     Wrap,
     /// Pool VARA unwrapped back into escrow by `Unwind`.
     Unwrap,
-    /// Leftover wVARA burned at `Settle` as protocol revenue.
-    Recover,
 }
 
 impl State {
@@ -347,10 +345,6 @@ impl State {
                 let l = self.launch_mut(&token);
                 l.wrapped = false;
                 l.escrow += amount;
-                self.owe(amount);
-            }
-            WvaraOp::Recover => {
-                self.launch_mut(&token).protocol_fees += amount;
                 self.owe(amount);
             }
         }
@@ -473,8 +467,7 @@ mod tests {
         launch.escrow = 1_000;
         st.launches.insert(token, launch);
         st.owe(1_000);
-        let (mint, failed, burn, recover) =
-            (MessageId::from(1u64), MessageId::from(2u64), MessageId::from(3u64), MessageId::from(4u64));
+        let (mint, failed, burn) = (MessageId::from(1u64), MessageId::from(2u64), MessageId::from(3u64));
 
         st.wvara_in_flight.insert(failed, (token, WvaraOp::Wrap, 600));
         assert!(st.wvara_op_pending(&token));
@@ -492,12 +485,8 @@ mod tests {
         let l = st.launch(&token);
         assert!(!l.wrapped);
         assert_eq!((l.escrow, st.wvara_expected, st.total_liabilities), (1_000, 0, 1_000));
-
-        st.wvara_in_flight.insert(recover, (token, WvaraOp::Recover, 50));
-        st.on_reply(recover, false);
-        assert_eq!((st.launch(&token).protocol_fees, st.total_liabilities), (50, 1_050));
-        st.on_reply(recover, false);
-        assert_eq!(st.total_liabilities, 1_050, "a reply is booked once");
+        st.on_reply(burn, false);
+        assert_eq!(st.total_liabilities, 1_000, "a reply is booked once");
     }
 
     #[test]

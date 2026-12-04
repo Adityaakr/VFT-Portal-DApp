@@ -371,7 +371,8 @@ async fn fb_donations_do_not_strand_value() {
         h.program_balance() as i128 - bal_before as i128,
         h.program_balance() - h.liabilities().await
     );
-    assert_eq!(vft_balance(h.system(), h.wvara, h.launchpad_id), U256::zero());
+    // Donated wVARA is no longer "recovered" at Settle (audit 2026-12-03, C-01): it stays.
+    assert_eq!(vft_balance(h.system(), h.wvara, h.launchpad_id), U256::from(info.pool_vara));
     assert_eq!(vft_balance(h.system(), pair, h.launchpad_id), U256::zero());
     assert_eq!(vft_balance(h.system(), token, h.launchpad_id), U256::zero());
     for role in ["Admins", "Minters", "Burners"] {

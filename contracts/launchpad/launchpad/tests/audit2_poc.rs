@@ -223,6 +223,9 @@ async fn a_half_finished_unwind_is_rewrapped_before_graduating() {
 // Regression tests for the adversarial review of the fixes above (C1, C2, C3).
 
 const REVIEW_GIGA: u64 = 1_000_000_000;
+/// Gas per throttled block: enough for the dearest single message the step sends (a wVARA
+/// `BalanceOf` needs more than 3 Ggas), little enough to slow the queue down.
+const ALLOW: u64 = 6;
 
 /// Drives a launch to `AddLiquidity`, then sends the deposit through a congested queue: blocks
 /// with a small gas allowance until `msgs` messages ran, then twelve blocks that run nothing,
@@ -253,7 +256,7 @@ async fn lose_the_add_liquidity_reply(msgs: u32) -> Option<(Harness, ActorId, Ac
         program.send_bytes_with_gas(KEEPER, encode_call("Launchpad", "Graduate", (token,)), 700 * REVIEW_GIGA, 0);
         let (mut processed, mut blocks) = (0u32, 0u32);
         while processed < msgs && blocks < 300 {
-            processed += system.run_next_block_with_allowance(3 * REVIEW_GIGA).total_processed;
+            processed += system.run_next_block_with_allowance(ALLOW * REVIEW_GIGA).total_processed;
             blocks += 1;
         }
         for _ in 0..12 {
@@ -274,7 +277,8 @@ async fn lose_the_add_liquidity_reply(msgs: u32) -> Option<(Harness, ActorId, Ac
 #[tokio::test]
 async fn a_lost_deposit_reply_and_a_token_donation_do_not_freeze_the_launch() {
     let mut found = None;
-    for msgs in [34, 38, 42, 30, 46, 26, 50, 22, 54] {
+    // The window depends on how many messages the step sends before the deposit; search it.
+    for msgs in (20..=70).step_by(2) {
         if let Some(case) = lose_the_add_liquidity_reply(msgs).await {
             found = Some(case);
             break;

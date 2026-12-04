@@ -24,6 +24,9 @@ pub enum CallError {
     /// The pair already holds reserves. Curve tokens cannot reach a pair before graduation, so
     /// this is never expected; the launchpad refuses to deposit at someone else's price.
     PoolNotEmpty,
+    /// The launchpad holds less wVARA than its books expect, so this step would spend wVARA
+    /// that belongs to another launch. Never expected; repaired only by returning the wVARA.
+    WvaraShortfall,
 }
 
 impl CallError {
@@ -35,6 +38,7 @@ impl CallError {
             CallError::Decode => "could not decode reply",
             CallError::Arithmetic => "arithmetic overflow on callee values",
             CallError::PoolNotEmpty => "the pair already holds liquidity",
+            CallError::WvaraShortfall => "the launchpad holds less wVARA than its books expect",
         }
     }
 

@@ -262,13 +262,13 @@ fn step_calls(step: GradStep, g: &GasConfig) -> Vec<u64> {
         GradStep::WrapVara => vec![t],
         GradStep::FindOrCreatePair => vec![t, g.gas_for_create_pair, t, t],
         GradStep::ApproveToken | GradStep::ApproveWvara => vec![t],
-        GradStep::AddLiquidity => vec![t, t, t, t, t, t, t, t, g.gas_for_add_liquidity],
+        GradStep::AddLiquidity => vec![t, t, t, t, t, t, t, t, t, g.gas_for_add_liquidity],
         GradStep::BurnLp
         | GradStep::UnlockTransfers
         | GradStep::RevokeMinter
         | GradStep::RevokeBurner
         | GradStep::RevokeAdmin => vec![t, t],
-        GradStep::Settle => vec![t; 7],
+        GradStep::Settle => vec![t; 5],
         GradStep::Done => vec![],
     }
 }
@@ -795,7 +795,8 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::Send)
             | Err(CallError::Reply)
             | Err(CallError::Arithmetic)
-            | Err(CallError::PoolNotEmpty) => {
+            | Err(CallError::PoolNotEmpty)
+            | Err(CallError::WvaraShortfall) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 Err(LaunchpadError::TransferFailed)
             }
@@ -1343,7 +1344,8 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::Send)
             | Err(CallError::Reply)
             | Err(CallError::Arithmetic)
-            | Err(CallError::PoolNotEmpty) => {
+            | Err(CallError::PoolNotEmpty)
+            | Err(CallError::WvaraShortfall) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 self.pay(token, buyer, pending.vara_gross);
                 Err(LaunchpadError::TransferFailed)
@@ -1521,6 +1523,13 @@ impl<'a> LaunchpadService<'a> {
         }
         let amount_w = U256::from(launch.pool_vara);
         let amount_t = launch.pool_tokens;
+        // The pair pulls `pool_vara` out of the wVARA balance every wrapped launch shares. If
+        // that balance is below what the books expect, depositing would spend another launch's
+        // wVARA and leave the shortfall with whoever deposits or unwinds last (C-01, M-02).
+        let held_w = wire::vft_balance_of(launch.addrs.wvara, me, gas).await?;
+        if held_w < U256::from(self.with_state(|st| st.wvara_expected)) {
+            return Err(CallError::WvaraShortfall);
+        }
         // A resolved earlier attempt withdrew the allowances; approve the exact deposit.
         wire::vft_approve(launch.token, launch.pair, amount_t, gas).await?;
         wire::vft_approve(launch.addrs.wvara, launch.pair, amount_w, gas).await?;
@@ -1630,18 +1639,10 @@ impl<'a> LaunchpadService<'a> {
         let minters = wire::vft_role_holders(launch.token, "Minters", gas).await?;
         let burners = wire::vft_role_holders(launch.token, "Burners", gas).await?;
         let renounced = admins.is_empty() && minters.is_empty() && burners.is_empty();
-        // wVARA above what the launches hold (a donation) comes back as protocol revenue. The
-        // surplus is only measurable while no mint or burn is waiting to be booked.
-        if self.with_state(|st| !st.wvara_in_flight.is_empty()) {
-            return Err(CallError::Timeout);
-        }
-        let held = wire::vft_balance_of(launch.addrs.wvara, me, gas).await?;
-        let expected = U256::from(self.with_state(|st| st.wvara_expected));
-        if held > expected {
-            let leftover = (held - expected).low_u128();
-            let track = self.track_wvara(launch.token, WvaraOp::Recover, leftover);
-            wire::wvara_burn(launch.addrs.wvara, U256::from(leftover), gas, track).await?;
-        }
+        // Settle never touches wVARA. The balance is shared by every wrapped launch and other
+        // launches' mints, burns and deposits interleave with this message's awaits, so a
+        // "surplus" measured here can belong to another launch (audit 2026-12-03, C-01). wVARA
+        // donated to the launchpad simply stays there.
         // Curve tokens left in the launchpad (donations, an uncommitted trade) are burned to
         // RivrDEX's dead address so nothing is stranded in the launchpad.
         let tokens_left = wire::vft_balance_of(launch.token, me, gas).await?;
@@ -1680,7 +1681,7 @@ impl<'a> LaunchpadService<'a> {
         // burning would spend another launch's.
         let held = wire::vft_balance_of(launch.addrs.wvara, exec::program_id(), gas).await?;
         if held < U256::from(self.with_state(|st| st.wvara_expected)) {
-            return Err(CallError::Reply);
+            return Err(CallError::WvaraShortfall);
         }
         let track = self.track_wvara(launch.token, WvaraOp::Unwrap, launch.pool_vara);
         wire::wvara_burn(launch.addrs.wvara, U256::from(launch.pool_vara), gas, track).await
