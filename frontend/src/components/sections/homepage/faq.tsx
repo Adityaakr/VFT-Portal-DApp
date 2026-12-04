@@ -284,7 +284,7 @@ const QA = [
 			<>
 				<p>
 					{CURVE_ENABLED
-						? 'A Classic VFT costs 1 VARA, paid to the token factory with the creation message, plus network gas. A curve launch costs only network gas, and can be gas-sponsored (one per wallet per day) when sponsorship is available. Either way, keep a small amount of VARA in your wallet for later transactions.'
+						? 'A Classic VFT costs 1 VARA, paid to the token factory with the creation message, plus network gas. A curve launch costs the launch fee shown on the launch screen (it goes to the protocol treasury, and the contract caps it at 100 VARA) plus network gas. When gas sponsorship is available it pays the gas of one launch per wallet per day, never the launch fee, so your wallet must hold the fee. Either way, keep a small amount of VARA in your wallet for later transactions.'
 						: 'Creating a token costs 1 VARA, paid to the token factory with the creation message, plus network gas. Keep a small amount of VARA in your wallet to cover fees for minting and transfers.'}
 				</p>
 				<p>

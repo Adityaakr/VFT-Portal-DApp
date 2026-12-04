@@ -15,7 +15,7 @@ export function CreateTokenBanner({ className }: Props) {
 					<CreateTokenBannerAnimation className="max-lg:hidden" />
 					<div className="relative text-center lg:text-left">
 						<h2 className="normal text-[18px] leading-loose drop-shadow-[0_6px_0_#242424] md:text-[32px] lg:leading-none">
-							Launch your token - free
+							Launch your token
 						</h2>
 						<div className="font-silkscreen mt-5 max-w-3xl text-[16px] drop-shadow-[0_2px_0_#242424] md:mt-4 md:text-[20px]">
 							<p className="leading-relaxed">

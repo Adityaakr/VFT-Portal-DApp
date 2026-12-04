@@ -44,3 +44,20 @@ export const graduationFeeText = (split: Pick<RaiseSplit, 'graduationFeeBps' | '
 /** One sentence on where the raise goes once the curve sells out. */
 export const raiseSplitText = (split: RaiseSplit) =>
 	`Of the VARA raised, ${formatBps(split.tradeFeeBps)} is paid in trade fees on the way and ${formatBps(split.graduationFeeBps)} is the graduation fee (after RivrDEX’s pair creation fee, ${formatBps(split.graduationCreatorShareBps)} of it to the creator and the rest to the protocol treasury); the remaining ${formatBps(split.poolBps)} goes into the RivrDEX pool with the reserved tokens.`
+
+/** Planck as VARA (12 decimals), at most four decimals, like `formatVara`; kept here so this module stays dependency-free. */
+const varaAmount = (planck: bigint) => {
+	const unit = BigInt(10) ** BigInt(12)
+	const frac = (planck % unit).toString().padStart(12, '0').slice(0, 4).replace(/0+$/, '')
+	return `${(planck / unit).toLocaleString('en-US')}${frac ? `.${frac}` : ''}`
+}
+
+/** The launch fee (audit M-05): what it is, where it goes, and that a voucher never pays it. */
+export const launchFeeText = (fee: bigint) =>
+	fee > BigInt(0)
+		? `${varaAmount(fee)} VARA, paid from your wallet with the launch (even when gas is sponsored) to the protocol treasury, on top of any first buy`
+		: 'none'
+
+/** The gas-sponsorship row on the launch screen: a voucher pays gas only (M-05). */
+export const sponsoredLaunchText =
+	'gas only: the launch fee and any first buy come from your wallet, so it must hold them · one launch per wallet per day · your wallet asks for one extra signature to prove it is yours'

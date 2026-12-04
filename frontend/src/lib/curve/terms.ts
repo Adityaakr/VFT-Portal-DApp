@@ -20,6 +20,13 @@ export type LaunchpadTerms = {
 	decimals: number
 	graduationTimeoutBlocks: number
 	treasury: string
+	/** VARA `Launch` must carry on top of any first buy; it goes to the treasury (audit M-05). */
+	launchFeeVara: bigint
+	/** Anti-snipe window in blocks (0: off) and the most one buy may take during it, in bps of the curve (M-09). */
+	snipeWindowBlocks: number
+	snipeMaxBuyBps: number
+	/** Most the creator's own wallet may hold from the curve, in bps of the curve (M-09). */
+	creatorMaxBps: number
 }
 
 type Num = number | string | bigint
@@ -36,6 +43,10 @@ type RawConfig = {
 	token_decimals: Num
 	graduation_timeout_blocks: Num
 	addrs: { treasury: string }
+	launch_fee_vara: Num
+	snipe_window_blocks: Num
+	snipe_max_buy_bps: Num
+	creator_max_bps: Num
 }
 
 /** Normalises the sails-js `Config` (numbers arrive as number | string | bigint). */
@@ -53,8 +64,23 @@ export function parseLaunchpadConfig(cfg: RawConfig): LaunchpadTerms {
 		decimals: Number(cfg.token_decimals),
 		graduationTimeoutBlocks: Number(cfg.graduation_timeout_blocks),
 		treasury: String(cfg.addrs.treasury).toLowerCase(),
+		launchFeeVara: BigInt(cfg.launch_fee_vara),
+		snipeWindowBlocks: Number(cfg.snipe_window_blocks),
+		snipeMaxBuyBps: Number(cfg.snipe_max_buy_bps),
+		creatorMaxBps: Number(cfg.creator_max_bps),
 	}
 }
+
+/**
+ * What a `Launch` message carries (audit M-05): the launch fee, then the first buy. The contract
+ * books the fee to the treasury and buys with the rest, so the first buy is `value - fee`. A
+ * gas voucher pays only gas: the fee always comes from the creator's wallet.
+ */
+export const launchPayment = (t: Pick<LaunchpadTerms, 'launchFeeVara'>, firstBuy: bigint) => ({
+	fee: t.launchFeeVara,
+	firstBuy,
+	value: t.launchFeeVara + firstBuy,
+})
 
 /** `part / whole` in basis points, rounded to the nearest; 0 when `whole` is 0. */
 export const shareBps = (part: bigint, whole: bigint): number =>
@@ -94,6 +120,7 @@ export type FrozenLaunchTerms = {
 	graduation_fee: Num
 	pool_vara: Num
 	graduation_timeout_blocks: Num
+	launch_fee: Num
 }
 
 /**
@@ -128,6 +155,10 @@ export const termsKey = (t: LaunchpadTerms) =>
 		t.decimals,
 		t.graduationTimeoutBlocks,
 		t.treasury,
+		t.launchFeeVara,
+		t.snipeWindowBlocks,
+		t.snipeMaxBuyBps,
+		t.creatorMaxBps,
 	].join('|')
 
 /** Differences between the terms a user reviewed and the ones a launch actually froze. */
@@ -140,5 +171,6 @@ export function frozenTermsMismatch(reviewed: LaunchpadTerms, launch: FrozenLaun
 	if (Number(launch.graduation_creator_share_bps) !== reviewed.graduationCreatorShareBps)
 		out.push(`creator share of the graduation fee ${formatBps(Number(launch.graduation_creator_share_bps))}`)
 	if (Number(launch.graduation_timeout_blocks) !== reviewed.graduationTimeoutBlocks) out.push('graduation timeout')
+	if (BigInt(launch.launch_fee) !== reviewed.launchFeeVara) out.push('launch fee')
 	return out
 }

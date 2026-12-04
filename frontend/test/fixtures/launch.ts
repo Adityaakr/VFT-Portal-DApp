@@ -53,6 +53,12 @@ export function makeLaunch(overrides: Partial<Launch> = {}): Launch {
 		graduation_creator_share_bps: 5000,
 		lock_owner: null,
 		deposit_sent_at: 0,
+		launch_fee: BigInt(0),
+		snipe_until: 0,
+		snipe_max_tokens: BigInt(0),
+		creator_max_tokens: BigInt(800_000_000) * E18,
+		creator_bought: BigInt(0),
+		lp_burn_deferred: false,
 	}
 	return { ...base, ...overrides } as Launch
 }

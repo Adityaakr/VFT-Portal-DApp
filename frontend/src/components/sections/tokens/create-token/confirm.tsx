@@ -18,7 +18,8 @@ import { formatTokens, formatVara, minOutWithSlippage, parseVara } from '@/lib/c
 import { quoteFirstBuy } from '@/lib/curve/math'
 import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
 import { POOL_RISK, raiseSplitText } from '@/lib/curve/disclosures'
-import { formatBps, raiseSplit } from '@/lib/curve/terms'
+import { formatBps, launchPayment, raiseSplit } from '@/lib/curve/terms'
+import { launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
 import Link from 'next/link'
 
 // The literal env check lets the bundler drop the widget (and Cloudflare's script) from builds
@@ -318,12 +319,8 @@ export const ConfirmCreate = ({ data }: Props) => {
 								{curve && (
 									<>
 										<div className="flex flex-col rounded-lg border-2 border-[#2E3B55]">
-											{vouchersEnabled() && (
-												<InfoRow
-													label="Gas sponsored by Tokenator"
-													value="one launch per wallet per day · your wallet asks for one extra signature to prove it is yours"
-												/>
-											)}
+											<InfoRow label="Launch fee" value={curveConfig ? launchFeeText(curveConfig.launchFeeVara) : 'Loading…'} />
+											{vouchersEnabled() && <InfoRow label="Gas sponsored by Tokenator" value={sponsoredLaunchText} />}
 											<InfoRow
 												label={curveConfig ? `Trade fee ${formatBps(curveConfig.feeBps)}` : 'Trade fee'}
 												value={
@@ -392,6 +389,14 @@ export const ConfirmCreate = ({ data }: Props) => {
 													</div>
 												</div>
 											</>
+										)}
+										{curveConfig && firstBuyPlanck >= BigInt(0) && (
+											<p className="text-sm text-[#A4AAB6]">
+												Your wallet sends {formatVara(launchPayment(curveConfig, firstBuyPlanck).value)} VARA with the launch: the{' '}
+												{formatVara(curveConfig.launchFeeVara)} VARA launch fee
+												{firstBuyPlanck > BigInt(0) ? ` and your ${formatVara(firstBuyPlanck)} VARA first buy` : ''}, plus network gas
+												{sponsored ? ' (sponsored when free gas is available)' : ''}.
+											</p>
 										)}
 										<label className="flex cursor-pointer items-start gap-3 text-sm">
 											<input

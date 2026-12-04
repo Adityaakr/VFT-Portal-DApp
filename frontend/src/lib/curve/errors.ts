@@ -25,6 +25,8 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	LowReserve: 'The launchpad’s operating reserve is too low to launch right now. Please try again later.',
 	SpawnFailed: 'The token program could not be created. Nothing was charged except gas; please try again.',
 	FirstBuySkipped: 'the first buy could not be made and was refunded',
+	LaunchFeeRequired:
+		'The launch did not carry the launch fee, so nothing was launched. The fee is shown on the launch screen and is paid from your wallet, even when gas is sponsored.',
 	// Trading
 	BuysPaused: 'Buying is paused by the launchpad admin. Selling stays open.',
 	BelowMinTrade: 'The amount is below the minimum trade.',

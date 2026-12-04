@@ -11,11 +11,13 @@ import { useAuth } from '@/lib/hooks/use-auth'
 import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeReceipt } from './launchpad'
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/terms'
-import { frozenTermsMismatch, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
+import { frozenTermsMismatch, launchPayment, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
 import { CONTRACT_ERRORS, ContractError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
 import { launchMetaError } from '@/lib/curve/launch-rules'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '@/lib/timeout'
 import {
+	LAUNCH_FEE_UNFUNDED,
+	VoucherRefused,
 	checkVoucherService,
 	requestVoucher,
 	sponsorshipFallbackNotice,
@@ -260,17 +262,17 @@ export const useLaunchpad = () => {
 			const ruleError = launchMetaError(meta)
 			if (ruleError) throw new ContractError(CONTRACT_ERRORS[ruleError])
 			// The terms on the confirm screen must still be the launchpad's: a config change since
-			// then (fees, graduation fee, supply) would freeze terms the creator never saw.
-			if (reviewed) {
-				const now = parseLaunchpadConfig(await program.launchpad.config().withAddress(ZERO_ADDRESS).call())
-				if (termsKey(now) !== termsKey(reviewed)) {
-					queryClient.invalidateQueries({ queryKey: ['launchpad-config'] })
-					throw new Error('The launchpad’s terms changed since you reviewed them. Nothing was sent; check the new terms and confirm again.')
-				}
+			// then (fees, graduation fee, launch fee, supply) would freeze terms the creator never saw.
+			const now = parseLaunchpadConfig(await program.launchpad.config().withAddress(ZERO_ADDRESS).call())
+			if (reviewed && termsKey(now) !== termsKey(reviewed)) {
+				queryClient.invalidateQueries({ queryKey: ['launchpad-config'] })
+				throw new Error('The launchpad’s terms changed since you reviewed them. Nothing was sent; check the new terms and confirm again.')
 			}
+			// The message carries the launch fee, then the first buy (M-05); a voucher pays only gas.
+			const { value } = launchPayment(now, firstBuy)
 			const hash = await termsHash()
 			const send = (voucher?: HexString) =>
-				run(program.launchpad.launch(meta, hash, minTokensOut), account, { value: firstBuy, voucher })
+				run(program.launchpad.launch(meta, hash, minTokensOut), account, { value, voucher })
 
 			// Sponsorship is a courtesy: whatever goes wrong with it, the launch goes ahead unsponsored.
 			let voucher: HexString | undefined
@@ -279,6 +281,8 @@ export const useLaunchpad = () => {
 				try {
 					voucher = await getVoucher(api, account, notify, sponsorship?.turnstileToken)
 				} catch (e) {
+					// A wallet that cannot pay the launch fee cannot launch on its own gas either (M-05).
+					if (e instanceof VoucherRefused && e.code === LAUNCH_FEE_UNFUNDED) throw new ContractError(`Not launched: ${e.message}.`)
 					notify?.(sponsorshipFallbackNotice(errorText(e)))
 				}
 			}

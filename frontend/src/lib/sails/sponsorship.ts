@@ -77,12 +77,51 @@ export function voucherRequestBody({ address, timestamp, signature, chain, launc
  * server's own short reason.
  */
 export function voucherRefusal(status: number, body: unknown): string {
-	const b = (body ?? {}) as { error?: unknown; code?: unknown }
-	const code = typeof b.code === 'string' ? b.code : ''
+	const b = (body ?? {}) as { error?: unknown; code?: unknown; required?: unknown; launchFee?: unknown }
+	const code = refusalCode(body)
 	const detail = typeof b.error === 'string' ? b.error.slice(0, 120) : ''
 	if (status === 403 && code.startsWith('TURNSTILE_')) return 'the human check did not pass; a new one is asked for your next try'
+	if (status === 402 && code === LAUNCH_FEE_UNFUNDED) {
+		// A voucher pays gas only: the launch fee and the existential deposit come from the wallet (M-05).
+		const required = varaText(b.required)
+		const fee = varaText(b.launchFee)
+		return `this wallet needs ${required ? `${required} VARA` : 'more VARA'} to launch: the ${fee ? `${fee} VARA ` : ''}launch fee plus the existential deposit. Free gas covers gas only, never the launch fee`
+	}
 	if (status === 503) return `free gas is unavailable right now${detail ? ` (${detail})` : ''}`
 	return detail || `voucher service responded ${status}`
+}
+
+/** The voucher server's code for a wallet that cannot pay the launch fee (402). */
+export const LAUNCH_FEE_UNFUNDED = 'LAUNCH_FEE_UNFUNDED'
+
+const refusalCode = (body: unknown) => {
+	const code = (body as { code?: unknown } | null)?.code
+	return typeof code === 'string' ? code : ''
+}
+
+/** Planck (a decimal string from the server) as VARA with at most four decimals; '' when it is not a number. */
+function varaText(planck: unknown): string {
+	if (typeof planck !== 'string' && typeof planck !== 'number') return ''
+	try {
+		const v = BigInt(planck)
+		const unit = BigInt(10) ** BigInt(12)
+		const frac = (v % unit).toString().padStart(12, '0').slice(0, 4).replace(/0+$/, '')
+		return `${v / unit}${frac ? `.${frac}` : ''}`
+	} catch {
+		return ''
+	}
+}
+
+/** A refusal from the voucher server, with its HTTP status and machine-readable code. */
+export class VoucherRefused extends Error {
+	constructor(
+		message: string,
+		readonly status: number,
+		readonly code: string
+	) {
+		super(message)
+		this.name = 'VoucherRefused'
+	}
 }
 
 /** What the creator is told when a launch cannot be sponsored: the launch goes ahead on their own gas. */
@@ -110,7 +149,10 @@ export async function requestVoucher(
 		body: voucherRequestBody(request),
 		signal: AbortSignal.timeout(timeoutMs),
 	})
-	if (!res.ok) throw new Error(voucherRefusal(res.status, await res.json().catch(() => null)))
+	if (!res.ok) {
+		const refusal = await res.json().catch(() => null)
+		throw new VoucherRefused(voucherRefusal(res.status, refusal), res.status, refusalCode(refusal))
+	}
 	const body = (await res.json().catch(() => null)) as { voucherId?: unknown } | null
 	const voucherId = String(body?.voucherId ?? '').toLowerCase()
 	if (!VOUCHER_ID.test(voucherId)) throw new Error('voucher service returned an invalid voucher')
