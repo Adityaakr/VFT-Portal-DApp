@@ -176,3 +176,19 @@ test('the schema indexes the equality-filtered columns of the large tables (P4B-
   for (const column of ['"transfer" ("from")', '"transfer" ("to")', '"coin" ("created_by")', '"memcoin_factory_event" ("type")'])
     assert.ok(migrations.includes(column), column)
 })
+
+test('bridgeEvents (H-04) are served under the same limits; payload is priced and never filtered on', async () => {
+  const monitor = `query BridgeEvents { bridgeEvents(orderBy: blockNumber_DESC, limit: 100, where: { kind_in: ["Paused", "Resumed", "AdminChanged", "PauserChanged"] }) { id program kind role account sender detail payload blockNumber timestamp txHash } }`
+  assert.ok((await estimate(monitor)) <= MAX_NODES * 0.8)
+  assert.equal(await check(monitor), true)
+  // a 1 KiB payload costs 16 nodes: the size cap holds however many rows are asked for
+  assert.ok((await estimate(`{ bridgeEvents(limit: 10000) { payload } }`)) > MAX_NODES)
+  assert.match(await check(`{ bridgeEvents(limit: 10, where: { payload_contains: "ab" }) { id } }`), /BridgeEvent.payload cannot be filtered on/)
+  assert.match(await check(`{ bridgeEvents(limit: 10, orderBy: payload_ASC) { id } }`), /cannot sort on payload/)
+  assert.match(await check(`{ bridgeEvents(limit: 10, where: { account_startsWith: "0x" }) { id } }`), /not served on BridgeEvent/)
+  const text = readFileSync(new URL('schema.graphql', root), 'utf8')
+  const body = text.slice(text.indexOf('type BridgeEvent @entity'))
+  for (const field of ['kind', 'blockNumber', 'timestamp']) assert.match(body.slice(0, body.indexOf('\n}')), new RegExp(`\\n  ${field}: [^\\n]*@index`), field)
+  const migration = readFileSync(new URL('db/migrations/1796400000002-Data.js', root), 'utf8')
+  for (const column of ['"bridge_event" ("kind")', '"bridge_event" ("block_number")', '"bridge_event" ("timestamp")']) assert.ok(migration.includes(column), column)
+})

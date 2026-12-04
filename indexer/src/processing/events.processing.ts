@@ -29,6 +29,8 @@ import { HexString } from "../types";
 import { LaunchpadEvent, LaunchpadEventsParser } from "../types/launchpad.events";
 import { LaunchpadHandler } from "./launchpad/launchpad.handler";
 import { toRawJson } from "../sanitize";
+import { BridgeEvent } from "../model";
+import { BridgeEventData, describeBridgeEvent, parseBridgeEvent } from "../types/wvara.events";
 
 const factoryEventsToHandler: Partial<
   Record<FactoryEventType, IFactoryEventHandler>
@@ -52,12 +54,13 @@ const coinEventsToHandler: Record<
   [CoinEventType.Killed]: new KilledHandler(),
 };
 
-type EventKind = "factory" | "coin" | "launchpad";
+type EventKind = "factory" | "coin" | "launchpad" | "wvara";
 
 const newCounts = (): Record<EventKind, number> => ({
   factory: 0,
   coin: 0,
   launchpad: 0,
+  wvara: 0,
 });
 
 const formatCounts = (counts: Record<EventKind, number>) =>
@@ -73,6 +76,8 @@ export class EventsProcessing {
   // Per batch: events dropped because their handler threw, and events nothing here decodes.
   private dropped = newCounts();
   private unknown = newCounts();
+  // wVARA events stored with a body of an unexpected size (its IDL is not known for sure).
+  private bridgeMalformed = 0;
 
   constructor(
     private readonly entitiesService: EntitiesService,
@@ -128,6 +133,46 @@ export class EventsProcessing {
     }
   }
 
+  /**
+   * An event of the wVARA program (WVARA_PROGRAM). Pause, resume, exit and role changes are
+   * stored as BridgeEvent and logged as ALERT (H-04); every other wVARA event is ignored
+   * without a log line. A third party's program: nothing it emits stops the batch.
+   */
+  async handleBridgeEvent(
+    payload: HexString,
+    eventInfo: EventInfo
+  ): Promise<BridgeEventData | null> {
+    const { blockNumber, messageId } = eventInfo;
+    const event = parseBridgeEvent(payload);
+    if (!event) return null;
+    try {
+      if (!event.wellFormed) this.bridgeMalformed += 1;
+      console.error(
+        `[wvara] ALERT ${blockNumber}-${messageId}: ${describeBridgeEvent(eventInfo.source, event)}`
+      );
+      this.entitiesService.addBridgeEvent(
+        new BridgeEvent({
+          id: `${blockNumber}-${messageId}`,
+          program: eventInfo.source,
+          kind: event.kind,
+          role: event.role,
+          account: event.account,
+          sender: event.sender,
+          detail: event.detail,
+          payload: event.payload,
+          blockNumber,
+          timestamp: eventInfo.timestamp,
+          txHash: eventInfo.txHash,
+        })
+      );
+      return event;
+    } catch (e) {
+      this.dropped.wvara += 1;
+      console.error(`${blockNumber}-${messageId}: error handling wVARA event`, e);
+      return null;
+    }
+  }
+
   saveAll() {
     return this.entitiesService.saveAll();
   }
@@ -151,8 +196,15 @@ export class EventsProcessing {
           `(${formatCounts(this.unknown)})`
       );
     }
+    if (this.bridgeMalformed > 0) {
+      console.error(
+        `[events] blocks ${fromBlock}-${toBlock}: ${this.bridgeMalformed} wVARA event(s) had an ` +
+          `unexpected body and were stored raw (kind and payload only): check the wVARA IDL`
+      );
+    }
     this.dropped = newCounts();
     this.unknown = newCounts();
+    this.bridgeMalformed = 0;
     return dropped;
   }
 

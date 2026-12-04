@@ -54,7 +54,20 @@ test('a factory needs FACTORY_PROGRAM or an explicit DNS_API_URL', () => {
 })
 
 test('the startup line names the active programs', () => {
-  assert.equal(describeConfig(loadConfig({ ...base, LAUNCHPAD_PROGRAM: LP })), `[config] launchpad: ${LP}; factory: ${FACTORY} (FACTORY_PROGRAM, DNS not used)`)
+  assert.equal(describeConfig(loadConfig({ ...base, LAUNCHPAD_PROGRAM: LP })), `[config] launchpad: ${LP}; factory: ${FACTORY} (FACTORY_PROGRAM, DNS not used); wVARA: not monitored (WVARA_PROGRAM unset)`)
+})
+
+test('WVARA_PROGRAM: optional, validated, never the launchpad or a factory, and named at startup (H-04)', () => {
+  const WVARA = '0x29c42c668012b1ce20720e4615229215023281ef4676fdc77bf047d7fbcb9d17'
+  assert.equal(loadConfig(base).wvaraProgram, undefined)
+  assert.equal(loadConfig({ ...base, WVARA_PROGRAM: ' ' }).wvaraProgram, undefined)
+  const c = loadConfig({ ...base, LAUNCHPAD_PROGRAM: LP, WVARA_PROGRAM: WVARA.toUpperCase().replace('0X', '0x') })
+  assert.equal(c.wvaraProgram, WVARA)
+  assert.match(describeConfig(c), new RegExp(`; wVARA: ${WVARA} \\(pause, exit and role events indexed, each an ALERT\\)$`))
+  for (const bad of ['0x01', 'ab'.repeat(32), '0x' + 'zz'.repeat(32), 'off'])
+    assert.throws(() => loadConfig({ ...base, WVARA_PROGRAM: bad }), (e) => e instanceof ConfigError && /WVARA_PROGRAM must be 0x/.test(e.message), bad)
+  for (const same of [LP, FACTORY])
+    assert.throws(() => loadConfig({ ...base, LAUNCHPAD_PROGRAM: LP, WVARA_PROGRAM: same }), (e) => e instanceof ConfigError && /is also the launchpad or a factory/.test(e.message), same)
 })
 
 test('MAX_TRANSFER_RECIPIENTS of earlier versions is ignored and said so (M-23)', () => {

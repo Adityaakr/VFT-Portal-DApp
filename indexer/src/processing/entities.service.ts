@@ -1,5 +1,6 @@
 import {
   AccountBalance,
+  BridgeEvent,
   Coin,
   CurveCandle,
   CurveLaunch,
@@ -178,6 +179,11 @@ export class EntitiesService {
   }
 
   /** `raw` is the decoded event itself; it is serialized, stripped and capped here. */
+  /** A wVARA pause, exit or role change (H-04); its id makes a replayed block overwrite it. */
+  addBridgeEvent(event: BridgeEvent) {
+    this.batchService.addBridgeEvent(event);
+  }
+
   async addEvent(
     event: Omit<MemcoinFactoryEvent, "factory" | "id" | "raw"> & { raw: unknown }
   ) {

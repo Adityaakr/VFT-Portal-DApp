@@ -68,6 +68,7 @@ processor.run(
   const coinParser = await getCoinEventsParser();
 
   const launchpad = config.launchpadProgram;
+  const wvara = config.wvaraProgram;
   const processing = new EventsProcessing(
     entitiesService,
     memeFactoryParser,
@@ -113,6 +114,9 @@ processor.run(
         await processing.handleFactoryEvent(payload, eventInfo);
       } else if (launchpad && source === launchpad) {
         await processing.handleLaunchpadEvent(payload, eventInfo);
+      } else if (wvara && source === wvara) {
+        // Bridge token: pause, exit and role changes only (H-04); no coin lookup for it.
+        await processing.handleBridgeEvent(payload, eventInfo);
       } else {
         const coin = await localStorage.getCoin(source);
 

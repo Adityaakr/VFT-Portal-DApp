@@ -169,3 +169,31 @@ type MemcoinFactoryEvent @entity {
   factory: Factory
   timestamp: DateTime! @index
 }
+
+# wVARA is the bridge token every graduation and unwind goes through. Its admin and pauser are
+# Vara-Ethereum bridge accounts and its minter/burner the bridge's program, not Tokenator (H-04).
+# With WVARA_PROGRAM set the indexer stores only these events of it (no transfers), and logs an
+# ALERT line for each. Mainnet wVARA emits AdminChanged/MinterChanged/BurnerChanged/
+# PauserChanged; the dev-chain stand-in RoleGranted/RoleRevoked/RoleAdminChanged.
+type BridgeEvent @entity {
+  "<blockNumber>-<messageId>"
+  id: ID!
+  "The wVARA program (WVARA_PROGRAM)"
+  program: String!
+  "Paused, Resumed, Exited, AdminChanged, MinterChanged, BurnerChanged, PauserChanged, RoleGranted, RoleRevoked or RoleAdminChanged"
+  kind: String! @index
+  "admin, minter, burner or pauser, or the role id in hex when it is not one of these"
+  role: String
+  "The account given or stripped of the role, or the inheritor of Exited; null when the event body did not have the expected size"
+  account: String
+  "The account that made the change, when the event names it (dev-chain stand-in only)"
+  sender: String
+  "RoleAdminChanged: the previous and the new admin role"
+  detail: String
+  "The event body after its Sails route, as hex; at most 1 026 characters"
+  payload: String! @byteWeight(value: 16.0)
+  blockNumber: Int! @index
+  timestamp: DateTime! @index
+  "Id of the message that carried the event"
+  txHash: String!
+}

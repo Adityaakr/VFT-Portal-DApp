@@ -68,6 +68,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       "FACTORY_PROGRAM is not specified (set it, or set DNS_API_URL to resolve the factory by name)"
     );
   }
+  const launchpadProgram = parseProgramId("LAUNCHPAD_PROGRAM", env.LAUNCHPAD_PROGRAM);
+  // wVARA, whose pause, exit and role changes are indexed as BridgeEvent (H-04).
+  const wvaraProgram = parseProgramId("WVARA_PROGRAM", env.WVARA_PROGRAM);
+  if (wvaraProgram && (wvaraProgram === launchpadProgram || factoryPrograms.includes(wvaraProgram))) {
+    throw new ConfigError(
+      `WVARA_PROGRAM ${wvaraProgram} is also the launchpad or a factory; it must be the wVARA program`
+    );
+  }
   return {
     rpcEndpoint: checkEnv("RPC_ENDPOINT", undefined, env),
     // When set these are the only accepted factories and DNS is never consulted.
@@ -80,7 +88,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env) {
       env.FACTORY_PROGRAM_RETIRED
     ),
     // Curve Launch program; undefined disables launchpad indexing.
-    launchpadProgram: parseProgramId("LAUNCHPAD_PROGRAM", env.LAUNCHPAD_PROGRAM),
+    launchpadProgram,
+    // wVARA program; undefined disables the bridge monitoring.
+    wvaraProgram,
     rateLimit: Number.parseInt(checkEnv("RATE_LIMIT", "100", env)),
     minBlockNum: Number.parseInt(checkEnv("MIN_BLOCK_NUMBER", "0", env)),
     // No default: the factory is resolved by name only when DNS_API_URL is set explicitly,
@@ -104,7 +114,10 @@ export function describeConfig(c: Config): string {
   const ignored = c.ignoredTransferRecipientCap
     ? "; MAX_TRANSFER_RECIPIENTS is ignored, every recipient is indexed"
     : "";
-  return `[config] launchpad: ${c.launchpadProgram ?? "disabled"}; factory: ${factory}${ignored}`;
+  const wvara = c.wvaraProgram
+    ? `${c.wvaraProgram} (pause, exit and role events indexed, each an ALERT)`
+    : "not monitored (WVARA_PROGRAM unset)";
+  return `[config] launchpad: ${c.launchpadProgram ?? "disabled"}; factory: ${factory}${ignored}; wVARA: ${wvara}`;
 }
 
 function loadConfigOrExit(): Config {

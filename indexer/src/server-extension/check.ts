@@ -62,10 +62,12 @@ export const PATTERN_FILTER_ALLOWED: Record<string, readonly string[]> = {
 
 /**
  * Large text that is never filtered or sorted on: no index, and a comparison reads every value
- * (MemcoinFactoryEvent.raw is up to 16 KiB per row, Factory.meta/coinMeta several KiB).
+ * (MemcoinFactoryEvent.raw is up to 16 KiB per row, Factory.meta/coinMeta several KiB,
+ * BridgeEvent.payload up to 1 KiB).
  */
 export const UNFILTERABLE_FIELDS = new Set([
   "raw",
+  "payload",
   "meta",
   "coinMeta",
   "description",
