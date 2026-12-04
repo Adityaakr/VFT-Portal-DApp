@@ -286,6 +286,27 @@ test('a Classic coin created and minted in one batch counts the mint (P4B-12)', 
   assert.equal(await balanceOf(s, B), 50n)
 })
 
+test('events from programs that are not coins cost no coin query; known, new and removed coins resolve (P4B-06)', async () => {
+  const s = await mk()
+  await silent(() => s.batch(async (svc) => { await lp.handle(launched, info(1, LP), svc) }))
+  const NEW = addr(0xabc), SPAM = addr(0x5ba5)
+  s.store.queries.length = 0
+  await silent(() => s.batch(async (svc) => {
+    // what main.ts does for every UserMessageSent to the zero address
+    for (let i = 0; i < 5000; i++) assert.equal(await s.storage.getCoin(i % 2 ? SPAM : addr(0x9000 + i)), undefined)
+    assert.equal(s.store.queries.filter((q) => q === 'Coin').length, 0)
+    assert.equal((await s.storage.getCoin(TOKEN))?.id, TOKEN) // known from an earlier batch: one query
+    await new MemeCreatedHandler().handle({ type: 'MemeCreated', address: NEW, memeId: '5', config: { name: 'N', symbol: 'N', decimals: 0, description: '', initialSupply: 1n, maxSupply: 1n, admin: A, initialCapacity: 1n, image: 'ipfs://x', twitter: null, telegram: null, discord: null, website: null, tokenomics: null } }, info(2, FACTORY), svc)
+    assert.equal((await s.storage.getCoin(NEW))?.id, NEW) // created in this batch
+  }))
+  assert.equal(s.store.queries.filter((q) => q === 'Coin').length, 1) // TOKEN only; NEW was never stored
+  await silent(() => s.batch(async (svc) => {
+    const coin = await svc.getCoin(NEW)
+    await svc.removeCoin(coin)
+    assert.equal(await s.storage.getCoin(NEW), undefined) // removed in this batch: its row is still stored
+  }))
+})
+
 test('launchpad id: recorded on first run, kept, and a change refuses to start', async () => {
   const saved = config.launchpadProgram
   const start = async (store, launchpad) => { config.launchpadProgram = launchpad; const st = new LocalStorage(store); await st.waitInit(); return st }

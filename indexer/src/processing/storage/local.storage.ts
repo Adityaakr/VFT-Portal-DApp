@@ -32,8 +32,14 @@ const coinMeta = readFileSync("./assets/coin.meta.txt", "utf8");
 export class LocalStorage implements IStorage {
   private initialized = false;
   private factory: Factory | undefined;
-  // address -> Coin
+  // address -> Coin (per batch)
   private coins: Record<string, Coin> = {};
+  // Every coin id this process has seen, for good: a superset of the coin table (a coin is never
+  // taken out, so a rolled-back removal cannot hide it). Any program on the chain can send events
+  // to the zero address; a source outside this set costs no query.
+  private knownCoins = new Set<string>();
+  // Coins removed in this batch: the row is still in the database until the batch is saved.
+  private removedCoins = new Set<string>();
   // address-coin -> AccountBalance
   private accounts: Record<string, AccountBalance> = {};
   // token -> CurveLaunch, candle id -> CurveCandle (per batch, like `accounts`)
@@ -64,6 +70,7 @@ export class LocalStorage implements IStorage {
   setStore(store: Store) {
     this.store = store;
     this.coins = {};
+    this.removedCoins = new Set();
     this.accounts = {};
     this.launches = {};
     this.candles = {};
@@ -72,6 +79,9 @@ export class LocalStorage implements IStorage {
   async getCoin(address: string): Promise<Coin | undefined> {
     if (this.coins[address] !== undefined) {
       return this.coins[address];
+    }
+    if (this.removedCoins.has(address) || !this.knownCoins.has(address)) {
+      return undefined;
     }
     return this.store.findOne(Coin, { where: { id: address } });
   }
@@ -82,10 +92,13 @@ export class LocalStorage implements IStorage {
 
   async updateCoin(coin: Coin): Promise<void> {
     this.coins[coin.id] = coin;
+    this.knownCoins.add(coin.id);
+    this.removedCoins.delete(coin.id);
   }
 
   async removeCoin(coin: Coin): Promise<void> {
     delete this.coins[coin.id];
+    this.removedCoins.add(coin.id);
   }
 
   async getAccountBalance(
@@ -221,6 +234,7 @@ export class LocalStorage implements IStorage {
     const coins = await this.store.find(Coin, { where: {} });
     for (const entity of coins) {
       this.coins[entity.id] = entity;
+      this.knownCoins.add(entity.id);
     }
   }
 }
