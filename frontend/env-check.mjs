@@ -102,6 +102,13 @@ export function checkPublicEnv(vars) {
 			`NEXT_PUBLIC_CONTRACT_ADDRESS must be the Classic factory's program id, 0x followed by 64 hex digits (got ${JSON.stringify(factory.slice(0, 80))})`
 		)
 	}
+	for (const id of csv(vars.NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES)) {
+		if (!PROGRAM_ID.test(id)) {
+			throw new Error(
+				`NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES must list Classic factory program ids, 0x followed by 64 hex digits, separated by commas (got ${JSON.stringify(id.slice(0, 80))})`
+			)
+		}
+	}
 	if (deployEnv(vars) === 'staging') {
 		const problems = stagingProblems(vars)
 		if (problems.length) throw new Error(`NEXT_PUBLIC_DEPLOY_ENV is staging, but:\n- ${problems.join('\n- ')}`)

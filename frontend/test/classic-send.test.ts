@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { TransactionBuilder } from 'sails-js'
 
+import { readFileSync } from 'node:fs'
+
 import { GAS_MARGIN_PCT, executeTransaction } from '@/lib/sails/classic-tx'
+import { SELF_IN_RECIPIENTS, includesSender } from '@/lib/classic/legacy'
 
 function fakeTx(opts: { gas?: () => Promise<unknown>; reply?: () => Promise<unknown> }) {
 	const tx = {
@@ -47,5 +50,25 @@ describe('P4C-08: Classic send reports the program reply, not the block', () => 
 		const alert = alerts()
 		expect(await executeTransaction(tx, account, alert)).toBe(true)
 		expect(alert.success).toHaveBeenCalled()
+	})
+})
+
+describe('P3-10: the send-to-many form refuses a list that contains the sender', () => {
+	const me = `0x${'a'.repeat(64)}`
+	const other = `0x${'b'.repeat(64)}`
+
+	it('finds the sender in the recipients, whatever the case', () => {
+		expect(includesSender(me, [other, me.toUpperCase().replace('0X', '0x')])).toBe(true)
+		expect(includesSender(me, [other])).toBe(false)
+		expect(includesSender(undefined, [me])).toBe(false)
+		expect(SELF_IN_RECIPIENTS).toMatch(/Remove your own address/)
+	})
+
+	it('the form shows the reason, keeps Send disabled and never sends such a list', () => {
+		const form = readFileSync(`${__dirname}/../src/components/sections/tokens/send/send-admin.tsx`, 'utf8')
+		expect(form).toMatch(/const selfListed = includesSender\(walletAccount\?\.decodedAddress, addresses\)/)
+		expect(form).toMatch(/\|\| selfListed\) return/)
+		expect(form).toMatch(/disabled=\{\s*addresses\.length === 0 \|\|\s*selfListed \|\|/)
+		expect(form).toMatch(/\{selfListed && <p[^>]*>\{SELF_IN_RECIPIENTS\}<\/p>\}/)
 	})
 })

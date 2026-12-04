@@ -1,5 +1,6 @@
 import { HexString } from '@gear-js/api'
 import { deployEnv, stagingProblems } from '../../env-check.mjs'
+import { legacyFactories } from './classic/legacy'
 
 /**
  * `production`, `staging` or `development` (NEXT_PUBLIC_DEPLOY_ENV; env-check.mjs refuses a bad
@@ -58,6 +59,11 @@ export const CONTRACT_ADDRESS = {
 		process.env.NEXT_PUBLIC_CONTRACT_ADDRESS,
 		'0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3',
 	),
+}
+
+export const CLASSIC = {
+	/** The old Classic factories (NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES; default factory B): their tokens keep the TransferToUsers bug. */
+	LEGACY_FACTORIES: legacyFactories(process.env.NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES),
 }
 
 export const EXPLORER = {

@@ -28,6 +28,8 @@ import { useLaunchInfo } from '@/lib/sails/use-launchpad'
 import { CURVE_ENABLED } from '@/lib/consts'
 import { CLASSIC_POWERS_NOTICE, classicPowers } from '@/lib/classic/powers'
 import { useClassicRoles } from '@/lib/sails/use-classic-roles'
+import { useClassicOrigin } from '@/lib/sails/use-classic-origin'
+import { LEGACY_CLASSIC_NOTICE, UNKNOWN_CLASSIC_ORIGIN_NOTICE, type ClassicOrigin } from '@/lib/classic/legacy'
 
 export interface IToken {
 	description: string
@@ -93,6 +95,19 @@ function CreatorPowers({
 	)
 }
 
+/** A token made by an old Classic factory keeps the TransferToUsers bug (audit P3-10, M-12). */
+function LegacyFactoryNotice({ origin }: { origin: ClassicOrigin | undefined }) {
+	if (origin !== 'legacy' && origin !== 'unknown') return null
+	return (
+		<div className="w-full rounded-xl border border-[#FFB547]/40 bg-[#FFB547]/[6%] p-4 text-[12px] leading-relaxed text-[#FDFDFD]/85">
+			<p className="mb-1 font-semibold text-[#FFB547]">
+				{origin === 'legacy' ? 'Made by the old Classic factory' : 'Classic factory not confirmed'}
+			</p>
+			<p>{origin === 'legacy' ? LEGACY_CLASSIC_NOTICE : UNKNOWN_CLASSIC_ORIGIN_NOTICE}</p>
+		</div>
+	)
+}
+
 /** Every link spells out where it goes (host and path), not just a platform icon (audit P4C-05). */
 function SocialLink({ platform, href }: { platform: string; href: string }) {
 	return (
@@ -121,6 +136,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 	const { data: launch, isLoading: launchLoading } = useLaunchInfo(id, CURVE_ENABLED)
 	const isCurve = !!launch
 	const { data: roles, isError: rolesError } = useClassicRoles(id, !launchLoading && !isCurve)
+	const origin = useClassicOrigin(id, !launchLoading && !isCurve)
 
 	const onCopyLink = async () => {
 		if (window) {
@@ -269,6 +285,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 					</div>
 				</div>
 				<CreatorPowers roles={roles} failed={rolesError} me={walletAccount?.decodedAddress} creator={token.createdBy} />
+				<LegacyFactoryNotice origin={origin} />
 				<dl className="grid w-full max-w-[520px] grid-cols-2 gap-x-6 gap-y-2 rounded-xl border border-[#2E3B55] bg-[#0F1B34]/50 p-4 text-[12px] sm:grid-cols-4 lg:w-auto">
 					{stats.map(([k, v]) => (
 						<div key={k} className="flex min-w-0 flex-col gap-0.5">

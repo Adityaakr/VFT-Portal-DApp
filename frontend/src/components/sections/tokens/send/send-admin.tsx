@@ -11,6 +11,7 @@ import { isValidHexString, safeParseUnits, amountError } from '@/lib/utils'
 import { useRouter } from 'next/navigation'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { useMessages } from '@/lib/sails/use-send-message-ft'
+import { SELF_IN_RECIPIENTS, includesSender } from '@/lib/classic/legacy'
 
 type Props = {
 	id: HexString
@@ -35,6 +36,9 @@ export const SendAdmin = ({ id, tokenBalance, decimals }: Props) => {
 	)
 
 	const isScrollable = (addresses?.length || 0) > 6
+	// The old Classic token destroys the sender's own share when the sender is listed (audit P3-10);
+	// sending to yourself in a list is never needed, so it is refused for every Classic token.
+	const selfListed = includesSender(walletAccount?.decodedAddress, addresses)
 
 	const textAreaRef = useRef<HTMLTextAreaElement>(null)
 	const [parentHeight, setParentHeight] = useState('auto')
@@ -87,7 +91,7 @@ export const SendAdmin = ({ id, tokenBalance, decimals }: Props) => {
 	}
 
 	const onSendCoins = async () => {
-		if (!value || !walletAccount || value > BigInt(tokenBalance)) return
+		if (!value || !walletAccount || value > BigInt(tokenBalance) || selfListed) return
 
 		setIsPending(true)
 
@@ -128,6 +132,7 @@ export const SendAdmin = ({ id, tokenBalance, decimals }: Props) => {
 				</ScrollArea>
 			</div>
 			<span className="text-[13px]">Each address should be on a new line</span>
+			{selfListed && <p className="text-[13px] text-[#FF4F4F]">{SELF_IN_RECIPIENTS}</p>}
 			<div className="mt-3">
 				<Input
 					value={inputAmount}
@@ -142,6 +147,7 @@ export const SendAdmin = ({ id, tokenBalance, decimals }: Props) => {
 				className="btn font-ps2p mx-auto mt-5 flex w-full justify-center py-4 disabled:bg-[#D0D3D9]"
 				disabled={
 					addresses.length === 0 ||
+					selfListed ||
 					!value ||
 					value <= 0 ||
 					isPending ||

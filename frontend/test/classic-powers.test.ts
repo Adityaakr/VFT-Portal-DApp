@@ -2,6 +2,15 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 
 import { CLASSIC_POWERS_NOTICE, classicPowers, mintableUnits } from '@/lib/classic/powers'
+import {
+	CLASSIC_FACTORY_B,
+	LEGACY_CLASSIC_NOTICE,
+	UNKNOWN_CLASSIC_ORIGIN_NOTICE,
+	classicOrigin,
+	legacyFactories,
+} from '@/lib/classic/legacy'
+import { CLASSIC } from '@/lib/consts'
+import { checkPublicEnv } from '../env-check.mjs'
 
 const A = `0x${'a'.repeat(64)}`
 const B = `0x${'b'.repeat(64)}`
@@ -33,5 +42,51 @@ describe('M-12: the Classic token page discloses the live roles', () => {
 		const src = readFileSync(`${__dirname}/../src/components/sections/tokens/single-token/single-token.tsx`, 'utf8')
 		expect(src).toMatch(/<CreatorPowers /)
 		expect(src).toMatch(/useClassicRoles\(id/)
+	})
+})
+
+describe('M-12 / P3-10 / P3-11: tokens from the old Classic factory say what they keep', () => {
+	const NEW_FACTORY = `0x${'c'.repeat(64)}`
+	const OLDER = `0x${'d'.repeat(64)}`
+	const tokenOld = `0x${'1'.repeat(64)}`
+	const tokenNew = `0x${'2'.repeat(64)}`
+
+	it('reads NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES, factory B by default', () => {
+		expect(CLASSIC_FACTORY_B).toBe('0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3')
+		expect(legacyFactories(undefined)).toEqual([CLASSIC_FACTORY_B])
+		expect(legacyFactories(' ')).toEqual([CLASSIC_FACTORY_B])
+		expect(CLASSIC.LEGACY_FACTORIES).toEqual([CLASSIC_FACTORY_B])
+		expect(legacyFactories(` ${CLASSIC_FACTORY_B.toUpperCase().replace('0X', '0x')} , ${OLDER},${OLDER}`)).toEqual([CLASSIC_FACTORY_B, OLDER])
+		expect(() => legacyFactories(`${CLASSIC_FACTORY_B},0x12`)).toThrow(/NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES/)
+		expect(() => checkPublicEnv({ NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES: 'factory-b' })).toThrow(/NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES/)
+		expect(checkPublicEnv({ NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES: `${CLASSIC_FACTORY_B},${OLDER}` })).toEqual([])
+	})
+
+	it('tells a legacy token from a new one by the factories’ own lists, and says when it cannot', () => {
+		const lists = [
+			{ factory: CLASSIC_FACTORY_B, tokens: [tokenOld.toUpperCase().replace('0X', '0x')] },
+			{ factory: NEW_FACTORY, tokens: [tokenNew] },
+		]
+		const legacy = [CLASSIC_FACTORY_B]
+		expect(classicOrigin(tokenOld, lists, legacy)).toBe('legacy')
+		expect(classicOrigin(tokenNew, lists, legacy)).toBe('current')
+		expect(classicOrigin(`0x${'3'.repeat(64)}`, lists, legacy)).toBe('unknown')
+		// A list that could not be read lists nothing: the answer is unknown, never "current".
+		expect(classicOrigin(tokenNew, [lists[0], { factory: NEW_FACTORY, tokens: undefined }], legacy)).toBe('unknown')
+		// While the configured factory is still factory B, its tokens are legacy.
+		expect(classicOrigin(tokenOld, [{ factory: CLASSIC_FACTORY_B, tokens: [tokenOld] }], legacy)).toBe('legacy')
+	})
+
+	it('discloses the TransferToUsers bug on a legacy token, and the doubt on an unconfirmed one', () => {
+		expect(LEGACY_CLASSIC_NOTICE).toMatch(/created by the old Classic factory/)
+		expect(LEGACY_CLASSIC_NOTICE).toMatch(/TransferToUsers/)
+		expect(LEGACY_CLASSIC_NOTICE).toMatch(/lists its own address among the recipients, the sender’s own share is destroyed/)
+		expect(UNKNOWN_CLASSIC_ORIGIN_NOTICE).toMatch(/could not confirm which Classic factory/)
+		const page = readFileSync(`${__dirname}/../src/components/sections/tokens/single-token/single-token.tsx`, 'utf8')
+		expect(page).toMatch(/useClassicOrigin\(id, !launchLoading && !isCurve\)/)
+		// Shown next to the live-powers disclosure, which stays.
+		expect(page).toMatch(/<CreatorPowers [^>]*\/>\s*<LegacyFactoryNotice origin=\{origin\} \/>/)
+		const hook = readFileSync(`${__dirname}/../src/lib/sails/use-classic-origin.ts`, 'utf8')
+		expect(hook).toMatch(/memeFactory\.idToAddress\(\)\.withAddress\(ZERO_ADDRESS\)\.call\(\)/)
 	})
 })
