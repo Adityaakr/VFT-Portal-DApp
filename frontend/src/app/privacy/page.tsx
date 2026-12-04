@@ -13,7 +13,7 @@ const SECTIONS: [string, string[]][] = [
 	[
 		'What we collect',
 		[
-			'Analytics (Google Tag Manager) load only if you accept them in the banner. We do not send your wallet address to analytics.',
+			'This site loads no analytics, advertising or tag-manager scripts.',
 			'When you request a gas-sponsored launch, our voucher service stores your wallet address and the time of the request to enforce one launch per wallet per day.',
 			'Images you upload are pinned to IPFS through our proxy, which logs the request IP, file name, type and size so abuse reports can be traced.',
 		],
@@ -21,7 +21,7 @@ const SECTIONS: [string, string[]][] = [
 	[
 		'Your choices',
 		[
-			'You can change your analytics choice by clearing this site’s storage. Anything written to the chain or to IPFS cannot be deleted by us.',
+			'Anything written to the chain or to IPFS cannot be deleted by us.',
 		],
 	],
 ]

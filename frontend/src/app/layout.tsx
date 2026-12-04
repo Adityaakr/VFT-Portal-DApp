@@ -5,10 +5,7 @@ import localFont from 'next/font/local'
 import { Header } from '@/components/layouts/base/header'
 import { ReactNode } from 'react'
 import { GearApiProvider } from '@/components/providers/gear-api'
-import { AnalyticsConsent } from '@/components/common/consent/consent-banner'
 import { CURVE_ENABLED } from '@/lib/consts'
-
-const GTM_ID = 'GTM-PRHTXR49'
 
 // Fonts come from the @fontsource packages (OFL-1.1) in node_modules, so the build makes no
 // request to Google Fonts and works offline (audit P4C-16). Latin subset, as before. The font
@@ -56,9 +53,10 @@ export default async function RootLayout({
 }: Readonly<{
 	children: ReactNode
 }>) {
-	// Set by src/proxy.ts. Reading request headers renders every page per request, which the
-	// nonce-based Content-Security-Policy needs (a prerendered page would carry no nonce).
-	const nonce = (await headers()).get('x-nonce') ?? undefined
+	// Reading request headers renders every page per request, which the nonce-based
+	// Content-Security-Policy of src/proxy.ts needs: Next.js puts the request's nonce on its own
+	// scripts, and a prerendered page would carry none.
+	await headers()
 	return (
 		// A wallet SDK writes Telegram viewport CSS variables onto <html> before hydration.
 		<html
@@ -71,7 +69,6 @@ export default async function RootLayout({
 					<Header />
 				</GearApiProvider>
 				{children}
-				<AnalyticsConsent gtmId={GTM_ID} nonce={nonce} />
 			</body>
 		</html>
 	)

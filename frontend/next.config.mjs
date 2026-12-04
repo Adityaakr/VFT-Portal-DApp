@@ -27,8 +27,9 @@ const securityHeaders = [
 	{ key: 'X-Content-Type-Options', value: 'nosniff' },
 	{ key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
 	{ key: 'X-Frame-Options', value: 'DENY' },
-	// Vercel sends this itself; the Docker image (next start) did not (P4C-16). Same value as Vercel's.
-	{ key: 'Strict-Transport-Security', value: 'max-age=63072000' },
+	// Two years, every subdomain, and eligible for the browsers' preload list (P4C-16). Sent by the
+	// app itself so the Docker image (next start, no Vercel edge) has it too.
+	{ key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains; preload' },
 	{
 		key: 'Permissions-Policy',
 		value: 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), browsing-topics=()',

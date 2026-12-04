@@ -43,6 +43,14 @@ describe('M-17 / P4C-02: enforced, nonce-based Content-Security-Policy', () => {
 		expect(connect).not.toMatch(/(^|\s)(\*|https:|wss:)(\s|$)/)
 	})
 
+	it('allows no tag-manager or analytics origin, and frames only Turnstile when it is configured (P4C-16)', () => {
+		const withTurnstile = buildCsp({ nonce, isDev: false, vars: { NEXT_PUBLIC_TURNSTILE_SITE_KEY: '0x4AAAAAAAtest' } })
+		for (const policy of [csp, withTurnstile]) expect(policy).not.toMatch(/google|analytics/i)
+		expect(directive(csp, 'frame-src')).toBe("frame-src 'none'")
+		expect(directive(withTurnstile, 'frame-src')).toBe('frame-src https://challenges.cloudflare.com')
+		expect(directive(withTurnstile, 'script-src')).toContain('https://challenges.cloudflare.com')
+	})
+
 	it('reports only when an endpoint is configured', () => {
 		expect(csp).not.toContain('report-uri')
 		expect(reportingEndpoints({})).toBe('')

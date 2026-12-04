@@ -1,10 +1,11 @@
 /**
  * Content-Security-Policy for every page, built per request by `src/proxy.ts` with a fresh nonce.
  *
- * Scripts run only with the request's nonce (`'strict-dynamic'` passes trust on to the chunks,
- * the consent-gated GTM loader and the Turnstile script those nonce'd scripts insert). There is
- * no `'unsafe-inline'` for scripts, so an injected inline script does not run. `connect-src`
- * limits where a compromised dependency or tag could send data and which RPC it could swap in.
+ * Scripts run only with the request's nonce (`'strict-dynamic'` passes trust on to the chunks and
+ * the Turnstile script those nonce'd scripts insert). There is no `'unsafe-inline'` for scripts,
+ * so an injected inline script does not run. `connect-src` limits where a compromised dependency
+ * could send data and which RPC it could swap in. No third-party tag or analytics origin is
+ * allowed: every page can reach the wallet, so none loads Google Tag Manager (audit P4C-16).
  *
  * Pure module (no Next.js imports) so it can be unit tested. Defaults mirror `src/lib/consts.ts`.
  */
@@ -31,9 +32,6 @@ const list = (...sources: (string | false | undefined)[]) => sources.filter(Bool
 /** Directives that hold even for responses the proxy does not see (static files). */
 export const BASELINE_CSP = ["frame-ancestors 'none'", "base-uri 'self'", "object-src 'none'", "form-action 'self'"]
 
-/** Google Tag Manager, injected by the consent banner and only after the visitor accepts. */
-const GTM_SCRIPT = 'https://www.googletagmanager.com'
-const GTM_CONNECT = 'https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com'
 const TURNSTILE = 'https://challenges.cloudflare.com'
 
 /** Image origin: the one gateway `getSafeImageSrc` loads token images from (`IMAGE_HOST`). */
@@ -61,14 +59,14 @@ export function buildCsp({ nonce, isDev, vars }: CspOptions): string {
 		"default-src 'self'",
 		// 'self' and the hosts are fallbacks for browsers without 'strict-dynamic' (CSP 2); modern
 		// browsers ignore them and trust only the nonce. 'wasm-unsafe-eval' is the wallet crypto.
-		`script-src ${list("'self'", `'nonce-${nonce}'`, "'strict-dynamic'", "'wasm-unsafe-eval'", isDev && "'unsafe-eval'", GTM_SCRIPT, turnstile)}`,
+		`script-src ${list("'self'", `'nonce-${nonce}'`, "'strict-dynamic'", "'wasm-unsafe-eval'", isDev && "'unsafe-eval'", turnstile)}`,
 		// Inline style attributes (animations, progress bars). No nonce here: a nonce would make
 		// browsers ignore 'unsafe-inline' and drop every style="" attribute.
 		"style-src 'self' 'unsafe-inline'",
-		`img-src ${list("'self'", 'data:', 'blob:', ...imageOrigins(vars), GTM_SCRIPT)}`,
+		`img-src ${list("'self'", 'data:', 'blob:', ...imageOrigins(vars))}`,
 		"font-src 'self' data:",
-		`connect-src ${list("'self'", node, explorer, upload, voucher, GTM_CONNECT, isDev && 'ws: http://localhost:*')}`,
-		`frame-src ${list(turnstile || "'none'", turnstile && GTM_SCRIPT)}`,
+		`connect-src ${list("'self'", node, explorer, upload, voucher, isDev && 'ws: http://localhost:*')}`,
+		`frame-src ${turnstile || "'none'"}`,
 		"worker-src 'self' blob:",
 		"manifest-src 'self'",
 		...BASELINE_CSP,

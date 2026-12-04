@@ -3,8 +3,8 @@ import { buildCsp, makeNonce, reportingEndpoints } from '@/lib/csp'
 
 /**
  * Enforces the Content-Security-Policy on every page with a per-request nonce. Next.js reads the
- * nonce from the request's CSP header and puts it on its own scripts; the root layout passes it to
- * the consent-gated GTM snippet. Runs on Vercel and under `next start` (the Docker image) alike.
+ * nonce from the request's CSP header and puts it on its own scripts. Runs on Vercel and under
+ * `next start` (the Docker image) alike.
  */
 /**
  * The origins the browser bundle talks to. Each is read as a literal `process.env.NEXT_PUBLIC_*`, so
