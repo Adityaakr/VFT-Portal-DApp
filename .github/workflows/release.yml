@@ -1,0 +1,65 @@
+# On a v* tag: rebuilds the deployable wasm with the contracts-wasm workflow, which fails unless
+# the build equals the committed contracts/launchpad/wasm-hashes.txt, then publishes a GitHub
+# release with the three .opt.wasm, wasm-hashes.txt and the SHA-256 of Cargo.lock
+# (audit 2026-12-03, M-13). It never replaces an asset that a release already has.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  build:
+    uses: ./.github/workflows/contracts-wasm.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download the build
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: contracts-wasm
+          path: dist
+
+      - name: Check the files and write the release notes
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          files=(launchpad.opt.wasm tokenator_vft.opt.wasm classic_factory.opt.wasm wasm-hashes.txt Cargo.lock.sha256)
+          ls -l "${files[@]}"
+          # The wasm must be the bytes wasm-hashes.txt lists, and the lockfile hash the one it records.
+          grep -E '^[0-9a-f]{64}  [a-z_]+\.opt\.wasm$' wasm-hashes.txt | sha256sum --check --strict
+          grep -E '^[0-9a-f]{64}  Cargo\.lock$' wasm-hashes.txt | cmp - Cargo.lock.sha256
+          {
+            echo "Deployable wasm of \`contracts/launchpad\` at $TAG (commit $GITHUB_SHA), rebuilt by CI on ubuntu-24.04 with \`scripts/wasm-hashes.sh --check\`, which matched the committed \`contracts/launchpad/wasm-hashes.txt\`:"
+            echo
+            echo '```'
+            cat wasm-hashes.txt
+            echo '```'
+            echo
+            echo "The code id of a program on Vara is the blake2b-256 of its wasm (\`b2sum -l 256 launchpad.opt.wasm\`); compare it with the program's code id on chain. To rebuild the files yourself, check out $TAG and run \`contracts/launchpad/scripts/wasm-hashes.sh --check\` (rustc from rust-toolchain.toml, binaryen 132)."
+          } > "$RUNNER_TEMP/notes.md"
+
+      - name: Publish the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          files=(launchpad.opt.wasm tokenator_vft.opt.wasm classic_factory.opt.wasm wasm-hashes.txt Cargo.lock.sha256)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "${files[@]}" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

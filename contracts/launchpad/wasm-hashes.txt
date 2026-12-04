@@ -1,4 +1,8 @@
-# sha256 of target/wasm32-gear/release/*.opt.wasm and Cargo.lock; rustc 1.91.0, binaryen 132, cargo build --release --locked; regenerate with scripts/wasm-hashes.sh
-e50f771ec03ba29e905bd64a72320bb1dfcf2e6eb70a57b05cb6299897f0c420  launchpad.opt.wasm
-c9126559de19eefea52394a2ec475005503c2dcefa97f5a4373e76404fea1e3a  tokenator_vft.opt.wasm
-40de4ead510e972b049615bf20f84c2718796d70e05e029db4755c8107414693  Cargo.lock
+# sha256 of the deployable wasm and of Cargo.lock; rustc 1.91.0, binaryen 132, cargo build --release --locked in /tmp/tokenator-wasm-build; regenerate with scripts/wasm-hashes.sh
+# code id (blake2b-256) 0xd760130d85dfffe9fab84e6bc6b0ac936a151856e11653a6a7fffc3aadcce9fa  launchpad.opt.wasm
+# code id (blake2b-256) 0x00828320aa00fe3ef6a46318e4d1744502b47383b72a70379cd731a0eaf32fbf  tokenator_vft.opt.wasm
+# code id (blake2b-256) 0x9293fce001a70173d7ac0470b8041f1f59a08a792f3454ff78677ca72ca138ee  classic_factory.opt.wasm
+1c90bb7133c648061275710910d85ca7593d73e61145407c9cdbbb7c02a37580  launchpad.opt.wasm
+d90f1cefee4276f705963e8b4f8e333b96daa547342cf3d9412e141ccabe9d38  tokenator_vft.opt.wasm
+408dc20da37571aa763da2243771409c40988b295e64a1c77c4a9f476f3b56fa  classic_factory.opt.wasm
+9024798c6c44967714d002d83cc096f690ef29dea9f67bd57b863544709f5f85  Cargo.lock
