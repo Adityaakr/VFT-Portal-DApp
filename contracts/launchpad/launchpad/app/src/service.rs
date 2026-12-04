@@ -277,10 +277,18 @@ fn restore_state_after_no_progress(launch: &mut Launch) {
     launch.state = if launch.failed_since.is_some() { LaunchState::Failed } else { LaunchState::Graduating };
 }
 
-fn mark_stuck(st: &mut State, token: ActorId) {
-    if let Some(p) = st.launch_mut(&token).busy.as_mut() {
+/// Marks trade `seq` stuck, if it still holds the launch's trade slot: a continuation or trap
+/// hook never touches a later trade (audit 2026-12-03, P2A-11).
+fn mark_stuck(st: &mut State, token: ActorId, seq: u64) {
+    if let Some(p) = st.launch_mut(&token).busy.as_mut().filter(|p| p.seq == seq) {
         p.stuck = true;
     }
+}
+
+/// Whether trade `seq` still holds the launch's trade slot. A trade whose reply came after its
+/// expiry may already have been settled by `reconcile`, and its slot reused (P2A-11).
+fn holds_trade(st: &State, token: &ActorId, seq: u64) -> bool {
+    st.launch(token).busy.as_ref().is_some_and(|p| p.seq == seq)
 }
 
 fn curve_params_for(config: &Config) -> (curve::CurveParams, u128, U256) {
@@ -1024,9 +1032,15 @@ impl<'a> LaunchpadService<'a> {
             st.settle(gross);
             pending
         });
-        self.on_trap(move |st| mark_stuck(st, token));
+        let seq = pending.seq;
+        self.on_trap(move |st| mark_stuck(st, token, seq));
         let me = exec::program_id();
-        match wire::vft_transfer_from(token, seller, me, amount, &gas).await {
+        let result = wire::vft_transfer_from(token, seller, me, amount, &gas).await;
+        if !self.with_state(|st| holds_trade(st, &token, pending.seq)) {
+            // `reconcile` already settled this trade: its outcome stands.
+            return Err(LaunchpadError::TradeStuck);
+        }
+        match result {
             Ok(true) => Ok(self.commit_trade(token, &pending)),
             Ok(false)
             | Err(CallError::Send)
@@ -1045,7 +1059,7 @@ impl<'a> LaunchpadService<'a> {
             }
             // An undecodable success reply may still mean the transfer happened: reconcile.
             Err(CallError::Timeout) | Err(CallError::Decode) => {
-                self.with_state_mut(|st| mark_stuck(st, token));
+                self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
                 self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
                 Err(LaunchpadError::TradeStuck)
             }
@@ -1684,13 +1698,19 @@ impl<'a> LaunchpadService<'a> {
         let gas = self.gas();
         let refund = plan.refund;
         let pending = self.with_state_mut(|st| apply_buy(st, token, buyer, &plan));
-        self.on_trap(move |st| mark_stuck(st, token));
+        let seq = pending.seq;
+        self.on_trap(move |st| mark_stuck(st, token, seq));
         if refund > 0 {
             // Excess over the sell-out cost goes straight back before the await; below the
             // existential deposit it is parked, as the runtime would drop it (P2A-04).
             self.pay_or_park(token, buyer, refund);
         }
-        match wire::vft_transfer(token, buyer, pending.tokens, &gas).await {
+        let result = wire::vft_transfer(token, buyer, pending.tokens, &gas).await;
+        if !self.with_state(|st| holds_trade(st, &token, pending.seq)) {
+            // `reconcile` already settled this trade: its outcome stands.
+            return Err(LaunchpadError::TradeStuck);
+        }
+        match result {
             Ok(true) => Ok(self.commit_trade(token, &pending)),
             Ok(false)
             | Err(CallError::Send)
@@ -1710,7 +1730,7 @@ impl<'a> LaunchpadService<'a> {
             }
             // An undecodable success reply may still mean the transfer happened: reconcile.
             Err(CallError::Timeout) | Err(CallError::Decode) => {
-                self.with_state_mut(|st| mark_stuck(st, token));
+                self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
                 self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
                 Err(LaunchpadError::TradeStuck)
             }
@@ -2166,5 +2186,40 @@ impl<'a> LaunchpadService<'a> {
         }
         let track = self.track_wvara(launch.token, WvaraOp::Unwrap, launch.pool_vara);
         wire::wvara_burn(launch.addrs.wvara, U256::from(launch.pool_vara), gas, track).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{PendingTrade, Side};
+
+    fn zeroed<T: Decode>() -> T {
+        T::decode(&mut &[0u8; 4096][..]).unwrap()
+    }
+
+    fn trade(seq: u64) -> PendingTrade {
+        let mut t: PendingTrade = zeroed();
+        t.side = Side::Buy;
+        t.seq = seq;
+        t
+    }
+
+    /// P2A-11: the trap hook and the timeout path marked "whatever trade" stuck, and a late
+    /// continuation committed or reverted it. They now act only on their own trade.
+    #[test]
+    fn p2a11_a_stale_trade_never_touches_a_newer_one() {
+        let token = ActorId::from(7u64);
+        let mut st = State::new(zeroed(), ActorId::zero());
+        let mut launch: Launch = zeroed();
+        launch.token = token;
+        launch.busy = Some(trade(2));
+        st.launches.insert(token, launch);
+        mark_stuck(&mut st, token, 1);
+        assert!(!st.launch(&token).busy.as_ref().unwrap().stuck, "trade 1 cannot mark trade 2");
+        assert!(!holds_trade(&st, &token, 1));
+        assert!(holds_trade(&st, &token, 2));
+        mark_stuck(&mut st, token, 2);
+        assert!(st.launch(&token).busy.as_ref().unwrap().stuck);
     }
 }
