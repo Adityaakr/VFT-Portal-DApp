@@ -1,0 +1,14 @@
+# Code owners (audit 2026-12-03, L0-06; owners' decision 2026-12-04): with "Require review from
+# Code Owners" in branch protection (docs/OPERATIONS.md §9), a change to these paths needs an
+# approving review from an owner other than its author. Confirm the GitHub logins below before
+# turning the rule on.
+
+# Default: every change gets an owner's review.
+*                               @Adityaakr @shashwatweb3
+
+# Code that holds or moves funds, and what deploys or drives it: both owners.
+/contracts/                     @Adityaakr @shashwatweb3
+/devnet/src/deploy-mainnet.ts   @Adityaakr @shashwatweb3
+/devnet/src/mainnet-checks.ts   @Adityaakr @shashwatweb3
+/voucher-server/                @Adityaakr @shashwatweb3
+/.github/                       @Adityaakr @shashwatweb3
