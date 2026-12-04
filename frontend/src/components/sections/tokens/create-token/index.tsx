@@ -21,7 +21,7 @@ export const CreateToken = () => {
 
 	useEffect(() => {
 		setStep('create')
-	}, [])
+	}, [setStep])
 
 	return step === 'create' ? <CreateForm /> : <ConfirmCreate data={dataToken} />
 }

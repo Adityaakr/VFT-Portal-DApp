@@ -72,16 +72,17 @@ export const useFetchCoins = (limit = 20, offset = 0, searchQuery = '', filter: 
 		? { limit, offset, search: normalizedSearchQuery }
 		: { limit, offset }
 
-	const options = {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ query, variables }),
-	}
+	// A string, so the effect re-runs exactly when the request changes.
+	const body = JSON.stringify({ query, variables })
 
 	useEffect(() => {
 		const fetchCoins = async () => {
 			try {
-				const response = await fetch(endpoint, options)
+				const response = await fetch(endpoint, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body,
+				})
 				const { data } = await response.json()
 
 				setTotalCoins(data.coinsConnection.totalCount)
@@ -92,7 +93,7 @@ export const useFetchCoins = (limit = 20, offset = 0, searchQuery = '', filter: 
 		}
 
 		fetchCoins()
-	}, [searchQuery, limit, offset, filter])
+	}, [body])
 
 	return { tokenData, totalCoins }
 }

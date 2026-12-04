@@ -54,18 +54,22 @@ export const CreateForm = () => {
 			trigger('initial_supply')
 			trigger('max_supply')
 		}
+		// Re-validate when the values change, not when a field first turns dirty.
+		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [max_supply, initial_supply])
 
 	useEffect(() => {
 		if (dirtyFields.decimals) {
 			trigger('decimals')
 		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [decimals])
 
 	useEffect(() => {
 		if (dirtyFields.image) {
 			trigger('image')
 		}
+		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [image])
 
 	const onSubmit = (data: ICreateTokenForm) => {

@@ -47,17 +47,15 @@ export const useFetchToken = (id: string, trigger?: boolean) => {
           }
       }`
 
-	const options = {
-		method: 'POST',
-		headers: { 'Content-Type': 'application/json' },
-		body: JSON.stringify({ query, variables: { id } }),
-	}
+	const body = JSON.stringify({ query, variables: { id } })
 
 	useEffect(() => {
 		const fetchToken = async () => {
 			try {
 				const res = await fetch(EXPLORER.BACK, {
-					...options,
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body,
 					cache: 'no-store',
 					next: { revalidate: 1 },
 				})
@@ -80,7 +78,7 @@ export const useFetchToken = (id: string, trigger?: boolean) => {
 		}
 
 		getTokenData()
-	}, [walletAccount, trigger])
+	}, [body, walletAccount, trigger])
 
 	return { token }
 }

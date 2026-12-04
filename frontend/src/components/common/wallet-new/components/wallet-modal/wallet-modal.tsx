@@ -213,7 +213,7 @@ function WalletModal({ onClose, open, setOpen }: WalletModalProps) {
 												icon={wallet.SVG}
 												name={wallet.name}
 												size={24}
-												className="!w-6"
+												className="w-6!"
 											/>
 
 											<Sprite

@@ -53,17 +53,17 @@ export function Wallet({
 
 	useEffect(() => {
 		setWalletAccount(account)
-	}, [account])
+	}, [account, setWalletAccount])
 
 	useEffect(() => {
 		setsAccountReadyAtom(isAccountReady)
-	}, [isAccountReady])
+	}, [isAccountReady, setsAccountReadyAtom])
 
 	useEffect(() => {
 		if (isAccountReady) {
 			setIsLoadingWallet(false)
 		}
-	}, [isAccountReady])
+	}, [isAccountReady, setIsLoadingWallet])
 
 	useEffect(() => {
 		if (isWalletModalOpen !== undefined) {

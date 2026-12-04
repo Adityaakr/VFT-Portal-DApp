@@ -70,7 +70,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
 								<button
 									type="button"
 									onClick={() => decide('denied')}
-									className="btn border-2 !border-[#2E3B55] bg-[#0F1B34] py-3 text-[#FDFDFD]"
+									className="btn border-2 border-[#2E3B55]! bg-[#0F1B34] py-3 text-[#FDFDFD]"
 								>
 									Decline
 								</button>

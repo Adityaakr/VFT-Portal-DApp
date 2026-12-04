@@ -32,11 +32,11 @@ export function CreateButton({
 
 	useEffect(() => {
 		setWalletAccount(account)
-	}, [account])
+	}, [account, setWalletAccount])
 
 	useEffect(() => {
 		setsAccountReadyAtom(isAccountReady)
-	}, [isAccountReady])
+	}, [isAccountReady, setsAccountReadyAtom])
 
 	useEffect(() => {
 		setIsWallet(!!account || !!walletAccount)

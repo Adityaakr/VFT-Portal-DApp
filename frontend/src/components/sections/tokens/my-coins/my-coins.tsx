@@ -41,7 +41,7 @@ export const MyCoins = () => {
 
 	useEffect(() => {
 		if (globalFilter) {
-			setPagination({ pageIndex: 0, pageSize: pagination.pageSize })
+			setPagination((p) => ({ pageIndex: 0, pageSize: p.pageSize }))
 		}
 	}, [globalFilter, totalCoins])
 
