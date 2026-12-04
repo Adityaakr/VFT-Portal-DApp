@@ -28,6 +28,13 @@ function vara(env: Env, key: string, fallback: string, min: number, max: number)
 	return BigInt(Math.round(num(env, key, fallback, min, max, false) * 1e6)) * (PLANCK_PER_VARA / 10n ** 6n)
 }
 
+function optionalHex(env: Env, key: string): HexString | undefined {
+	const v = env[key]?.trim()
+	if (!v) return undefined
+	if (!/^0x[0-9a-f]{64}$/.test(v)) throw new Error(`${key} must be 0x + 64 lowercase hex characters`)
+	return v as HexString
+}
+
 function yesNo(env: Env, key: string): boolean {
 	const v = str(env, key, 'no')
 	if (v !== 'yes' && v !== 'no') throw new Error(`${key} must be yes or no`)
@@ -121,6 +128,8 @@ export function loadConfig(env: Env) {
 		// Own failures retried in the next block before exponential backoff starts.
 		keeperFastRetries: num(env, 'KEEPER_FAST_RETRIES', '3', 0, 20),
 		keeperDailyBudgetPlanck: vara(env, 'KEEPER_DAILY_BUDGET_VARA', '2000', 0.001, 1e9),
+		// wVARA whose pause state is watched; by default the launchpad's configured one (H-04).
+		wvaraAddress: optionalHex(env, 'WVARA_ADDRESS'),
 	}
 }
 

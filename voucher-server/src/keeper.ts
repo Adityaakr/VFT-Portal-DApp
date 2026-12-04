@@ -213,6 +213,8 @@ export type KeeperOptions = {
 	submitTimeoutMs?: number
 	replyTimeoutMs?: number
 	now?: () => number
+	/** True while wVARA is known to be paused: graduations and unwinds would only fail (H-04). */
+	wvaraPaused?: () => boolean
 }
 
 export type KeeperResult = { token: HexString; action: KeeperAction; result: unknown }
@@ -341,6 +343,7 @@ export class Keeper {
 			submitTimeoutMs: 60_000,
 			replyTimeoutMs: 120_000,
 			now: Date.now,
+			wvaraPaused: () => false,
 			...opts,
 		}
 		this.backoff = new Backoff(6_000, 3_600_000, 12, this.o.now, this.o.fastRetries)
@@ -484,6 +487,9 @@ export class Keeper {
 				if (action === 'unwind' && info.fail_retryable && !this.backoff.ready(`${token}:unwind`)) action = 'graduate'
 				if (action === 'none' || this.inflight.has(token)) continue
 				if (!this.backoff.ready(`${token}:${action}`)) continue
+				// A paused wVARA fails every step that moves it and every unwind, and a failed step
+				// starts the unwind clock: wait for it to resume (the monitor raises the ALERT).
+				if (action !== 'reconcile' && this.o.wvaraPaused()) continue
 				if (this.inflight.size >= this.o.maxInFlight) break
 				if (action === 'unwind') {
 					this.alert(

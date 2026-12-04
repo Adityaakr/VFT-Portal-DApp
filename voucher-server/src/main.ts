@@ -16,6 +16,7 @@ import { isDevChain, isDevSeed, loadConfig } from './config.ts'
 import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
 import { Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
 import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
+import { WVARA_PAUSE_IDL, WvaraMonitor, wvaraFromConfig } from './wvara.ts'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const READ_MS = 20_000
@@ -23,6 +24,8 @@ const READ_MS = 20_000
 const EXPIRY_MARGIN_BLOCKS = 2
 /** Vouchers live minutes, so expired ones are looked for every minute and revoked at once. */
 const SWEEP_MS = 60_000
+/** How often the wVARA pause state is read. */
+const WVARA_CHECK_MS = 60_000
 
 async function main() {
 	const cfg = loadConfig(process.env)
@@ -89,6 +92,21 @@ async function main() {
 	sails.setApi(api)
 	sails.setProgramId(cfg.launchpad)
 	const launchpad = sails.services.Launchpad.queries
+	// wVARA's pauser is a bridge account: watch it (H-04).
+	const wvaraAddress =
+		cfg.wvaraAddress ?? (await read(launchpad.Config().call(), 'Config').then(wvaraFromConfig, () => null))
+	let wvaraQuery: (() => Promise<boolean>) | null = null
+	if (wvaraAddress) {
+		const wvaraSails = new Sails(await SailsIdlParser.new())
+		wvaraSails.parseIdl(WVARA_PAUSE_IDL)
+		wvaraSails.setApi(api)
+		wvaraSails.setProgramId(wvaraAddress as HexString)
+		wvaraQuery = async () => Boolean(await read(wvaraSails.services.VftAdmin.queries.IsPaused().call(), 'wVARA IsPaused'))
+	} else console.error('[keeper] no wVARA address (WVARA_ADDRESS or the launchpad Config): its pause state is not monitored')
+	const wvara = new WvaraMonitor(wvaraAddress, wvaraQuery)
+	await wvara.check()
+	setInterval(() => void wvara.check(), WVARA_CHECK_MS)
+
 	const keeper = new Keeper(
 		{
 			head: async () => (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber(),
@@ -104,6 +122,7 @@ async function main() {
 			tipPlanck: cfg.keeperTipPlanck,
 			maxTipPlanck: cfg.keeperMaxTipPlanck,
 			fastRetries: cfg.keeperFastRetries,
+			wvaraPaused: () => wvara.isKnownPaused(),
 		}
 	)
 
@@ -176,6 +195,8 @@ async function main() {
 						issuing: store.ok && !paused,
 						// Balance, whether it can pay for its next message, launches it tracks.
 						keeper: keeper.status(),
+						// Paused wVARA blocks every listing and unwind (H-04).
+						wvara: wvara.status(),
 					},
 				}
 			},
