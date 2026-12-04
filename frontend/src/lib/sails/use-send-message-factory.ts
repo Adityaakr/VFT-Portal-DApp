@@ -9,6 +9,9 @@ import { useCallback } from 'react'
 import { SailsProgram, Init } from './meme-factory'
 import { ActorId, TransactionBuilder } from 'sails-js'
 import { useAuth } from '../hooks/use-auth'
+import { WouldFailError } from './use-launchpad'
+import { explainContractError, rawErrorText } from '../curve/errors'
+import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '../timeout'
 
 export enum MessageTypes {
 	CREATE_FUNGIBLE_PROGRAM = 'createFungibleProgram',
@@ -21,13 +24,14 @@ const executeTransaction = async (
 ) => {
 	transaction.withAccount(account.address, { signer: account.signer })
 	transaction.withValue(BigInt(1e12))
-	await transaction.calculateGas(true, 10)
+	try {
+		await transaction.calculateGas(true, 10)
+	} catch (e) {
+		throw new WouldFailError(explainContractError(rawErrorText(e)).slice(0, 200))
+	}
 
-	const { msgId, blockHash, response } = await transaction.signAndSend()
-
-	console.log(`msg included in block ${blockHash}. Message id: ${msgId}`)
-
-	const result = await response()
+	const { response, blockHash } = await withTimeout(transaction.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
+	const result = await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash))
 
 	alert.success('Successfully')
 

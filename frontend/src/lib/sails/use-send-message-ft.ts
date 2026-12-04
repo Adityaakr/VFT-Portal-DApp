@@ -1,13 +1,9 @@
-import {
-	Account,
-	AlertContainerFactory,
-	useAlert,
-	useApi,
-} from '@gear-js/react-hooks'
+import { useAlert, useApi } from '@gear-js/react-hooks'
 import { useCallback } from 'react'
 import { SailsProgram } from './meme-ft'
 import { TransactionBuilder } from 'sails-js'
 import { useAuth } from '../hooks/use-auth'
+import { executeTransaction } from './classic-tx'
 
 export enum MessageTypes {
 	TRANSFER_TO_USERS = 'transferToUsers',
@@ -34,35 +30,6 @@ type BurnPayload = {
 type TransferPayload = {
 	to: `0x${string}`
 	value: number | string
-}
-
-const executeTransaction = async (
-	transaction: TransactionBuilder<boolean>,
-	account: Account,
-	alert: AlertContainerFactory
-) => {
-	transaction.withAccount(account.address, { signer: account.signer })
-	await transaction.calculateGas()
-
-	const { msgId, blockHash, isFinalized } = await transaction.signAndSend()
-
-	console.log(`msg included in block ${blockHash}. Message id: ${msgId}`)
-
-	try {
-		const result = await isFinalized
-
-		if (!result) {
-			alert.error('Unknown error occurred')
-		}
-
-		if (result) {
-			alert.success('Successfully')
-		}
-
-		return result
-	} catch (error) {
-		console.error('Error response: ', error)
-	}
 }
 
 export const useMessages = () => {
