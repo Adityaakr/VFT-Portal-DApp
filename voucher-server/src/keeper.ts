@@ -19,6 +19,9 @@ export type LaunchView = {
 	lock_expires_at: number | string
 	liquidity_added: boolean
 	pre_add_balances: unknown | null
+	/** The message holding the lock (contract 2026-12); not used by the keeper. */
+	lock_owner?: unknown
+	deposit_sent_at?: number | string
 }
 
 export type KeeperAction = 'graduate' | 'unwind' | 'reconcile' | 'none'
@@ -29,13 +32,14 @@ export type KeeperAction = 'graduate' | 'unwind' | 'reconcile' | 'none'
  */
 const UNWINDABLE_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara', 'AddLiquidity']
 
+/** States in which the keeper has nothing left to do. A trade in flight still needs a Reconcile. */
+const TERMINAL_STATES = ['Graduated', 'Aborted']
 /**
- * States in which the keeper has nothing left to do. `Stuck` (a deposit took wVARA but minted
- * no LP) needs an operator, not more messages. A trade in flight still needs a Reconcile.
+ * States the keeper drives forward. `Stuck` (the pair kept the pool's wVARA) is never graduated
+ * (`Graduate` refuses it); like `Failed` it is unwound once its timeout has passed. Anything else
+ * (Trading, or a state it does not know) only waits.
  */
-const TERMINAL_STATES = ['Graduated', 'Aborted', 'Stuck']
-/** States the keeper drives forward. Anything else (Trading, or a state it does not know) only waits. */
-const ACTIVE_STATES = ['Ready', 'Graduating', 'Failed']
+const ACTIVE_STATES = ['Ready', 'Graduating', 'Failed', 'Stuck']
 
 /**
  * Panics that mean another message holds the launch right now (a graduation lock, a trade or a
@@ -43,9 +47,28 @@ const ACTIVE_STATES = ['Ready', 'Graduating', 'Failed']
  * cause them, so they never slow it down.
  */
 const CONTENTION_PANICS = ['GraduationInProgress', 'TradeInProgress', 'ReconcileInProgress']
+/**
+ * Another launch holds the program-wide wVARA lock or has a deposit outstanding (for up to
+ * ~3 000 blocks). Nobody is racing this launch: retry on the next pass, no backoff, no tip rise.
+ */
+const WAIT_PANICS = ['WvaraBusy']
+/** `CallError::LockLost`: our message's lock expired and another call took over (a race). */
+const LOCK_LOST = 'the lock expired and another call took over'
+/** `CallError::Retry`: nothing landed and nothing changed; the step simply runs again. */
+const NOTHING_LANDED = 'nothing landed; run the step again'
 
 export function isContention(message: string): boolean {
 	return CONTENTION_PANICS.some((p) => message.includes(p))
+}
+
+export function isWait(message: string): boolean {
+	return WAIT_PANICS.some((p) => message.includes(p))
+}
+
+/** The `GraduationFailed` payload of a reply error, however sails-js cased the variant. */
+function graduationFailure(err: unknown): { step?: unknown; reason?: unknown; retryable?: unknown } | undefined {
+	const e = err as Record<string, { step?: unknown; reason?: unknown; retryable?: unknown }> | null
+	return e?.graduationFailed ?? e?.GraduationFailed
 }
 
 /**
@@ -124,20 +147,30 @@ export function decide(launch: LaunchView, head: number): KeeperAction {
 		case 'Failed': {
 			// A failure anyone can force is retried for the whole timeout; only then, and only
 			// while the pool VARA can still be pulled back, is the launch unwound.
-			const timedOut =
-				launch.failed_since !== null &&
-				head >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
 			// Once our AddLiquidity may have reached the pair, the VARA is no longer ours to pull back.
 			const unwindable =
 				UNWINDABLE_STEPS.includes(launch.step) && !launch.liquidity_added && launch.pre_add_balances === null
-			if (timedOut && unwindable) return 'unwind'
+			if (timedOut(launch, head) && unwindable) return 'unwind'
 			return launch.fail_retryable ? 'graduate' : 'none'
 		}
-		// Trading, and every state the keeper does not drive (Graduated, Aborted, Stuck, or one
-		// added later): nothing to send.
+		// The pair kept the pool: `Graduate` refuses, RivrDEX has the timeout to give the wVARA
+		// back, then the launch is unwound with whatever came back.
+		case 'Stuck':
+			return timedOut(launch, head) ? 'unwind' : 'none'
+		// Trading, and every state the keeper does not drive (Graduated, Aborted, or one added
+		// later): nothing to send.
 		default:
 			return 'none'
 	}
+}
+
+/** `graduation_timeout_blocks` have passed since the first failure. */
+function timedOut(launch: LaunchView, head: number): boolean {
+	return (
+		launch.failed_since !== null &&
+		launch.failed_since !== undefined &&
+		head >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
+	)
 }
 
 /** Nothing is left for the keeper to do, now or later (unless an event says otherwise). */
@@ -276,6 +309,8 @@ async function mapLimit<T, R>(items: T[], limit: number, f: (t: T) => Promise<R>
 
 /** The gas estimate already hit another message's lock: sending now would only panic. */
 class ContendedError extends Error {}
+/** The gas estimate found wVARA busy with another launch: wait, nothing to send yet. */
+class WaitError extends Error {}
 
 class ReplyError extends Error {
 	constructor(readonly err: unknown) {
@@ -318,6 +353,10 @@ export class Keeper {
 	/** The `failed_since` already examined per launch. */
 	private readonly seenFailure = new Map<HexString, string>()
 	private readonly unknownStates = new Set<string>()
+	/** `token:failed_since` of Stuck launches already reported. */
+	private readonly stuckSeen = new Set<string>()
+	/** When a launch's wait for wVARA was last logged. */
+	private readonly waitLogged = new Map<HexString, number>()
 	private balance?: bigint
 	/** Planck held back for messages in flight (their gas and tip), not yet seen leaving the balance. */
 	private reserved = 0n
@@ -484,7 +523,10 @@ export class Keeper {
 					)
 				}
 				// An unwind the contract keeps refusing must not park a launch that can still graduate.
-				if (action === 'unwind' && info.fail_retryable && !this.backoff.ready(`${token}:unwind`)) action = 'graduate'
+				if (action === 'unwind' && info.state === 'Failed' && info.fail_retryable && !this.backoff.ready(`${token}:unwind`)) {
+					action = 'graduate'
+				}
+				if (info.state === 'Stuck') this.reportStuck(token, info)
 				if (action === 'none' || this.inflight.has(token)) continue
 				if (!this.backoff.ready(`${token}:${action}`)) continue
 				// A paused wVARA fails every step that moves it and every unwind, and a failed step
@@ -533,6 +575,28 @@ export class Keeper {
 		return tip < this.o.maxTipPlanck ? tip : this.o.maxTipPlanck
 	}
 
+	/** A launch whose pair kept its pool: one ALERT, and when it can be unwound. */
+	private reportStuck(token: HexString, info: LaunchView) {
+		const key = `${token}:${String(info.failed_since)}`
+		if (this.stuckSeen.has(key)) return
+		this.stuckSeen.add(key)
+		const at = info.failed_since === null ? '?' : Number(info.failed_since) + Number(info.graduation_timeout_blocks)
+		this.log(
+			`[keeper] ALERT launch ${token} is Stuck: the pair kept the pool's wVARA without minting liquidity ` +
+				`(${info.fail_reason ?? '?'}). Ask RivrDEX to return it; the keeper unwinds the launch from block ${at}`
+		)
+	}
+
+	/** wVARA is busy with another launch: retry on the next pass, no backoff and no tip rise. */
+	private waiting(token: HexString, key: string, action: string, reason: string) {
+		this.backoff.contended(key)
+		const now = this.o.now()
+		const last = this.waitLogged.get(token)
+		if (last !== undefined && now - last < ALERT_EVERY_MS) return
+		this.waitLogged.set(token, now)
+		this.log(`[keeper] ${action} ${token} waits: ${reason} (another launch is using wVARA); retrying every block`)
+	}
+
 	/** Another message held the launch: no backoff, a higher tip, and an ALERT the first time. */
 	private contended(token: HexString, key: string, action: string, reason: string) {
 		this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
@@ -556,6 +620,7 @@ export class Keeper {
 			gas = await this.gasFor(tx, name, this.backoff.failures(key))
 		} catch (e) {
 			if (e instanceof ContendedError) return this.contended(token, key, action, e.message)
+			if (e instanceof WaitError) return this.waiting(token, key, action, e.message)
 			throw e
 		}
 		// Spend guards: neither is the launch's fault, so neither counts as a failure.
@@ -590,12 +655,22 @@ export class Keeper {
 		} catch (e) {
 			// Chain errors arrive as objects; log their name and docs, not "[object Object]" (P4A-09).
 			const message = describeError(e)
+			if (isWait(message)) return this.waiting(token, key, action, message)
 			if (isContention(message)) return this.contended(token, key, action, message)
-			// Our own message failed the step (it may have stamped `failed_since`).
 			if (e instanceof ReplyError) {
-				this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
-				const failed = (e.err as { graduationFailed?: { retryable?: boolean; step?: unknown; reason?: unknown } })
-					?.graduationFailed
+				const failed = graduationFailure(e.err)
+				const reason = String(failed?.reason ?? '')
+				// Our lock expired while we waited and another call took over: a race, not our failure.
+				if (reason === LOCK_LOST) return this.contended(token, key, action, reason)
+				// Nothing landed and nothing changed: run the step again next pass.
+				if (reason === NOTHING_LANDED) {
+					this.backoff.contended(key)
+					this.log(`[keeper] ${action} ${token}: ${reason}`)
+					return
+				}
+				// Our own message failed the step and may have stamped `failed_since`. A send
+				// failure (too little gas) is returned without touching the launch.
+				if (reason !== 'send failed') this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
 				if (failed && failed.retryable === false) {
 					this.alert(`stopped:${token}`, `graduation of ${token} failed at ${String(failed.step)} and cannot be retried (${String(failed.reason)}); it needs an operator`)
 				}
@@ -626,6 +701,7 @@ export class Keeper {
 		} catch (e) {
 			const message = describeError(e)
 			if (isContention(message)) throw new ContendedError(message)
+			if (isWait(message)) throw new WaitError(message)
 			return maxGas
 		}
 	}

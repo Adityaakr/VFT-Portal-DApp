@@ -7,7 +7,7 @@ import { MockLaunchpad, VARA, base, keeperFor, tok } from './keeper-mock.ts'
 test('a pass reads a bounded set of launches, and finished ones never again (M-21, P4A-08)', async () => {
 	const lp = new MockLaunchpad()
 	for (let i = 1; i <= 1000; i++) lp.add(i)
-	const done = [lp.add(2001, { state: 'Graduated' }), lp.add(2002, { state: 'Aborted' }), lp.add(2003, { state: 'Stuck' })]
+	const done = [lp.add(2001, { state: 'Graduated' }), lp.add(2002, { state: 'Aborted' }), lp.add(2003, { state: 'Graduated' })]
 	const ready = lp.add(3000, { state: 'Ready' })
 	lp.outcome = () => ({ ok: 'WrapVara' })
 	const { keeper } = keeperFor(lp)
@@ -178,17 +178,73 @@ test('a GraduationFailed event the keeper did not cause is an ALERT and resets i
 	assert.equal((await keeper.tick(1010)).length, 1, 'retried at once')
 })
 
-test('Stuck and other states the keeper does not drive get no message (contract change tolerance)', async () => {
-	assert.equal(decide({ ...base, state: 'Stuck' }, 10_000), 'none')
-	assert.equal(isTerminal({ ...base, state: 'Stuck' }), true)
+test('a Stuck launch is never graduated, gets one ALERT and is unwound after its timeout (contract 2026-12)', async () => {
+	const stuck = { ...base, state: 'Stuck', step: 'AddLiquidity', failed_since: 1000, graduation_timeout_blocks: 100, fail_retryable: true }
+	assert.equal(decide(stuck, 1099), 'none', 'RivrDEX has the timeout to give the wVARA back')
+	assert.equal(decide(stuck, 1100), 'unwind')
+	// Unlike Failed, neither the step nor pre_add_balances keeps it from being unwound.
+	assert.equal(decide({ ...stuck, liquidity_added: true, pre_add_balances: ['1', '2'] }, 1100), 'unwind')
+	assert.equal(isTerminal(stuck), false)
+	const lp = new MockLaunchpad()
+	const t = lp.add(1, stuck)
+	const { keeper, alerts } = keeperFor(lp)
+	for (let head = 1050; head < 1053; head++) assert.deepEqual(await keeper.tick(head), [])
+	assert.equal(lp.calls.length, 0, 'no Graduate: the contract refuses it')
+	assert.equal(alerts().length, 1)
+	assert.match(alerts()[0], /is Stuck: the pair kept the pool's wVARA .* unwinds the launch from block 1100/)
+	assert.deepEqual(await keeper.tick(1100), [{ token: t, action: 'unwind' }])
+	await keeper.idle()
+	// A refused unwind is retried later; it never falls back to Graduate.
+	lp.outcome = () => ({ panic: 'NotUnwindable' })
+	for (let head = 1101; head < 1110; head++) {
+		await keeper.tick(head)
+		await keeper.idle()
+	}
+	assert.ok(lp.calls.every((c) => c.fn === 'Unwind'))
+})
+
+test('states the keeper does not know get no message (contract change tolerance)', async () => {
 	assert.equal(decide({ ...base, state: 'SomethingNew' }, 10_000), 'none')
 	const lp = new MockLaunchpad()
-	lp.add(1, { state: 'Stuck' })
 	lp.add(2, { state: 'SomethingNew' })
 	const { keeper, logs } = keeperFor(lp)
 	for (let head = 1000; head < 1003; head++) assert.deepEqual(await keeper.tick(head), [])
 	assert.equal(lp.calls.length, 0)
 	assert.equal(logs.filter((l) => l.includes('"SomethingNew"')).length, 1, 'an unknown state is logged once')
+})
+
+test('WvaraBusy is a wait, not a failure: retried every block, no tip rise, no ALERT (contract 2026-12)', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Ready' })
+	// Seen at gas estimation for 20 blocks (nothing is sent), then once as a panic of a sent message.
+	lp.outcome = (_t, _fn, n) => (n <= 20 ? { estimatePanic: 'WvaraBusy' } : n === 21 ? { panic: 'WvaraBusy' } : { ok: 'WrapVara' })
+	const { keeper, alerts, logs } = keeperFor(lp, { fastRetries: 0 })
+	for (let head = 1000; head < 1022; head++) {
+		assert.equal((await keeper.tick(head)).length, 1, `block ${head}: tried again`)
+		await keeper.idle()
+	}
+	assert.equal(lp.calls.filter((c) => c.sent).length, 2, 'only the two messages that got past the estimate were sent')
+	assert.ok(lp.calls.every((c) => c.options?.tip === 10n), 'the tip never rose')
+	assert.deepEqual(alerts(), [])
+	assert.equal(logs.filter((l) => l.includes('waits: ')).length, 1, 'the wait is logged once')
+})
+
+test('a lost lock is a race (no backoff, rising tip); "nothing landed" is simply run again (contract 2026-12)', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Graduating', step: 'AddLiquidity' })
+	const failure = (reason: string) => ({ err: { graduationFailed: { step: 'AddLiquidity', reason, retryable: true } } })
+	lp.outcome = (_t, _fn, n) =>
+		n <= 5 ? failure('the lock expired and another call took over') : n <= 10 ? failure('nothing landed; run the step again') : { ok: 'BurnLp' }
+	const { keeper } = keeperFor(lp, { fastRetries: 0 })
+	for (let head = 1000; head < 1011; head++) {
+		assert.equal((await keeper.tick(head)).length, 1, `block ${head}: no backoff`)
+		await keeper.idle()
+	}
+	const tips = lp.calls.map((c) => c.options?.tip)
+	assert.deepEqual(tips.slice(0, 6), [10n, 20n, 40n, 80n, 160n, 320n], 'each lost race raises the tip')
+	assert.deepEqual(tips.slice(6, 11), [320n, 320n, 320n, 320n, 320n], '"nothing landed" leaves it')
+	const est = (lp.estimate * 3n) / 2n
+	assert.ok(lp.calls.every((c) => c.gas === est), 'neither counts as our failure: gas is not raised')
 })
 
 test('a retry does not lock KEEPER_MAX_GAS: the estimate grows with our failures instead (P4A-09)', async () => {
