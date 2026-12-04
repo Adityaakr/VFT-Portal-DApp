@@ -1,6 +1,6 @@
 import { SendCoin } from '@/components/sections/tokens/send/send'
 import { serverIndexerFetch } from '@/lib/indexer/server'
-import { HexString } from '@gear-js/api'
+import { coinByIdFrom, sendPageCoin } from '@/lib/indexer/schemas'
 import { notFound } from 'next/navigation'
 
 async function getData(id: string) {
@@ -19,32 +19,14 @@ async function getData(id: string) {
 	return serverIndexerFetch(query, { id })
 }
 
-type ITokenResponse = {
-	data: {
-		coinById: {
-			admins: HexString[]
-			decimals: number
-			id: HexString
-			initialSupply: string
-			maxSupply: string
-			name: string
-			symbol: string
-		}
-	}
-}
-
 export default async function Page(props: { params: Promise<{ id: string }> }) {
 	const params = await props.params
 
 	const { id } = params
 
-	const data = (await getData(id)) as ITokenResponse
+	const coinById = coinByIdFrom(sendPageCoin, await getData(id))
 
-	if (!data || !data.data.coinById) return notFound()
-
-	const {
-		data: { coinById },
-	} = data
+	if (!coinById) return notFound()
 
 	return (
 		<div className="container">

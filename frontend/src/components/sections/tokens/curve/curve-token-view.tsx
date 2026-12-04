@@ -29,7 +29,8 @@ import {
 	useRaiseTarget,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
-import { NAME_MAX, SYMBOL_MAX, cleanLabel, cleanText, getSafeSocialUrl, linkLabel, type SocialPlatform } from '@/lib/sanitize'
+import { getSafeSocialUrl, linkLabel, type SocialPlatform } from '@/lib/sanitize'
+import { curveMeta } from '@/lib/curve/meta'
 import { cn, copyToClipboard, prettyWord } from '@/lib/utils'
 import { StatusBadge } from './curve-progress'
 import { PriceChart } from './price-chart'
@@ -628,23 +629,15 @@ type CenterTab = 'holders' | 'trades' | 'about'
 
 /** pump.fun-style terminal for a curve token: trades feed, chart and tabs, and the trading rail. */
 export function CurveTokenView({ token, meta: rawMeta }: { token: HexString; meta: CurveTokenMeta }) {
-	// Name, symbol and description are written by the token's creator: strip control and
-	// bidi-override characters once, here, before anything below renders them.
-	const meta = useMemo<CurveTokenMeta>(
-		() => ({
-			...rawMeta,
-			name: cleanLabel(rawMeta.name, NAME_MAX * 2),
-			symbol: cleanLabel(rawMeta.symbol, SYMBOL_MAX),
-			description: cleanText(rawMeta.description),
-		}),
-		[rawMeta]
-	)
+	const { data: launch, isLoading } = useLaunchInfo(token)
+	// Name, symbol and description are written by the token's creator: cleaned once, here, before
+	// anything below renders them; name and symbol are the launch's own on-chain values.
+	const meta = useMemo<CurveTokenMeta>(() => curveMeta(rawMeta, launch), [rawMeta, launch])
 	const { data: cfg } = useRaiseTarget()
 	// Token base units per whole token, from the on-chain config once it has loaded.
 	const unit = BigInt(10) ** BigInt(cfg?.decimals ?? CURVE.TOKEN_DECIMALS)
 	const { walletAccount } = useAuth()
 	const me = walletAccount?.decodedAddress as string | undefined
-	const { data: launch, isLoading } = useLaunchInfo(token)
 	const { data: market } = useTokenMarket(token)
 	const { data: creatorHeld } = useVftBalance(token, launch ? (launch.creator as HexString) : undefined)
 	const [tab, setTab] = useState<CenterTab>('holders')

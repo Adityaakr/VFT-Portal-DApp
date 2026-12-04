@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { HexString } from '@gear-js/api'
 
 import { CURVE } from '@/lib/consts'
-import type { CurveStatus } from './indexer-status'
+import { board, tokenMarket, type BoardRow, type BoardTrade, type HolderRow, type TokenTrade } from '@/lib/indexer/schemas'
 import { gql } from '@/components/sections/tokens/curve/curve-tables'
 
 /**
@@ -62,51 +62,6 @@ export const age = (iso: string) => {
 }
 
 // ---------------------------------------------------------------- board
-
-export type BoardRow = {
-	id: string
-	creator: string
-	/** The board asks for TRADING, STUCK, READY, GRADUATING and GRADUATED only; see indexer-status.ts. */
-	status: CurveStatus
-	v0: string
-	t0: string
-	curveSupply: string
-	priceE18: string
-	progressBps: number
-	tradeCount: number
-	volumeVara: string
-	createdAt: string
-	updatedAt: string
-	graduatedAt: string | null
-	pair: string | null
-	poolVara: string | null
-	coin: {
-		name: string
-		symbol: string
-		image: string | null
-		description: string
-		holders: number
-		website: string | null
-		twitter: string | null
-		telegram: string | null
-		discord: string | null
-	}
-	spark: { close: string }[]
-	before: { priceAfterE18: string }[]
-	ath: { high: string }[]
-	/** This launch's hourly candles of the last 24 hours: its own volume and trade count. */
-	day: { volumeVara: string; trades: number }[]
-}
-
-export type BoardTrade = {
-	id: string
-	side: 'BUY' | 'SELL'
-	trader: string
-	vara: string
-	tokens: string
-	timestamp: string
-	launch: { id: string; coin: { symbol: string; image: string | null } }
-}
 
 /** A board row with derived market numbers. */
 export type BoardToken = BoardRow & {
@@ -190,7 +145,7 @@ export function useBoard() {
 		queryFn: async () => {
 			const now = Date.now()
 			const t24 = new Date(now - DAY_MS).toISOString()
-			const data = await gql<{ curveLaunches: BoardRow[]; recent: BoardTrade[] }>(BOARD_QUERY, { t24, h24: dayBucketsFrom(now) })
+			const data = await gql(BOARD_QUERY, { t24, h24: dayBucketsFrom(now) }, board)
 			return { tokens: deriveBoard(data.curveLaunches, now), recent: data.recent }
 		},
 	})
@@ -198,34 +153,7 @@ export function useBoard() {
 
 // ---------------------------------------------------------------- token page
 
-export type TokenTrade = {
-	seq: number
-	side: 'BUY' | 'SELL'
-	trader: string
-	vara: string
-	tokens: string
-	priceAfterE18: string
-	timestamp: string
-}
-
-export type HolderRow = { address: string; balance: string }
-
-type TokenMarketData = {
-	curveLaunchById: {
-		createdAt: string
-		v0: string
-		t0: string
-		curveSupply: string
-		priceE18: string
-		volumeVara: string
-		tradeCount: number
-		ath: { high: string }[]
-		before: { priceAfterE18: string }[]
-	} | null
-	coinById: { holders: number; excludedHolders: string[] } | null
-	curveTrades: TokenTrade[]
-	accountBalances: HolderRow[]
-}
+export type { BoardRow, BoardTrade, HolderRow, TokenTrade }
 
 const TOKEN_QUERY = `query TokenMarket($token: String!, $t24: DateTime!) {
   curveLaunchById(id: $token) {
@@ -300,7 +228,7 @@ export function useTokenMarket(token: HexString) {
 		refetchIntervalInBackground: false,
 		queryFn: async () => {
 			const t24 = new Date(Date.now() - DAY_MS).toISOString()
-			const d = await gql<TokenMarketData>(TOKEN_QUERY, { token, t24 })
+			const d = await gql(TOKEN_QUERY, { token, t24 }, tokenMarket)
 			const l = d.curveLaunchById
 			const launchPriceE18 = l ? initialPriceE18(l.v0, l.t0) : BigInt(0)
 			const athE18 = l?.ath[0] && BigInt(l.ath[0].high) > BigInt(l.priceE18) ? l.ath[0].high : l?.priceE18

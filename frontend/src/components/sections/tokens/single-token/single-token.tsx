@@ -43,7 +43,7 @@ export interface IToken {
 	burned: string
 	minted: string
 	circulatingSupply: string
-	holders: string
+	holders: number
 	telegram?: string
 	twitter?: string
 	website?: string

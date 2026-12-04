@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { HexString } from '@gear-js/api'
 import { EXPLORER } from '@/lib/consts'
 import { useAuth } from './use-auth'
+import { coinByIdFrom, tokenPageCoin } from '@/lib/indexer/schemas'
 import { IToken } from '@/components/sections/tokens/single-token/single-token'
 
 export interface Token {
@@ -74,7 +75,7 @@ export const useFetchToken = (id: string, trigger?: boolean) => {
 		const getTokenData = async () => {
 			const data = await fetchToken()
 
-			setToken(data.data.coinById)
+			setToken(coinByIdFrom(tokenPageCoin, data) ?? undefined)
 		}
 
 		getTokenData()

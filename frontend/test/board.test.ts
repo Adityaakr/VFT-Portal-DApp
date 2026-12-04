@@ -7,7 +7,7 @@ const VARA = '1000000000000'
 const now = Date.parse('2026-12-04T12:30:00Z')
 
 const row = (id: string, day: BoardRow['day']): BoardRow => ({
-	id,
+	id: `0x${id}`,
 	creator: '0x',
 	status: 'TRADING',
 	v0: '1000',

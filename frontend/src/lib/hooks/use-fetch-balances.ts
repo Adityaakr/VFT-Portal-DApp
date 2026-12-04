@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
 import { EXPLORER } from '@/lib/consts'
 import { useAuth } from './use-auth'
+import { walletBalances } from '@/lib/indexer/schemas'
 
 const endpoint = EXPLORER.BACK
 
 export type Balances = {
-	id: `0x${string}`
 	address: string
 	balance: string
 	coin: {
@@ -37,7 +37,9 @@ async function fetchPage(where: Record<string, unknown>, limit: number, offset: 
 		cache: 'no-store',
 	})
 	const { data } = await response.json()
-	return data?.accountBalances ?? []
+	const parsed = walletBalances.safeParse(data)
+	if (!parsed.success) throw new Error('The explorer sent balances in an unexpected shape')
+	return parsed.data.accountBalances
 }
 
 /**

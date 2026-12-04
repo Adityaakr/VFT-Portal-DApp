@@ -20,11 +20,11 @@ import { CURVE } from '@/lib/consts'
 import { compact, formatPrice, initialPriceE18, mcapFromE18, priceFromE18 } from '@/lib/curve/market'
 import { cn } from '@/lib/utils'
 import { gql } from './curve-tables'
+import { candles as candleSchema } from '@/lib/indexer/schemas'
 import { Tabs } from './ui'
 
 type Interval = '60' | '300' | '3600' | '86400'
 type Mode = 'mcap' | 'price'
-type Candle = { bucketStart: string; open: string; high: string; low: string; close: string; volumeVara: string }
 type Bar = { time: UTCTimestamp; open: number; high: number; low: number; close: number }
 
 const CANDLES_QUERY = `query Candles($token: String!, $interval: Int!) {
@@ -67,7 +67,7 @@ export function PriceChart({ token, className }: { token: HexString; className?:
 		queryKey: ['curve-candles', token, interval],
 		refetchInterval: CURVE.QUOTE_POLL_MS * 2,
 		refetchIntervalInBackground: false,
-		queryFn: () => gql<{ curveLaunchById: { v0: string; t0: string } | null; curveCandles: Candle[] }>(CANDLES_QUERY, { token, interval: Number(interval) }),
+		queryFn: () => gql(CANDLES_QUERY, { token, interval: Number(interval) }, candleSchema),
 	})
 
 	useEffect(() => {

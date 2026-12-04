@@ -2,6 +2,7 @@ import { CURVE_ENABLED, EXPLORER } from '@/lib/consts'
 import { HexString } from '@gear-js/api'
 import { useEffect, useState } from 'react'
 import { useAuth } from './use-auth'
+import { myCoins } from '@/lib/indexer/schemas'
 
 const endpoint = EXPLORER.BACK
 
@@ -112,8 +113,11 @@ export const useFetchMyCoins = (limit = 20, offset = 0, searchQuery = '') => {
 						variables: { where, limit: Math.min(Math.max(limit, 1), MAX_PAGE_SIZE), offset: Math.max(offset, 0) },
 					}),
 				})
-				const { data }: FetchCoinsResponse = await response.json()
+				const json = (await response.json()) as { data?: unknown }
 				if (cancelled) return
+				const parsed = myCoins.safeParse(json.data)
+				if (!parsed.success) throw new Error('The explorer sent the wallet’s coins in an unexpected shape')
+				const data = parsed.data
 
 				setTotalCoins(data.accountBalancesConnection.totalCount)
 				setTokenData(

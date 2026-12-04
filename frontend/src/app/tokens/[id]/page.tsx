@@ -1,10 +1,8 @@
-import {
-	Token,
-	type IToken,
-} from '@/components/sections/tokens/single-token/single-token'
+import { Token } from '@/components/sections/tokens/single-token/single-token'
 import { notFound } from 'next/navigation'
 import { CURVE_ENABLED } from '@/lib/consts'
 import { serverIndexerFetch } from '@/lib/indexer/server'
+import { coinByIdFrom, tokenPageCoin } from '@/lib/indexer/schemas'
 import { ChainToken } from '@/components/sections/tokens/curve/chain-token'
 import { isValidHexString } from '@/lib/utils'
 
@@ -36,12 +34,6 @@ async function getData(id: string) {
 	return serverIndexerFetch(query, { id })
 }
 
-type ITokenResponse = {
-	data: {
-		coinById: IToken
-	}
-}
-
 export default async function Page(props: { params: Promise<{ id: string }> }) {
 	const params = await props.params
 
@@ -49,9 +41,11 @@ export default async function Page(props: { params: Promise<{ id: string }> }) {
 
 	const curveEnabled = CURVE_ENABLED
 	// Without the launchpad, behave exactly as before (indexer errors surface to the error page).
-	const data = (curveEnabled ? await getData(id).catch(() => null) : await getData(id)) as ITokenResponse | null
+	const json = curveEnabled ? await getData(id).catch(() => null) : await getData(id)
+	// A missing or malformed record (audit P4C-11) is treated alike: curve tokens fall back to the chain.
+	const coinById = coinByIdFrom(tokenPageCoin, json)
 
-	if (!data || !data.data.coinById) {
+	if (!coinById) {
 		// Curve tokens exist on chain before the indexer has seen them.
 		if (curveEnabled && /^0x[0-9a-fA-F]{64}$/.test(id) && isValidHexString(id)) {
 			return (
@@ -62,10 +56,6 @@ export default async function Page(props: { params: Promise<{ id: string }> }) {
 		}
 		return notFound()
 	}
-
-	const {
-		data: { coinById },
-	} = data
 
 	return (
 		<div className="container xl:max-w-[1440px]">

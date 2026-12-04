@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { HexString } from '@gear-js/api'
 import { CURVE_ENABLED, EXPLORER } from '@/lib/consts'
+import { coinList } from '@/lib/indexer/schemas'
 
 const endpoint = EXPLORER.BACK
 
@@ -15,7 +16,7 @@ export interface Token {
 	initialSupply: string
 	maxSupply: string
 	admins: HexString[]
-	holders: string
+	holders: number
 	circulatingSupply: string
 	kind?: 'CLASSIC' | 'CURVE'
 	curveLaunch?: { status: string; progressBps: number } | null
@@ -84,9 +85,11 @@ export const useFetchCoins = (limit = 20, offset = 0, searchQuery = '', filter: 
 					body,
 				})
 				const { data } = await response.json()
+				const parsed = coinList.safeParse(data)
+				if (!parsed.success) throw new Error('The explorer sent the coin list in an unexpected shape')
 
-				setTotalCoins(data.coinsConnection.totalCount)
-				setTokenData(data.coins)
+				setTotalCoins(parsed.data.coinsConnection.totalCount)
+				setTokenData(parsed.data.coins)
 			} catch (error) {
 				console.error('Failed to fetch coins:', error)
 			}
