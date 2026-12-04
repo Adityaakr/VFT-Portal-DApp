@@ -100,18 +100,19 @@ Invariants that must always hold:
 # with --manifest-path, or the wasm link fails with undefined gr_* symbols.
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
-cargo test --release                    # expect 92 tests, 0 failed
+cargo test --release                    # expect 116 tests, 0 failed
 # Same suite against the code that runs on Vara mainnet (RivrDEX factory and pair, wVARA).
 # Read-only fetch, no key: writes tests-wasm/mainnet_*.wasm after checking the code ids.
 pnpm -C ../../devnet install && pnpm -C ../../devnet fetch:mainnet-wasm
 TOKENATOR_MAINNET_WASM=1 cargo test --release   # expect the same count, 0 failed
 cargo clippy --release --all-targets    # expect no warnings
-./scripts/wasm-hashes.sh --check        # needs binaryen 132 (wasm-opt); wasm matches wasm-hashes.txt
+./scripts/wasm-hashes.sh --check        # needs binaryen 132, python3, rsync; builds in /tmp/tokenator-wasm-build;
+                                        # the wasm lands in target/deploy/ and matches wasm-hashes.txt
 
-cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 69 pass
-cd ../indexer && npm ci && npm test                                      # 66 pass
+cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 101 pass
+cd ../indexer && npm ci && npm test                                      # 95 pass
 cd ../pinata-proxy && npm ci && npm run build && npm test                # 64 pass
-cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 110 pass
+cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 163 pass
 ```
 
 In `frontend`, `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
@@ -127,6 +128,8 @@ Needs the `gear` node binary 2.1.1 (the mainnet runtime; the 2026-12-04 run used
 cd contracts/launchpad && cargo build --release --locked
 mkdir -p ../../devnet/wasm
 cp target/wasm32-gear/release/{launchpad,tokenator_vft}.opt.wasm ../../devnet/wasm/
+# (a mainnet or staging deploy takes target/deploy/ from wasm-hashes.sh or a release instead:
+#  the bytes depend on the build path, see docs/OPERATIONS.md §11)
 cp tests-wasm/*.opt.wasm ../../devnet/wasm/
 
 # 2. Start a throwaway chain (own terminal). State is lost when it stops.

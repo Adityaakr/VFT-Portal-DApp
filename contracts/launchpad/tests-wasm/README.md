@@ -2,6 +2,11 @@ Third-party wasm used by the launchpad gtests (not committed; rebuild with `scri
 - rivr_factory.opt.wasm / rivr_pair.opt.wasm: gear-foundation/vara-amm commit 262a01ae3f91edfda54706e10b9ab6bd3a42f917 (awesome-sails pinned to 1ec79913e969b75d016c63c4d78d8eb913eb13b9), Rust 1.91.0. These are built from public source, not read from mainnet (audit 2026-12-03, M-14).
 - wvara.opt.wasm: gear-tech/awesome-sails commit 1ec79913e969b75d016c63c4d78d8eb913eb13b9 `tests/awesome-sails-test/app` (Vft + VftNativeExchange + VftMetadata), Rust 1.91.0. A test stand-in: mainnet wVARA is the bridge token (audit 2026-12-03, P3-09, H-04).
 
+Each program is built from a copy of its own repository's committed `Cargo.lock` with `--locked` (no `sed`
+edit; audit L0-02), except that the wVARA stand-in uses sails-rs 0.10.4: with 0.10.2 a burn does not pay its
+VARA back. The bytes also depend on the absolute vendor directory, so two machines can build different
+bytes from the same commits.
+
 The code that runs on Vara mainnet (not committed either; `pnpm fetch:mainnet-wasm` in `devnet/` reads it
 from chain storage, read-only, and checks each blob hashes to its code id):
 

@@ -182,8 +182,9 @@ launch fee plus the existential deposit, otherwise the answer is 402 `LAUNCH_FEE
 
 ### Contracts — staging launchpad
 
-Build the deployable wasm with `cargo build --release --locked` and binaryen 132:
-`contracts/launchpad/scripts/wasm-hashes.sh --check` does that build and compares
+Build the deployable wasm with `contracts/launchpad/scripts/wasm-hashes.sh --check` (rustc 1.91.0,
+binaryen 132; it builds `--locked` in the fixed path `/tmp/tokenator-wasm-build`, because the
+bytes depend on the build path, and leaves the wasm in `contracts/launchpad/target/deploy/`). It compares
 `launchpad.opt.wasm`, `tokenator_vft.opt.wasm`, `classic_factory.opt.wasm` and the `Cargo.lock`
 hash with `contracts/launchpad/wasm-hashes.txt`. Deploy with `devnet/src/deploy-mainnet.ts` (see
 `docs/audit/runbook.md`): it checks the wasm against `wasm-hashes.txt`, uploads
@@ -228,7 +229,7 @@ Indexer must be live before the frontend is pointed at it; the frontend reads th
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh     # once: RivrDEX and wVARA wasm for the tests (pinned commits)
 cargo test --release
-./scripts/wasm-hashes.sh --check   # cargo build --release --locked, binaryen 132
+./scripts/wasm-hashes.sh --check   # --locked build in /tmp/tokenator-wasm-build, binaryen 132; wasm in target/deploy/
 
 # Indexer
 cd indexer

@@ -193,18 +193,69 @@ and not production hosts or programs. Production sets `NEXT_PUBLIC_DEPLOY_ENV=pr
     `contracts/`, which CODEOWNERS enforces by requiring a code owner who is not the author).
   - **Require review from Code Owners**, and dismiss stale approvals when new commits are pushed.
   - **Require signed commits.**
-  - Require status checks to pass: the wasm hash check (`.github/workflows`) and the package
-    tests. Require branches to be up to date before merging.
+  - Require status checks to pass: `rebuild and check wasm-hashes.txt` (workflow
+    `contracts-wasm`; it reports "skipped" on pull requests that touch neither `contracts/` nor
+    the workflows, which branch protection accepts). Require branches to be up to date before
+    merging.
   - Require linear history; block force pushes and deletions; do not allow bypassing, including
     for administrators.
-- A contract change merges only with its gtest and a regenerated `wasm-hashes.txt`. The CI
-  rebuilds the wasm on a clean runner and fails on any difference (M-13).
+- A contract change merges only with its gtest and a regenerated `wasm-hashes.txt`
+  (`contracts/launchpad/scripts/wasm-hashes.sh`). The CI rebuilds the wasm on a clean runner and
+  fails on any difference (M-13).
 
 ## 10. Before a mainnet deployment
 
 - Run the fast checks in `AGENTS.md`, including `scripts/wasm-hashes.sh --check`.
-- Run the gtests against the mainnet RivrDEX and wVARA binaries (M-14, `AGENTS.md`).
+- Run the gtests against the mainnet RivrDEX and wVARA binaries: `pnpm fetch:mainnet-wasm` in
+  `devnet`, then `TOKENATOR_MAINNET_WASM=1 cargo test --release` (M-14, `AGENTS.md`).
+- Deploy only a release's wasm assets or `contracts/launchpad/target/deploy/` (§11).
 - Run the full local run on a Gear 2.1.1 dev node (the mainnet runtime): `deploy:local`, `smoke`,
   `gasless` with the keeper (M-15).
 - Rehearse the multisig handover (§2, §3) on the dev node.
 - Get the owners' go-ahead. The deployment itself is theirs to order.
+
+## 11. Releases and verifying the deployed code (M-13)
+
+**What a release publishes.** Pushing a tag `vX.Y.Z` runs `.github/workflows/release.yml`. It
+rebuilds the deployable wasm on a clean `ubuntu-24.04` runner with
+`contracts/launchpad/scripts/wasm-hashes.sh --check`, which fails, and publishes nothing, unless
+the bytes equal the committed `contracts/launchpad/wasm-hashes.txt`. It then attaches to the
+GitHub release:
+
+- `launchpad.opt.wasm`, `tokenator_vft.opt.wasm`, `classic_factory.opt.wasm`;
+- `wasm-hashes.txt`: the sha256 of each wasm, its Vara code id (blake2b-256) and the sha256 of
+  `contracts/launchpad/Cargo.lock`;
+- `Cargo.lock.sha256`: the lockfile hash on its own.
+
+An asset already attached to a release is never replaced.
+
+**Cutting a release.**
+
+1. On the release commit, run `contracts/launchpad/scripts/wasm-hashes.sh`. It needs the rustc
+   of `rust-toolchain.toml` with `wasm32v1-none`, binaryen 132, python3 and rsync, and it builds
+   in `/tmp/tokenator-wasm-build` (a fixed path: the bytes depend on the build path). Commit
+   `wasm-hashes.txt` with the contract change.
+2. Wait for the `rebuild and check wasm-hashes.txt` check to pass on that commit.
+3. Tag with a signed tag and push it: `git tag -s vX.Y.Z`, then push the tag.
+
+Deploy only the release assets or `contracts/launchpad/target/deploy/` (the script's output).
+`deploy-mainnet.ts` refuses any other bytes. A plain `cargo build` in the checkout gives working
+wasm with other bytes, because the build path is part of them.
+
+**The first CI run.** The committed hashes were made on macOS arm64. Whether a Linux runner gives
+the same bytes is not yet known. If the first run disagrees, its artifact holds the Linux
+hashes; the owners then choose the canonical build host and commit its hashes.
+
+**Verifying a program on chain.** On Vara, a program's code id is the blake2b-256 of its wasm.
+
+1. Read the code id from the chain, read-only: with `@gear-js/api`,
+   `await api.program.codeHash(programId)`. For tokens, use the launchpad config's
+   `vft_code_id` (curve tokens) or the Classic factory's `MemeCodeId()` (Classic tokens).
+2. Compare it with the `# code id` line of the release's `wasm-hashes.txt`. To hash an asset
+   yourself: `b2sum -l 256 launchpad.opt.wasm` (GNU coreutils), or
+   `python3 -c 'import hashlib,sys;print(hashlib.blake2b(open(sys.argv[1],"rb").read(),digest_size=32).hexdigest())' launchpad.opt.wasm`.
+   Then check the assets' sha256 against `wasm-hashes.txt` (`sha256sum -c`).
+3. To check that the assets come from the source: check out the tag, install the rustc of
+   `contracts/launchpad/rust-toolchain.toml` (with `rustup target add wasm32v1-none`) and
+   binaryen 132, and run `contracts/launchpad/scripts/wasm-hashes.sh --check`. It must report
+   that the hashes match. Its `Cargo.lock` line is the lockfile hash the release published.
