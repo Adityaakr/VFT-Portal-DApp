@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 VARA_AMM_REV=262a01ae3f91edfda54706e10b9ab6bd3a42f917
-AWESOME_SAILS_REV=1ec7991
+AWESOME_SAILS_REV=1ec79913e969b75d016c63c4d78d8eb913eb13b9 # full hash: a short one is not a pin (audit 2026-12-03, L0-04)
 TOOLCHAIN=1.91.0
 vendor="${VENDOR_DIR:-../../vendor}"
 mkdir -p "$vendor" tests-wasm
