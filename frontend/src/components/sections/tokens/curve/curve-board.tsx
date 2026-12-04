@@ -5,7 +5,7 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import Ticker from 'framer-motion-ticker'
 
-import { age, compact, formatPrice, planckToVara, useBoard, type BoardToken, type BoardTrade } from '@/lib/curve/market'
+import { age, compact, formatPrice, planckToVara, trendScore, useBoard, type BoardToken, type BoardTrade } from '@/lib/curve/market'
 import { cn, prettyWord } from '@/lib/utils'
 import { NAME_MAX, SYMBOL_MAX, cleanLabel, shortAddress } from '@/lib/sanitize'
 import { AddressAvatar, Delta, LiveDot, Panel, Sparkline, Tabs, TokenAvatar } from './ui'
@@ -25,12 +25,6 @@ function Addr({ id, className }: { id: string; className?: string }) {
 	return <span className={cn('shrink-0 text-[10px] font-normal tabular-nums opacity-60', className)}>{shortAddress(id)}</span>
 }
 
-/** Activity score for "trending": 24h trades and volume, decayed by idle time. */
-const trendScore = (t: BoardToken) => {
-	const idleMin = (Date.now() - Date.parse(t.updatedAt)) / 60_000
-	return (t.trades24h * 2 + t.vol24h / 10) / (1 + idleMin / 60)
-}
-
 function sortTokens(tokens: BoardToken[], sort: Sort) {
 	const by = (f: (t: BoardToken) => number) => (a: BoardToken, b: BoardToken) => f(b) - f(a)
 	switch (sort) {
@@ -43,7 +37,7 @@ function sortTokens(tokens: BoardToken[], sort: Sort) {
 		case 'graduated':
 			return tokens.filter(isGraduated).sort(by((t) => Date.parse(t.graduatedAt ?? t.updatedAt)))
 		default:
-			return tokens.filter((t) => !isGraduated(t)).sort(by(trendScore))
+			return tokens.filter((t) => !isGraduated(t)).sort(by((t) => trendScore(t)))
 	}
 }
 

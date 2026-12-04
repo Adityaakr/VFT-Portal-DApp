@@ -92,6 +92,8 @@ export type BoardRow = {
 	spark: { close: string }[]
 	before: { priceAfterE18: string }[]
 	ath: { high: string }[]
+	/** This launch's hourly candles of the last 24 hours: its own volume and trade count. */
+	day: { volumeVara: string; trades: number }[]
 }
 
 export type BoardTrade = {
@@ -115,29 +117,40 @@ export type BoardToken = BoardRow & {
 	isNew: boolean
 }
 
-const BOARD_QUERY = `query Board($t24: DateTime!) {
+/** The board refreshes every 30 s: it is an overview, and each refresh costs the indexer 100 launches. */
+export const BOARD_POLL_MS = 30_000
+/** Newest trades of all tokens, for the ticker and the live feed only (never for any token's stats). */
+export const RECENT_TRADES = 30
+
+/**
+ * 24h volume and trade counts come from each launch's own hourly candles (audit P4C-10, P5-10):
+ * they used to be counted from the newest 5,000 trades of all tokens, so one wallet self-trading
+ * past that number zeroed every other token's 24h figures.
+ */
+const BOARD_QUERY = `query Board($t24: DateTime!, $h24: DateTime!) {
   curveLaunches(where: { status_in: [TRADING, STUCK, READY, GRADUATING, GRADUATED] }, orderBy: updatedAt_DESC, limit: 100) {
     id creator status v0 t0 curveSupply priceE18 progressBps tradeCount volumeVara createdAt updatedAt graduatedAt pair poolVara
     coin { name symbol image description holders website twitter telegram discord }
     spark: candles(where: { interval_eq: 300 }, orderBy: bucketStart_DESC, limit: 96) { close }
     before: trades(where: { timestamp_lt: $t24 }, orderBy: seq_DESC, limit: 1) { priceAfterE18 }
     ath: candles(where: { interval_eq: 3600 }, orderBy: high_DESC, limit: 1) { high }
+    day: candles(where: { interval_eq: 3600, bucketStart_gte: $h24 }, orderBy: bucketStart_DESC, limit: 24) { volumeVara trades }
   }
-  recent: curveTrades(where: { timestamp_gte: $t24 }, orderBy: timestamp_DESC, limit: 5000) {
+  recent: curveTrades(orderBy: timestamp_DESC, limit: ${RECENT_TRADES}) {
     id side trader vara tokens timestamp
     launch { id coin { symbol image } }
   }
 }`
 
-export function deriveBoard(rows: BoardRow[], recent: BoardTrade[], now = Date.now()): BoardToken[] {
-	const vol = new Map<string, { vara: number; n: number }>()
-	for (const t of recent) {
-		const v = vol.get(t.launch.id) ?? { vara: 0, n: 0 }
-		v.vara += planckToVara(t.vara)
-		v.n += 1
-		vol.set(t.launch.id, v)
-	}
+/** Start of the hourly bucket 23 hours before `now`: 24 hourly candles cover the last day. */
+export const dayBucketsFrom = (now: number) => new Date(Math.floor(now / 3_600_000) * 3_600_000 - 23 * 3_600_000).toISOString()
+
+export function deriveBoard(rows: BoardRow[], now = Date.now()): BoardToken[] {
 	return rows.map((r) => {
+		const day = (r.day ?? []).reduce(
+			(acc, c) => ({ vara: acc.vara + planckToVara(c.volumeVara), n: acc.n + Number(c.trades) }),
+			{ vara: 0, n: 0 }
+		)
 		// 24h baseline: the last trade price before the window, or the launch price for younger tokens.
 		const base = r.before[0]?.priceAfterE18 ?? initialPriceE18(r.v0, r.t0)
 		const athE18 = r.ath[0] ? (BigInt(r.ath[0].high) > BigInt(r.priceE18) ? r.ath[0].high : r.priceE18) : r.priceE18
@@ -147,8 +160,8 @@ export function deriveBoard(rows: BoardRow[], recent: BoardTrade[], now = Date.n
 			...r,
 			mcap: mcapFromE18(r.priceE18),
 			change24h: pctChange(base, r.priceE18),
-			vol24h: vol.get(r.id)?.vara ?? 0,
-			trades24h: vol.get(r.id)?.n ?? 0,
+			vol24h: day.vara,
+			trades24h: day.n,
 			athMcap: mcapFromE18(athE18),
 			// Under 96 five-minute candles the series starts at the launch price, so a young token still has a shape.
 			sparkline: r.spark.length < 96 ? spark.concat(closes) : closes,
@@ -157,15 +170,26 @@ export function deriveBoard(rows: BoardRow[], recent: BoardTrade[], now = Date.n
 	})
 }
 
+/**
+ * "Trending": the token's own 24h volume in VARA, decayed by idle time. Trade counts no longer
+ * score (one minimum-size self-trade used to add ~2.1 points); volume costs the trading fee to
+ * inflate, so wash trading pays in proportion to its effect (audit P4C-10, P5-10).
+ */
+export const trendScore = (t: Pick<BoardToken, 'vol24h' | 'updatedAt'>, now = Date.now()) => {
+	const idleHours = Math.max(0, now - Date.parse(t.updatedAt)) / 3_600_000
+	return t.vol24h / (1 + idleHours)
+}
+
 export function useBoard() {
 	return useQuery({
 		queryKey: ['curve-board-v2'],
-		refetchInterval: CURVE.QUOTE_POLL_MS * 2,
+		refetchInterval: BOARD_POLL_MS,
 		refetchIntervalInBackground: false,
 		queryFn: async () => {
-			const t24 = new Date(Date.now() - DAY_MS).toISOString()
-			const data = await gql<{ curveLaunches: BoardRow[]; recent: BoardTrade[] }>(BOARD_QUERY, { t24 })
-			return { tokens: deriveBoard(data.curveLaunches, data.recent), recent: data.recent }
+			const now = Date.now()
+			const t24 = new Date(now - DAY_MS).toISOString()
+			const data = await gql<{ curveLaunches: BoardRow[]; recent: BoardTrade[] }>(BOARD_QUERY, { t24, h24: dayBucketsFrom(now) })
+			return { tokens: deriveBoard(data.curveLaunches, now), recent: data.recent }
 		},
 	})
 }
