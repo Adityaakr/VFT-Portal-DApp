@@ -16,6 +16,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY --from=build /app/dist ./dist
 USER node
 
-# TRUST_PROXY_HOPS must be provided at run time (see .env.example); the service refuses to start
-# in production without it.
+# TRUST_PROXY_HOPS and TURNSTILE_SECRET must be provided at run time (see .env.example); the
+# service refuses to start in production without them (ALLOW_UPLOADS_WITHOUT_TURNSTILE=true is the
+# explicit opt-out for Turnstile).
 CMD [ "node", "dist/main.js" ]
