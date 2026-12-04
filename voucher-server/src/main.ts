@@ -20,8 +20,9 @@ import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.t
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const READ_MS = 20_000
 /** Blocks added to a voucher's recorded expiry, so a revoke is never sent a block early. */
-const EXPIRY_MARGIN_BLOCKS = 20
-const SWEEP_MS = 10 * 60_000
+const EXPIRY_MARGIN_BLOCKS = 2
+/** Vouchers live minutes, so expired ones are looked for every minute and revoked at once. */
+const SWEEP_MS = 60_000
 
 async function main() {
 	const cfg = loadConfig(process.env)
@@ -187,6 +188,11 @@ async function main() {
 	server.headersTimeout = 10_000
 	server.requestTimeout = 15_000
 	server.keepAliveTimeout = 5_000
+
+	// A voucher has done its job once its wallet launched: note it so it is revoked first.
+	sails.services.Launchpad.events.Launched.subscribe((e: { creator: string }) => issuerService.onLaunched(e.creator)).catch(
+		(e: unknown) => console.error(`[voucher] cannot watch Launched events: ${describeError(e)}`)
+	)
 
 	server.listen(cfg.port, () => console.log(`[voucher] listening on :${cfg.port} for launchpad ${cfg.launchpad}`))
 	setInterval(() => {

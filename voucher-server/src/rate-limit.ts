@@ -193,14 +193,19 @@ export function clientIp(
 	return ip && isIP(ip) ? ip : undefined
 }
 
-/** Rate-limit key for an IP: the address itself for IPv4, the /64 for IPv6 (one subscriber). */
+/**
+ * Rate-limit key for an IP: the address itself for IPv4, the /56 for IPv6. Providers hand a
+ * subscriber a /56 (or a /48), so bucketing by /64 gave one client up to 256 buckets (M-20).
+ */
 export function ipBucket(ip: string): string {
 	const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)
 	if (mapped) return mapped[1]
 	if (isIP(ip) !== 6) return ip
 	const [head, tail] = ip.split('::').map((part) => (part ? part.split(':') : []))
 	const groups = tail ? [...head, ...Array(Math.max(0, 8 - head.length - tail.length)).fill('0'), ...tail] : head
-	return `${groups.slice(0, 4).map((g) => parseInt(g, 16).toString(16)).join(':')}::/64`
+	const words = groups.slice(0, 4).map((g) => parseInt(g, 16))
+	words[3] &= 0xff00
+	return `${words.map((w) => w.toString(16)).join(':')}::/56`
 }
 
 /**

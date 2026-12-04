@@ -279,16 +279,34 @@ test('client ip is taken from the right of X-Forwarded-For by hop count', () => 
 	assert.equal(clientIp('2001:db8::1', socket, 1), '2001:db8::1')
 })
 
-test('ipv6 is bucketed by /64, ipv4 by address', () => {
+test('ipv6 is bucketed by /56, ipv4 by address (M-20)', () => {
 	assert.equal(ipBucket('1.2.3.4'), '1.2.3.4')
 	assert.equal(ipBucket('::ffff:1.2.3.4'), '1.2.3.4', 'mapped ipv4')
-	assert.equal(ipBucket('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), '2001:db8:1:2::/64')
-	assert.equal(ipBucket('2001:db8:1:2::1'), '2001:db8:1:2::/64')
-	assert.equal(ipBucket('2001:0DB8:0001:0002::ffff'), '2001:db8:1:2::/64', 'case and leading zeros')
-	assert.equal(ipBucket('2001:db8::1'), '2001:db8:0:0::/64')
-	assert.equal(ipBucket('2001:db8:1:3::1') === ipBucket('2001:db8:1:2::1'), false, 'neighbouring /64')
-	assert.equal(ipBucket('::1'), '0:0:0:0::/64')
-	assert.equal(ipBucket('fe80::'), 'fe80:0:0:0::/64')
+	assert.equal(ipBucket('2001:db8:1:2:aaaa:bbbb:cccc:dddd'), '2001:db8:1:0::/56')
+	assert.equal(ipBucket('2001:db8:1:2::1'), '2001:db8:1:0::/56')
+	assert.equal(ipBucket('2001:0DB8:0001:0002::ffff'), '2001:db8:1:0::/56', 'case and leading zeros')
+	assert.equal(ipBucket('2001:db8::1'), '2001:db8:0:0::/56')
+	assert.equal(ipBucket('2001:db8:1:ab12::1'), '2001:db8:1:ab00::/56')
+	// The 256 /64s of one /56 (what one subscriber usually gets) share a single bucket.
+	const buckets = new Set<string>()
+	for (let i = 0; i < 256; i++) buckets.add(ipBucket(`2001:db8:77:${(0x4400 + i).toString(16)}::1`))
+	assert.equal(buckets.size, 1, 'one /56, one bucket')
+	assert.equal(ipBucket('2001:db8:1:100::1') === ipBucket('2001:db8:1:ff::1'), false, 'neighbouring /56')
+	assert.equal(ipBucket('::1'), '0:0:0:0::/56')
+	assert.equal(ipBucket('fe80::'), 'fe80:0:0:0::/56')
+})
+
+test('voucher defaults are short and small (M-20, V2-04)', () => {
+	const cfg = loadConfig({
+		LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`,
+		ISSUER_SEED: 'issuer words',
+		KEEPER_SEED: 'keeper words',
+	})
+	assert.equal(cfg.durationBlocks, 100, 'about five minutes')
+	assert.equal(cfg.globalPerHour, 30)
+	assert.equal(cfg.dailyBudgetPlanck, 700n * 10n ** 12n)
+	assert.equal(cfg.maxVoucherPlanck, 20n * 10n ** 12n)
+	assert.throws(() => loadConfig({ LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`, ISSUER_SEED: 'a', KEEPER_SEED: 'b', VOUCHER_DURATION_BLOCKS: '28800' }))
 })
 
 test('the limiter map is capped and peeking does not record', () => {
@@ -387,7 +405,7 @@ test('config fails closed', () => {
 	}
 	const cfg = loadConfig(good)
 	assert.equal(cfg.proxyHops, 0)
-	assert.equal(cfg.dailyBudgetPlanck, 2000n * 10n ** 12n)
+	assert.equal(cfg.dailyBudgetPlanck, 700n * 10n ** 12n)
 	assert.equal(cfg.launchGas, 120_000_000_000n)
 	assert.equal(loadConfig({ ...good, TRUST_PROXY: 'true' }).proxyHops, 1, 'legacy flag')
 	assert.equal(loadConfig({ ...good, TRUST_PROXY: 'true', TRUST_PROXY_HOPS: '2' }).proxyHops, 2)

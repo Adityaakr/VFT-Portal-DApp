@@ -245,3 +245,35 @@ test('issuer transactions are signed with the next free nonce, counting the pool
 	cb({ status: { ...status({ isDropped: true }), type: 'Dropped' }, events: [] })
 	await assert.rejects(dropped, /Dropped/)
 })
+
+test('a voucher whose wallet launched is marked and revoked first once it expires (M-20)', async () => {
+	const { chain, issuer, store, logs } = setup()
+	const idle = await issuer.issue(addr(0x20))
+	const used = await issuer.issue(addr(0x21))
+	issuer.onLaunched(addr(0x21).toUpperCase().replace('0X', '0x'))
+	assert.deepEqual(
+		store.data.vouchers.map((v) => [v.id, !!v.launched]),
+		[
+			[idle, false],
+			[used, true],
+		]
+	)
+	assert.ok(logs.some((l) => l.includes(`${used} paid for a Launch`)))
+	// The chain refuses an early revoke, so nothing is sent before the expiry ...
+	await issuer.sweep()
+	assert.equal(chain.sent.filter((t) => t.kind === 'revoke').length, 0)
+	// ... and right after it (100 blocks + a 2-block margin), the used voucher goes first.
+	chain.headNumber += 103
+	const batchOfOne = new Issuer(chain, store, new IssueLimiter(1), new DailyBudget(1n), {
+		launchpad: LAUNCHPAD,
+		voucherPlanck: 1n,
+		durationBlocks: 100,
+		ensureFunded: async () => {},
+		sweepBatch: 1,
+	}, () => {}, () => {})
+	await batchOfOne.sweep()
+	assert.deepEqual(
+		chain.sent.filter((t) => t.kind === 'revoke').map((t) => t.id),
+		[used]
+	)
+})

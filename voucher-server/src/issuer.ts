@@ -76,7 +76,7 @@ export class Issuer<Tx = unknown> {
 		private readonly log: (msg: string) => void = console.log,
 		private readonly warn: (msg: string) => void = console.error
 	) {
-		this.margin = opts.expiryMarginBlocks ?? 20
+		this.margin = opts.expiryMarginBlocks ?? 2
 		this.abandonAfter = opts.abandonAfterBlocks ?? 201_600
 		this.sendMs = opts.sendTimeoutMs ?? 30_000
 		this.includeMs = opts.includeTimeoutMs ?? 60_000
@@ -178,11 +178,38 @@ export class Issuer<Tx = unknown> {
 		return best
 	}
 
+	/**
+	 * The wallet launched, so its voucher has done its job. The chain refuses to revoke a
+	 * voucher before it expires (`IrrevocableYet`), so it is marked and revoked first thing once
+	 * it does (M-20); until then the spender could still use it for other launchpad calls.
+	 */
+	onLaunched(creator: string) {
+		const spender = creator.toLowerCase()
+		let marked = false
+		for (const v of this.vouchers) {
+			if (v.spender === spender && !v.launched) {
+				v.launched = true
+				marked = true
+				this.log(`[voucher] ${v.id} paid for a Launch by ${spender}; revoking it once it expires (block ${v.expiry})`)
+			}
+		}
+		if (!marked) return
+		try {
+			this.store.save()
+		} catch {
+			// an unusable state file has already raised its own ALERT
+		}
+	}
+
 	/** Revokes expired vouchers so whatever the spender did not use returns to the issuer. */
 	async sweep() {
 		if (!this.store.ok) return
 		const head = await this.chain.head()
-		const due = this.vouchers.filter((v) => head > v.expiry).slice(0, this.batch)
+		// Used vouchers first: nothing honest will ever be paid with them again.
+		const due = this.vouchers
+			.filter((v) => head > v.expiry)
+			.sort((a, b) => Number(!!b.launched) - Number(!!a.launched))
+			.slice(0, this.batch)
 		for (const v of due) await this.revokeOne(v, head)
 	}
 

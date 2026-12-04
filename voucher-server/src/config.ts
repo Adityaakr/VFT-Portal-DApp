@@ -53,12 +53,17 @@ export function loadConfig(env: Env) {
 		issuerSeed: str(env, 'ISSUER_SEED'),
 		keeperSeed: str(env, 'KEEPER_SEED'),
 		// Gas a sponsored Launch may use; the voucher is sized from the chain's own gas price.
+		// Gear vouchers can be limited to programs, never to one method: a voucher pays for any
+		// launchpad message until it is spent or expires, so its size and lifetime are the only
+		// levers (M-20).
 		launchGas: BigInt(num(env, 'LAUNCH_GAS', '120000000000', 1e9, 750e9)),
-		// Short lifetime: a voucher is for launching now, not a gas budget to keep (~3 s blocks).
-		durationBlocks: num(env, 'VOUCHER_DURATION_BLOCKS', '600', 20, 2_419_200),
+		// Short lifetime: a voucher is for launching now, not a gas budget to keep (~3 s blocks;
+		// 100 ≈ 5 minutes). The chain refuses to revoke a voucher before it expires, so this is
+		// also how long a voucher can be used for anything else.
+		durationBlocks: num(env, 'VOUCHER_DURATION_BLOCKS', '100', 20, 1200),
 		windowMs: num(env, 'RATE_LIMIT_HOURS', '24', 1, 8760, false) * 3600_000,
 		perIpPerHour: num(env, 'PER_IP_PER_HOUR', '3', 1, 1000),
-		globalPerHour: num(env, 'GLOBAL_PER_HOUR', '120', 1, 100_000),
+		globalPerHour: num(env, 'GLOBAL_PER_HOUR', '30', 1, 100_000),
 		// Every POST /voucher per client network, counted before the body is read (M-19).
 		requestsPerIpPerMinute: num(env, 'REQUESTS_PER_IP_PER_MINUTE', '10', 1, 10_000),
 		// Signature checks per second for all clients together; beyond it requests get 503.
@@ -66,8 +71,9 @@ export function loadConfig(env: Env) {
 		// Stop issuing below this issuer balance, so a drained wallet is noticed before it is empty.
 		issuerFloorPlanck: vara(env, 'ISSUER_FLOOR_VARA', '200', 0, 1e9),
 		// The most one voucher may be worth and the most all vouchers of one UTC day may be worth.
-		maxVoucherPlanck: vara(env, 'MAX_VOUCHER_VARA', '50', 0.001, 1000),
-		dailyBudgetPlanck: vara(env, 'DAILY_BUDGET_VARA', '2000', 0.001, 1e9),
+		maxVoucherPlanck: vara(env, 'MAX_VOUCHER_VARA', '20', 0.001, 1000),
+		// About 50 vouchers of 13.2 VARA: well under the launchpad's daily launch slots (V2-04).
+		dailyBudgetPlanck: vara(env, 'DAILY_BUDGET_VARA', '700', 0.001, 1e9),
 		// Issue only while the launchpad's free balance is this far above its `min_free_balance`.
 		reserveMarginPlanck: vara(env, 'RESERVE_MARGIN_VARA', '5', 0, 1e6),
 		proxyHops: proxyHops(env),
