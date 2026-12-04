@@ -1,8 +1,7 @@
 import { GearApi, GearKeyring, HexString, generateCodeHash } from '@gear-js/api'
-import { KeyringPair } from '@polkadot/keyring/types'
 import { Sails, TransactionBuilder } from 'sails-js'
 import { SailsIdlParser } from 'sails-js-parser'
-import { u8aToHex } from '@polkadot/util'
+import { stringToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util'
 import { readFileSync, writeFileSync, existsSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +13,21 @@ export const TOKEN = 10n ** 18n
 
 export const LP_DEAD: HexString = ('0x' + '01'.repeat(32)) as HexString
 
+/** A signing key pair, as GearKeyring makes it (`@polkadot/keyring` is not a direct dependency). */
+export type KeyringPair = Awaited<ReturnType<typeof GearKeyring.fromSuri>>
+
+/** Genesis hash of Vara mainnet. */
+export const VARA_MAINNET_GENESIS = '0xfe1b4c55fd4d668101126434206571a7838a8b6b93a6d1b95d607e78e6c53763'
+
+/**
+ * True for a throwaway chain: the node reports a Development or Local chain type (`gear --dev`
+ * is Development) and the genesis is not mainnet's. How the node is reached does not count: a
+ * mainnet node behind a localhost tunnel is still mainnet.
+ */
+export function isDevChain(chainType: string, genesis: string): boolean {
+	return (chainType === 'Development' || chainType === 'Local') && genesis.toLowerCase() !== VARA_MAINNET_GENESIS
+}
+
 export function wasm(name: string): Buffer {
 	return readFileSync(join(ROOT, 'wasm', name))
 }
@@ -22,9 +36,27 @@ export function idl(name: string): string {
 	return readFileSync(join(ROOT, 'idl', name), 'utf8')
 }
 
-export async function connect() {
+/** Connects to NODE_ADDRESS whatever the chain is. Only deploy-mainnet.ts, which checks the genesis itself. */
+export async function connectAny() {
 	const api = await GearApi.create({ providerAddress: NODE })
 	const parser = await SailsIdlParser.new()
+	return { api, parser }
+}
+
+/**
+ * Connects to NODE_ADDRESS and refuses anything but a dev chain. Every script here signs with
+ * public dev keys (//Alice, //Bob, //Charlie, //TraderN) or spends test funds, so it must never
+ * run against a live network, whatever NODE_ADDRESS says (P4A-14).
+ */
+export async function connect() {
+	const { api, parser } = await connectAny()
+	const chainType = (await api.rpc.system.chainType()).type
+	const genesis = api.genesisHash.toHex()
+	if (!isDevChain(chainType, genesis)) {
+		const chain = (await api.rpc.system.chain()).toString()
+		await api.disconnect()
+		throw new Error(`refusing to run against "${chain}" (${chainType}, genesis ${genesis}): these scripts are for a local --dev chain only`)
+	}
 	return { api, parser }
 }
 
@@ -99,7 +131,7 @@ export interface Deployed {
 export const DEPLOYED_PATH = join(ROOT, 'deployed.json')
 
 export function readDeployed(): Deployed {
-	if (!existsSync(DEPLOYED_PATH)) throw new Error('run `pnpm deploy` first')
+	if (!existsSync(DEPLOYED_PATH)) throw new Error('run `pnpm run deploy:local` first')
 	return JSON.parse(readFileSync(DEPLOYED_PATH, 'utf8'))
 }
 
@@ -127,3 +159,25 @@ export const hexOf = (pair: KeyringPair): HexString => u8aToHex(pair.addressRaw)
 
 export const fmtVara = (planck: bigint) => `${Number(planck / 1_000_000n) / 1_000_000} VARA`
 export const fmtTokens = (units: bigint) => `${(units / TOKEN).toLocaleString()} tokens`
+
+/**
+ * The text voucher-server checks (voucher-server/src/auth.ts `sponsorMessage`): bound to the
+ * chain's genesis hash and the launchpad, all hex values 0x + 64 lowercase characters.
+ */
+export function sponsorMessage(chain: HexString, launchpad: HexString, address: HexString, timestamp: number): string {
+	return [
+		'Tokenator gas sponsorship',
+		`chain: ${chain}`,
+		`launchpad: ${launchpad}`,
+		`address: ${address}`,
+		`timestamp: ${timestamp}`,
+	].join('\n')
+}
+
+/** A request body as a browser wallet would make it: `signRaw` wraps the text in <Bytes>. */
+export function signedRequest(pair: KeyringPair, chain: HexString, launchpad: HexString, timestamp: number) {
+	const address = hexOf(pair).toLowerCase() as HexString
+	const message = sponsorMessage(chain.toLowerCase() as HexString, launchpad.toLowerCase() as HexString, address, timestamp)
+	const signature = u8aToHex(pair.sign(u8aWrapBytes(stringToU8a(message))))
+	return { address, timestamp, signature }
+}

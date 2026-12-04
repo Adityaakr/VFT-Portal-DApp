@@ -1,6 +1,5 @@
 import { GearKeyring, HexString } from '@gear-js/api'
-import type { KeyringPair } from '@polkadot/keyring/types'
-import { UNITS, alice, connect, hexOf, loadSails, readDeployed, send } from './lib.js'
+import { type KeyringPair, UNITS, alice, connect, hexOf, loadSails, readDeployed, send } from './lib.js'
 
 /**
  * Seeds the local board with 10 curve launches and ~10 minutes of organic-looking trading so

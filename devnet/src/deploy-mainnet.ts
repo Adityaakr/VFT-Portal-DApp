@@ -12,7 +12,7 @@ import { decodeAddress } from '@polkadot/util-crypto'
 import { u8aToHex } from '@polkadot/util'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { ROOT, UNITS, TOKEN, LP_DEAD, connect, deploy, hexOf, loadSails, send, uploadCode, wasm } from './lib.js'
+import { ROOT, UNITS, TOKEN, LP_DEAD, connectAny as connect, deploy, hexOf, loadSails, send, uploadCode, wasm } from './lib.js'
 
 // Read from app.rivrdex.io's config and checked on chain 2026-10-31 (the factory has live wVARA
 // pairs; wVARA reports "Wrapped Vara" / WVARA / 12 decimals).

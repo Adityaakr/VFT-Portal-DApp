@@ -3,9 +3,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "deploy": "tsx src/deploy.ts",
+    "deploy:local": "tsx src/deploy.ts",
     "smoke": "tsx src/smoke.ts",
-    "keeper": "tsx src/keeper.ts"
+    "gasless": "tsx src/gasless.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "@gear-js/api": "0.44.2",
