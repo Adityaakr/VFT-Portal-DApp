@@ -13,8 +13,8 @@ use common::*;
 use launchpad_app::{
     curve,
     service::{
-        LAUNCH_SPARE_GAS, MAX_LAUNCH_COOLDOWN_BLOCKS, MAX_MIN_FREE_BALANCE, MAX_MIN_TRADE_VARA, MIN_GAS_FOR_ADD_LIQUIDITY,
-        MIN_GAS_FOR_CREATE_PAIR, MIN_GAS_FOR_TOKEN_OPS, MIN_GAS_FOR_VFT_INIT, MIN_REPLY_DEPOSIT,
+        LAUNCH_SPARE_GAS, MAX_GRADUATION_WAIT_BLOCKS, MAX_LAUNCH_COOLDOWN_BLOCKS, MAX_MIN_FREE_BALANCE, MAX_MIN_TRADE_VARA,
+        MIN_GAS_FOR_ADD_LIQUIDITY, MIN_GAS_FOR_CREATE_PAIR, MIN_GAS_FOR_TOKEN_OPS, MIN_GAS_FOR_VFT_INIT, MIN_REPLY_DEPOSIT,
     },
     wire::{decode_reply, encode_call, vft_init_payload, VftExternalLinks, VftInit},
 };
@@ -278,7 +278,9 @@ fn dust_round_trip(h: &Harness, token: ActorId, who: u64, gross: u128) -> (Trade
 }
 
 /// Sends `Sell` with rising gas limits until the message gets past its first execution (the
-/// token transfer is sent). Returns (gas limit, whether the whole sell succeeded).
+/// token transfer is sent). Returns (gas limit, whether the whole sell succeeded and paid).
+/// A sell too short of gas to wait for the transfer's reply either traps or, since the re-check's
+/// RCA-06 change (`CallError::Unwaited`), ends with `TradeStuck`; both leave the trade stuck.
 fn starve_sell(h: &Harness, token: ActorId, who: u64, amount: U256, from_ggas: u64) -> (u64, bool) {
     let system = h.system();
     let before = vft_balance(system, token, actor(who));
@@ -287,7 +289,7 @@ fn starve_sell(h: &Harness, token: ActorId, who: u64, amount: U256, from_ggas: u
         let mid = send(h, who, "Sell", (token, amount, 0u128, u32::MAX), gas, 0);
         let res = system.run_next_block();
         if vft_balance(system, token, actor(who)) < before {
-            return (gas, res.succeed.contains(&mid));
+            return (gas, matches!(reply_of::<TradeReceipt>(&res, mid, "Sell"), Some(Ok(_))));
         }
         gas += GIGA / 2;
         assert!(gas < 200 * GIGA, "no gas limit up to 200 Ggas gets a sell past its first execution");
@@ -1310,6 +1312,22 @@ async fn rcb03_the_init_budget_covers_the_first_buy() {
 async fn recheck_b_admin_extremes_the_bounds_accept() {
     let h = setup().await;
     let c0 = h.svc().config().await.unwrap();
+    // A `Stuck` launch waits longer than a failed one (S2, OD-4): the longest failure timeout is
+    // refused while the harness's short stuck timeout is in force, and accepted once the stuck
+    // timeout is at its own cap.
+    let longest = AdminChange::Limits {
+        min_trade_vara: MAX_MIN_TRADE_VARA,
+        min_free_balance: MAX_MIN_FREE_BALANCE,
+        graduation_timeout_blocks: 86_400,
+        launch_cooldown_blocks: MAX_LAUNCH_COOLDOWN_BLOCKS,
+    };
+    let res = h.svc().queue_change(longest).with_params(admin).await;
+    assert!(err_text(&res).contains("stuck timeout"), "{}", err_text(&res));
+    h.admin_change(AdminChange::Graduation(launchpad_client::GraduationTerms {
+        stuck_timeout_blocks: MAX_GRADUATION_WAIT_BLOCKS,
+        ..c0.graduation.clone()
+    }))
+    .await;
     let ok_changes = vec![
         AdminChange::Limits {
             min_trade_vara: MAX_MIN_TRADE_VARA,

@@ -95,7 +95,9 @@ fn stall_graduate(h: &Harness, token: ActorId, msgs: u32) {
     program.send_bytes_with_gas(KEEPER, encode_call("Launchpad", "Graduate", (token,)), 700 * GIGA, 0);
     let (mut processed, mut blocks) = (0u32, 0u32);
     while processed < msgs && blocks < 90 {
-        processed += system.run_next_block_with_allowance(3 * GIGA).total_processed;
+        // 4 Ggas a block: every launchpad message must fit in one block's allowance (the
+        // ordered tables of the re-check of 2026-12-04 made each about 0.25 Ggas dearer).
+        processed += system.run_next_block_with_allowance(4 * GIGA).total_processed;
         blocks += 1;
     }
     for _ in 0..101 {
@@ -314,6 +316,8 @@ async fn od3_od4_graduation_terms_are_bounded_timelocked_and_frozen_per_launch()
     assert!(err_text(&early).contains("ChangeNotReady"), "{}", err_text(&early));
     h.system().run_to_block(h.system().block_height() + ADMIN_DELAY);
     h.svc().apply_change(id).with_params(admin).await.unwrap();
+    // An applied change moves `TermsVersion` on (RCF-03): a launch names the new one.
+    h.refresh_terms().await;
     let g = h.svc().config().await.unwrap().graduation;
     assert_eq!((g.listing_deadline_blocks, g.stuck_timeout_blocks, g.pair_settle_blocks), (10 * day, 10 * day, PAIR_SETTLE + 100));
     let old = h.info(live).await;
