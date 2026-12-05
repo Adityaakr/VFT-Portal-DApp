@@ -6,17 +6,19 @@
  *   ADMIN_SEED_FILE=./deployer.seed            # chmod 600; or ADMIN_SEED='…' (leaks into history)
  *   FINAL_ADMIN=<2-of-3 multisig address>      # required: the admin after the handover (M-22)
  *   FINAL_ADMIN_SIGNATORIES=<a>,<b>,<c>        # required: its three signatories, checked against it
- *   TREASURY=<address> RAISE_TARGET_VARA=1414000 LAUNCH_FEE_VARA=<0..100> \
+ *   TREASURY=<address> RAISE_TARGET_VARA=1414000 LAUNCH_FEE_VARA=<1..100> \
  *   [GRADUATION_FEE_VARA=…] [RESERVE_VARA=5000] [MAX_LAUNCHES_PER_DAY=200] \
  *   [SNIPE_WINDOW_BLOCKS=100] [SNIPE_MAX_BUY_BPS=100] [CREATOR_MAX_BPS=500] \
- *   [FINAL_ADMIN_WAIT_MINUTES=60] \
+ *   [FINAL_ADMIN_WAIT_MINUTES=60] [RIVR_PAIR_CODE_ID=<reviewed pair code>] \
  *   npx tsx src/deploy-mainnet.ts
  *
  * What it does, in order, stopping at the first problem (M-22, C-03):
  * 1. checks devnet/wasm/{launchpad,tokenator_vft}.opt.wasm against contracts/launchpad/wasm-hashes.txt;
  * 2. checks the node is Vara mainnet by genesis hash (not by its name);
  * 3. reads, without sending anything, the hard-coded wVARA (code id, name, symbol, decimals, not
- *    paused) and RivrDEX factory (code id, answers FeeTo), and the deployer's balance;
+ *    paused) and RivrDEX factory (code id, answers FeeTo, every listed pair runs the reviewed
+ *    pair code), the deployer's balance, and warns when no signatory can pay the multisig
+ *    deposit of the first approval (RCD-10);
  * 4. prints the whole configuration and waits for the operator to type a confirmation;
  * 5. uploads the token code, deploys the launchpad with FINAL_ADMIN nominated in its constructor
  *    and prints its program id at once (also written to deployed-mainnet.json before the deploy
@@ -24,9 +26,11 @@
  * 6. checks the deployed code, Config and `PendingAdmin`, tops up the reserve;
  * 7. waits until FINAL_ADMIN has called `AcceptAdmin` and `Admin()` returns it. Until then the
  *    deployer's hot key is still the admin: the script exits with status 2 and prints no
- *    frontend/indexer settings. RESUME_LAUNCHPAD=<program id> runs step 7 alone for a launchpad
- *    already deployed; if the nomination is gone, it queues one through the 24-hour admin
- *    timelock (`QueueChange`) and, run again after the eta, applies it (H-03).
+ *    frontend/indexer settings. RESUME_LAUNCHPAD=<program id> runs, for a launchpad already
+ *    deployed and with the same settings, the Config check of step 6, tops the reserve up to
+ *    RESERVE_VARA while the deployer is still the admin (RCD-10), then step 7; if the nomination
+ *    is gone, it queues one through the 24-hour admin timelock (`QueueChange`) and, run again
+ *    after the eta, applies it (H-03).
  *
  * FINAL_ADMIN must be the 2-of-3 multisig of FINAL_ADMIN_SIGNATORIES (owners' decision
  * 2026-12-04, M-22): the script derives the multisig address itself and stops on any mismatch.
@@ -42,6 +46,12 @@ import {
 	DEPLOYED_WASM,
 	DEV_ACCOUNTS,
 	multisigProblem,
+	multisigDepositWarnings,
+	devKeyProblem,
+	launchFeeProblem,
+	pairCodeProblems,
+	reserveTopUp,
+	EXPECTED_PAIR_CODE_ID,
 	EXPECTED_FACTORY_CODE_ID,
 	EXPECTED_WVARA_CODE_ID,
 	mismatch,
@@ -133,8 +143,13 @@ async function main() {
 		devKeys.push(hexOf(await GearKeyring.fromSuri(dev)))
 		if (finalAdmin === devKeys[devKeys.length - 1]) throw new Error(`FINAL_ADMIN is the public dev account ${dev}`)
 	}
-	const multisig = multisigProblem(finalAdmin, env('FINAL_ADMIN_SIGNATORIES').split(','), hexOf(admin), devKeys)
+	// A dev account's raw hex seed passes seedProblem; its derived key does not (RCD-10).
+	const devDeployer = devKeyProblem(hexOf(admin), devKeys)
+	if (devDeployer) throw new Error(devDeployer)
+	const signatories = env('FINAL_ADMIN_SIGNATORIES').split(',')
+	const multisig = multisigProblem(finalAdmin, signatories, hexOf(admin), devKeys)
 	if (multisig) throw new Error(multisig)
+	const settings = readSettings()
 
 	// A new deployment must not overwrite the record of an earlier one.
 	if (!resume && existsSync(OUT_FILE)) {
@@ -147,6 +162,16 @@ async function main() {
 	const chain = (await api.rpc.system.chain()).toString()
 	if (genesis !== VARA_MAINNET_GENESIS) throw new Error(`connected to "${chain}" (genesis ${genesis}), not Vara mainnet`)
 	console.log('chain', chain, 'genesis', genesis, 'spec', api.runtimeVersion.specVersion.toString(), 'deployer', admin.address)
+	// The first signatory to approve AcceptAdmin through the multisig reserves a deposit (RCD-10).
+	const multisigConsts = (api.consts as any).multisig
+	for (const line of multisigDepositWarnings(
+		await Promise.all(signatories.map(async (s) => [s.trim(), (await api.balance.findOut(actorId(s.trim()))).toBigInt()] as [string, bigint])),
+		BigInt(multisigConsts.depositBase.toString()),
+		BigInt(multisigConsts.depositFactor.toString()),
+		api.existentialDeposit.toBigInt()
+	)) {
+		console.warn(line)
+	}
 
 	const lpSails = await loadSails(api, parser, 'launchpad.idl')
 	const L = lpSails.services.Launchpad
@@ -155,28 +180,27 @@ async function main() {
 		const code = await api.program.codeId(resume)
 		const want = generateCodeHash(files['launchpad.opt.wasm'])
 		if (code.toLowerCase() !== want.toLowerCase()) throw new Error(`${resume} runs code ${code}, not the reviewed launchpad ${want}`)
-		await confirm(`About to hand the admin role of launchpad ${resume} on VARA MAINNET to ${finalAdmin}.`)
+		// A resumed run checks what an interrupted one may not have reached (RCD-10): the Config
+		// is what these settings say, and the reserve is topped up to RESERVE_VARA.
+		const resumeProblems = await configProblems(L, settings, admin, finalAdmin, undefined)
+		if (resumeProblems.length) throw new Error(`launchpad ${resume} is not configured as these settings say:\n  ${resumeProblems.join('\n  ')}`)
+		const free = BigInt(String(await L.queries.FreeBalance().call()))
+		const topUp = reserveTopUp(free, settings.reserve)
+		await confirm(
+			`About to ${topUp > 0n ? `top up the reserve of launchpad ${resume} by ${topUp} planck and ` : ''}` +
+				`hand its admin role on VARA MAINNET to ${finalAdmin}.`
+		)
+		if (topUp > 0n && String(await L.queries.Admin().call()).toLowerCase() === hexOf(admin)) {
+			await send(L.functions.TopUpReserve(), admin, topUp)
+			console.log('reserve topped up; free balance', await L.queries.FreeBalance().call())
+		} else if (topUp > 0n) {
+			console.warn(`WARNING the reserve is ${topUp} planck short of RESERVE_VARA and the deployer is no longer the admin: FINAL_ADMIN must send TopUpReserve`)
+		}
 		await handOver(api, L, admin, finalAdmin, resume, waitMinutes)
 		return
 	}
 
-	const treasury = actorId(env('TREASURY'))
-	const raise = wholeNumber('RAISE_TARGET_VARA', process.env.RAISE_TARGET_VARA) * UNITS
-	// What the pool does not take: by default a sixth of the raise, split between the creator and
-	// the treasury after the 1 VARA pair fee.
-	const gradFee = process.env.GRADUATION_FEE_VARA?.trim()
-		? wholeNumber('GRADUATION_FEE_VARA', process.env.GRADUATION_FEE_VARA) * UNITS
-		: raise / 6n
-	const reserve = wholeNumber('RESERVE_VARA', process.env.RESERVE_VARA, '5000') * UNITS
-	const maxLaunchesPerDay = Number(wholeNumber('MAX_LAUNCHES_PER_DAY', process.env.MAX_LAUNCHES_PER_DAY, '200'))
-	// Owner decisions 2026-12-04: a small launch fee, chosen explicitly (M-05; the contract caps it
-	// at 100 VARA), and a short anti-snipe window with a per-buy cap and a creator cap (M-09).
-	const launchFee = wholeNumber('LAUNCH_FEE_VARA', process.env.LAUNCH_FEE_VARA) * UNITS
-	const snipeWindow = Number(wholeNumber('SNIPE_WINDOW_BLOCKS', process.env.SNIPE_WINDOW_BLOCKS, '100'))
-	const snipeMaxBuyBps = Number(wholeNumber('SNIPE_MAX_BUY_BPS', process.env.SNIPE_MAX_BUY_BPS, '100'))
-	const creatorMaxBps = Number(wholeNumber('CREATOR_MAX_BPS', process.env.CREATOR_MAX_BPS, '500'))
-	if (launchFee > 100n * UNITS) throw new Error('LAUNCH_FEE_VARA is capped at 100 by the contract')
-	if (raise === 0n || gradFee >= raise) throw new Error('RAISE_TARGET_VARA must be above 0 and above GRADUATION_FEE_VARA')
+	const { treasury, raise, gradFee, reserve, maxLaunchesPerDay, launchFee, snipeWindow, snipeMaxBuyBps, creatorMaxBps } = settings
 	if (treasury === hexOf(admin)) console.warn('WARNING TREASURY is the deployer hot key')
 
 	// 3. Read-only pre-flight of what the launchpad will be wired to.
@@ -207,6 +231,16 @@ async function main() {
 	)
 	const factory = (await loadSails(api, parser, 'rivr_factory.idl', RIVR_FACTORY)).services.Factory
 	const feeTo = await q('factory FeeTo', () => factory.queries.FeeTo().call())
+	// The pair code the launch pools will live in (RCD-10, C-02). The factory has no query for the
+	// code it spawns: read the code of the pairs it lists.
+	const pairCode = process.env.RIVR_PAIR_CODE_ID?.trim() || EXPECTED_PAIR_CODE_ID
+	const listed = ((await q('factory Pairs', () => factory.queries.Pairs().call())) ?? []) as Array<[unknown, HexString]>
+	const pairCodes = await Promise.all(
+		listed.map(async ([, pair]) => [pair, (await api.program.exists(pair)) ? await api.program.codeId(pair) : null] as [string, string | null])
+	)
+	const pairCheck = pairCodeProblems(pairCodes, pairCode)
+	failures.push(...pairCheck.failures)
+	if (pairCheck.warning) console.warn(pairCheck.warning)
 	const valuePerGas = BigInt(((api.consts as any).gearBank.gasMultiplier.toJSON() as { valuePerGas: string | number }).valuePerGas)
 	// An upper bound: the reserve, plus the locked gas of the code upload, the deploy and three messages.
 	const need = reserve + 5n * DEPLOY_GAS * valuePerGas + 10n * UNITS
@@ -228,6 +262,7 @@ async function main() {
 			`  admin changes   wait ${DAY_BLOCKS} blocks (24 h) in the timelock; final admin nominated in the constructor`,
 			`  wVARA           ${WVARA} (code ${wvaraCode})`,
 			`  RivrDEX factory ${RIVR_FACTORY} (code ${factoryCode}, fee_to ${String(feeTo)})`,
+			`  RivrDEX pairs   ${pairCodes.length} listed, all code ${pairCode}; keeper PAIR_CODE_IDS=${pairCode}`,
 			...DEPLOYED_WASM.map((n) => `  ${n.padEnd(22)} sha256 ${sha256(files[n])}`),
 		].join('\n')
 	)
@@ -279,31 +314,67 @@ async function main() {
 	// 6. What runs on chain is what was reviewed and configured.
 	const code = await api.program.codeId(launchpad)
 	if (code.toLowerCase() !== generateCodeHash(files['launchpad.opt.wasm']).toLowerCase()) throw new Error(`the launchpad runs code ${code}, not the reviewed wasm`)
-	const onChain = (await L.queries.Config().call()) as typeof config & { addrs: Record<string, string> }
-	const configProblems = [
-		mismatch('Config.addrs.wvara', onChain.addrs.wvara, WVARA),
-		mismatch('Config.addrs.rivr_factory', onChain.addrs.rivr_factory, RIVR_FACTORY),
-		mismatch('Config.addrs.treasury', onChain.addrs.treasury, treasury),
-		mismatch('Config.vft_code_id', onChain.vft_code_id, vftCode),
-		mismatch('Config.raise_target_vara', BigInt(onChain.raise_target_vara), raise),
-		mismatch('Config.graduation_fee_vara', BigInt(onChain.graduation_fee_vara), gradFee),
-		mismatch('Config.launch_fee_vara', BigInt(onChain.launch_fee_vara), launchFee),
-		mismatch('Config.snipe_window_blocks', onChain.snipe_window_blocks, snipeWindow),
-		mismatch('Config.snipe_max_buy_bps', onChain.snipe_max_buy_bps, snipeMaxBuyBps),
-		mismatch('Config.creator_max_bps', onChain.creator_max_bps, creatorMaxBps),
-		mismatch('Config.graduation.listing_deadline_blocks', onChain.graduation.listing_deadline_blocks, GRADUATION.listing_deadline_blocks),
-		mismatch('Config.graduation.stuck_timeout_blocks', onChain.graduation.stuck_timeout_blocks, GRADUATION.stuck_timeout_blocks),
-		mismatch('Config.graduation.pair_settle_blocks', onChain.graduation.pair_settle_blocks, GRADUATION.pair_settle_blocks),
-		mismatch('Admin', await L.queries.Admin().call(), hexOf(admin)),
-		mismatch('PendingAdmin', await L.queries.PendingAdmin().call(), finalAdmin),
-	].filter(Boolean)
-	if (configProblems.length) throw new Error(`the deployed launchpad is not configured as sent:\n  ${configProblems.join('\n  ')}`)
+	const deployedProblems = await configProblems(L, settings, admin, finalAdmin, vftCode)
+	if (deployedProblems.length) throw new Error(`the deployed launchpad is not configured as sent:\n  ${deployedProblems.join('\n  ')}`)
 	await send(L.functions.TopUpReserve(), admin, reserve)
 	console.log('launchpad', launchpad, 'free balance', await L.queries.FreeBalance().call())
 	record({ stage: 'deployed' })
 
 	// 7. Hand the admin role to FINAL_ADMIN and wait for it to take it.
 	await handOver(api, L, admin, finalAdmin, launchpad, waitMinutes)
+}
+
+/** The deployment settings from the environment; refuses what the owners ruled out. */
+function readSettings() {
+	const treasury = actorId(env('TREASURY'))
+	const raise = wholeNumber('RAISE_TARGET_VARA', process.env.RAISE_TARGET_VARA) * UNITS
+	// What the pool does not take: by default a sixth of the raise, split between the creator and
+	// the treasury after the 1 VARA pair fee.
+	const gradFee = process.env.GRADUATION_FEE_VARA?.trim()
+		? wholeNumber('GRADUATION_FEE_VARA', process.env.GRADUATION_FEE_VARA) * UNITS
+		: raise / 6n
+	const reserve = wholeNumber('RESERVE_VARA', process.env.RESERVE_VARA, '5000') * UNITS
+	const maxLaunchesPerDay = Number(wholeNumber('MAX_LAUNCHES_PER_DAY', process.env.MAX_LAUNCHES_PER_DAY, '200'))
+	// Owner decisions 2026-12-04: a small launch fee, chosen explicitly and above 0 (M-05, OD-10;
+	// the contract caps it at 100 VARA), and a short anti-snipe window with a per-buy cap and a
+	// creator cap (M-09).
+	const feeVara = wholeNumber('LAUNCH_FEE_VARA', process.env.LAUNCH_FEE_VARA)
+	const feeProblem = launchFeeProblem(feeVara)
+	if (feeProblem) throw new Error(feeProblem)
+	const launchFee = feeVara * UNITS
+	const snipeWindow = Number(wholeNumber('SNIPE_WINDOW_BLOCKS', process.env.SNIPE_WINDOW_BLOCKS, '100'))
+	const snipeMaxBuyBps = Number(wholeNumber('SNIPE_MAX_BUY_BPS', process.env.SNIPE_MAX_BUY_BPS, '100'))
+	const creatorMaxBps = Number(wholeNumber('CREATOR_MAX_BPS', process.env.CREATOR_MAX_BPS, '500'))
+	if (raise === 0n || gradFee >= raise) throw new Error('RAISE_TARGET_VARA must be above 0 and above GRADUATION_FEE_VARA')
+	return { treasury, raise, gradFee, reserve, maxLaunchesPerDay, launchFee, snipeWindow, snipeMaxBuyBps, creatorMaxBps }
+}
+
+/**
+ * Every way the launchpad's Config differs from `settings`; empty when none. `vftCode` is checked
+ * when known (a fresh deploy); the admin is the deployer until the handover, FINAL_ADMIN after it.
+ */
+async function configProblems(L: any, settings: ReturnType<typeof readSettings>, admin: KeyringPair, finalAdmin: HexString, vftCode: HexString | undefined) {
+	const s = settings
+	const onChain = (await L.queries.Config().call()) as Record<string, any> & { addrs: Record<string, string> }
+	const currentAdmin = String(await L.queries.Admin().call()).toLowerCase()
+	return [
+		mismatch('Config.addrs.wvara', onChain.addrs.wvara, WVARA),
+		mismatch('Config.addrs.rivr_factory', onChain.addrs.rivr_factory, RIVR_FACTORY),
+		mismatch('Config.addrs.treasury', onChain.addrs.treasury, s.treasury),
+		vftCode === undefined ? undefined : mismatch('Config.vft_code_id', onChain.vft_code_id, vftCode),
+		mismatch('Config.raise_target_vara', BigInt(onChain.raise_target_vara), s.raise),
+		mismatch('Config.graduation_fee_vara', BigInt(onChain.graduation_fee_vara), s.gradFee),
+		mismatch('Config.launch_fee_vara', BigInt(onChain.launch_fee_vara), s.launchFee),
+		mismatch('Config.max_launches_per_day', onChain.max_launches_per_day, s.maxLaunchesPerDay),
+		mismatch('Config.snipe_window_blocks', onChain.snipe_window_blocks, s.snipeWindow),
+		mismatch('Config.snipe_max_buy_bps', onChain.snipe_max_buy_bps, s.snipeMaxBuyBps),
+		mismatch('Config.creator_max_bps', onChain.creator_max_bps, s.creatorMaxBps),
+		mismatch('Config.graduation.listing_deadline_blocks', onChain.graduation?.listing_deadline_blocks, GRADUATION.listing_deadline_blocks),
+		mismatch('Config.graduation.stuck_timeout_blocks', onChain.graduation?.stuck_timeout_blocks, GRADUATION.stuck_timeout_blocks),
+		mismatch('Config.graduation.pair_settle_blocks', onChain.graduation?.pair_settle_blocks, GRADUATION.pair_settle_blocks),
+		currentAdmin === finalAdmin ? undefined : mismatch('Admin', currentAdmin, hexOf(admin)),
+		currentAdmin === finalAdmin ? undefined : mismatch('PendingAdmin', await L.queries.PendingAdmin().call(), finalAdmin),
+	].filter((x): x is string => Boolean(x))
 }
 
 /**

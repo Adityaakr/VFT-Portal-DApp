@@ -73,7 +73,11 @@ test('a token solved on another site is refused; test secrets skip the hostname 
 	const log = { info: () => {}, error: () => {} }
 	const origins = ['https://tokenator.club', 'https://www.tokenator.club']
 	const gate = (hostname: unknown, secret = SECRET) =>
-		turnstileGate({ turnstileSecret: secret, production: true, allowWithoutTurnstile: false, origins }, log, stubFetch({ body: { success: true, hostname } }).fetchImpl)
+		turnstileGate(
+			{ turnstileSecret: secret, production: true, allowWithoutTurnstile: false, origins },
+			log,
+			stubFetch({ body: { success: true, hostname, action: 'voucher' } }).fetchImpl
+		)
 	const outcome = async (g: ReturnType<typeof turnstileGate>) => (g.mode === 'on' ? g.verify('tok', '198.51.100.1') : g.mode)
 	assert.equal(await outcome(gate('tokenator.club')), 'ok')
 	assert.equal(await outcome(gate('www.tokenator.club')), 'ok')
@@ -95,7 +99,7 @@ test('a token solved on another site is refused; test secrets skip the hostname 
 test('the gate: a secret turns it on; production without one turns issuing off unless overridden (M-20)', async () => {
 	const lines: string[] = []
 	const log = { info: (m: string) => lines.push(`info ${m}`), error: (m: string) => lines.push(`error ${m}`) }
-	const { fetchImpl, calls } = stubFetch({ body: { success: true } })
+	const { fetchImpl, calls } = stubFetch({ body: { success: true, action: 'voucher' } })
 
 	const on = turnstileGate({ turnstileSecret: SECRET, production: true, allowWithoutTurnstile: false }, log, fetchImpl)
 	assert.equal(on.mode, 'on')

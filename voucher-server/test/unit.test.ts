@@ -321,7 +321,10 @@ test('voucher defaults are short and small (M-20, V2-04)', () => {
 		ISSUER_SEED: ISSUER_WORDS,
 		KEEPER_SEED: KEEPER_WORDS,
 	})
-	assert.equal(cfg.durationBlocks, 100, 'about five minutes')
+	// Was 100 (five minutes): the chain's minimum, one minute, bounds what a voucher pays for (RCD-08).
+	assert.equal(cfg.durationBlocks, 20, 'about one minute')
+	// Was 3: one voucher per network per hour, so a float walked through wallets gets one (RCD-08).
+	assert.equal(cfg.perIpPerHour, 1)
 	assert.equal(cfg.globalPerHour, 30)
 	assert.equal(cfg.dailyBudgetPlanck, 700n * 10n ** 12n)
 	assert.equal(cfg.maxVoucherPlanck, 20n * 10n ** 12n)
@@ -516,7 +519,7 @@ test('a missing state file is reported, and in production disables issuing until
 	assert.equal(logs.length, 2, 'and is not reported')
 
 	const base = { LAUNCHPAD_ADDRESS: `0x${'ab'.repeat(32)}`, ISSUER_SEED: ISSUER_WORDS, KEEPER_SEED: KEEPER_WORDS }
-	assert.equal(loadConfig({ ...base, NODE_ENV: 'production' }).production, true)
+	assert.equal(loadConfig({ ...base, MODE: 'both', NODE_ENV: 'production' }).production, true)
 	assert.equal(loadConfig(base).production, false)
 	assert.equal(loadConfig({ ...base, STATE_FILE_INIT: 'yes' }).stateFileInit, true)
 	assert.throws(() => loadConfig({ ...base, STATE_FILE_INIT: 'true' }), /yes or no/)

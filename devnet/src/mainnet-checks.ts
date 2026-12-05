@@ -2,6 +2,7 @@
  * Pure checks for deploy-mainnet.ts, kept apart so they can be exercised without a chain.
  */
 import { createHash } from 'node:crypto'
+import { RistrettoPoint, ed25519 } from '@noble/curves/ed25519'
 import { createKeyMulti, decodeAddress, mnemonicValidate } from '@polkadot/util-crypto'
 import { u8aToHex } from '@polkadot/util'
 
@@ -19,6 +20,13 @@ export const DEV_ACCOUNTS = ['//Alice', '//Bob', '//Charlie', '//Dave', '//Eve',
  */
 export const EXPECTED_WVARA_CODE_ID = '0x5b3bbfc1b40940103431bea530de275b4255820aad88b5876657f4d9e3a77af7'
 export const EXPECTED_FACTORY_CODE_ID = '0xc30c5aacde3745a04922b9aa04986d963e68036449c50c133e08ae9c8e3e723f'
+/**
+ * The RivrDEX pair code the factory spawns, as read from every mainnet pair on 2026-12-03 (the
+ * same id `mainnet-wasm.ts` checks). The factory has no query for it; deploy-mainnet reads the
+ * code of the pairs it lists instead (re-check RCD-10). Override with RIVR_PAIR_CODE_ID only after
+ * checking the new code; the keeper checks it again before every deposit (PAIR_CODE_IDS).
+ */
+export const EXPECTED_PAIR_CODE_ID = '0x8c0c03e478a0d73be8bfa6396cb2ba94eb06438d48d71a8416b7b3e17384d715'
 
 /** The two files deploy-mainnet.ts deploys; both must be listed in wasm-hashes.txt. */
 export const DEPLOYED_WASM = ['launchpad.opt.wasm', 'tokenator_vft.opt.wasm']
@@ -67,6 +75,92 @@ export function seedProblem(seed: string): string | undefined {
 	return 'must be a 12 to 24 word BIP-39 mnemonic (optionally with a //derivation) or 0x + 64 hex characters'
 }
 
+/**
+ * Why the account `key` (0x + 64 hex) cannot sign, or undefined (re-check RCD-10). An all-zero
+ * key, the identity or a small-order point, or 32 bytes that are neither an sr25519 (ristretto255)
+ * nor an ed25519 public key belong to no secret key: a multisig signatory like that makes a 2-of-3
+ * a 2-of-2, and one more lost key locks the launchpad's admin role for good. (An ECDSA account is
+ * a hash and cannot be told apart from noise: it is refused as a signatory too.)
+ */
+export function signatoryKeyProblem(key: string): string | undefined {
+	const hex = key.toLowerCase().replace(/^0x/, '')
+	if (!/^[0-9a-f]{64}$/.test(hex)) return 'is not 32 bytes'
+	if (/^0+$/.test(hex)) return 'is all zeros: nobody holds its key'
+	let ristretto = false
+	try {
+		ristretto = !RistrettoPoint.fromHex(hex).equals(RistrettoPoint.ZERO)
+	} catch {
+		// not an sr25519 key; maybe ed25519
+	}
+	if (ristretto) return undefined
+	try {
+		const p = ed25519.ExtendedPoint.fromHex(hex)
+		if (p.isSmallOrder()) return 'is the identity or a small-order point: nobody holds its key'
+		return undefined
+	} catch {
+		return 'is not an sr25519 or ed25519 public key: nobody holds its key'
+	}
+}
+
+/**
+ * Why the deployer's derived key must not be used, or undefined: a dev account written as its
+ * raw hex seed passes `seedProblem` (it is 0x + 64 hex) but is still a key everybody has (RCD-10).
+ */
+export function devKeyProblem(key: string, devKeys: string[], what = 'the deployer seed'): string | undefined {
+	return devKeys.map((d) => d.toLowerCase()).includes(key.toLowerCase()) ? `${what} is the key of a public dev account` : undefined
+}
+
+/**
+ * Why LAUNCH_FEE_VARA is not acceptable, or undefined: the owners chose a small fee, above 0
+ * (M-05, OD-10: the first 1 VARA of each fee refills the reserve), and the contract caps it at 100.
+ */
+export function launchFeeProblem(feeVara: bigint): string | undefined {
+	if (feeVara === 0n) return 'LAUNCH_FEE_VARA must be above 0: a free launch leaves the spawn deposit and the daily quota unpaid (M-05)'
+	if (feeVara > 100n) return 'LAUNCH_FEE_VARA is capped at 100 by the contract'
+	return undefined
+}
+
+/**
+ * The pair code id checks against what the factory spawns (RCD-10): the code of every pair the
+ * factory lists must be `want`. No pairs means nothing to read: a warning, not a failure.
+ */
+export function pairCodeProblems(pairCodes: Array<[pair: string, code: string | null]>, want: string): { failures: string[]; warning?: string } {
+	if (pairCodes.length === 0) {
+		return { failures: [], warning: 'WARNING the RivrDEX factory lists no pairs: the code its pairs run could not be checked (the keeper checks each pair before depositing)' }
+	}
+	const failures = pairCodes
+		.filter(([, code]) => code === null || code.toLowerCase() !== want.toLowerCase())
+		.map(([pair, code]) => `RivrDEX pair ${pair} runs code ${code ?? '(none: program missing)'}, not the reviewed pair ${want}`)
+	return { failures }
+}
+
+/**
+ * Signatories that cannot pay the first approval of a multisig call (RCD-10). The first approver
+ * reserves `depositBase + threshold * depositFactor` until the call executes; with less than that
+ * plus the existential deposit free, `AcceptAdmin` through the multisig never starts.
+ */
+export function multisigDepositWarnings(
+	balances: Array<[signatory: string, free: bigint]>,
+	depositBase: bigint,
+	depositFactor: bigint,
+	existentialDeposit: bigint,
+	threshold = FINAL_ADMIN_THRESHOLD
+): string[] {
+	const need = depositBase + BigInt(threshold) * depositFactor + existentialDeposit
+	return balances
+		.filter(([, free]) => free < need)
+		.map(
+			([who, free]) =>
+				`WARNING signatory ${who} holds ${free} planck; the first approver of a multisig call reserves ` +
+				`${depositBase + BigInt(threshold) * depositFactor} planck (plus ${existentialDeposit} to stay alive): fund at least one signatory with ${need}`
+		)
+}
+
+/** What `TopUpReserve` must add so the free balance reaches `reserve`; 0 when it already does. */
+export function reserveTopUp(freeBalance: bigint, reserve: bigint): bigint {
+	return freeBalance >= reserve ? 0n : reserve - freeBalance
+}
+
 /** A whole number from the environment; anything else ("1e6", "-1", "12abc", "1.5") is fatal. */
 export function wholeNumber(name: string, raw: string | undefined, fallback?: string): bigint {
 	const v = raw?.trim() || fallback
@@ -100,6 +194,10 @@ export function multisigProblem(
 	// multisig nobody can sign for (review 2026-12-04, R-11).
 	const short = signatories.find((_, i) => keys[i].length !== 66)
 	if (short !== undefined) return `FINAL_ADMIN_SIGNATORIES: ${short.trim()} is not a 32-byte account (SS58, or 0x and 64 hex digits)`
+	for (const [i, k] of keys.entries()) {
+		const bad = signatoryKeyProblem(k)
+		if (bad) return `FINAL_ADMIN_SIGNATORIES: ${signatories[i].trim()} ${bad}`
+	}
 	if (keys.length !== FINAL_ADMIN_SIGNATORIES) return `FINAL_ADMIN_SIGNATORIES must list exactly ${FINAL_ADMIN_SIGNATORIES} addresses, got ${keys.length}`
 	if (new Set(keys).size !== keys.length) return 'FINAL_ADMIN_SIGNATORIES lists the same account twice'
 	if (keys.includes(deployer.toLowerCase())) return 'the deployer hot key must not be a FINAL_ADMIN signatory'

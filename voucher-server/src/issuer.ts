@@ -1,5 +1,5 @@
 import { HttpError } from './app.ts'
-import { describeError, isPoolRefusal, withTimeout } from './util.ts'
+import { describeError, isNotInPool, isPoolRefusal, withTimeout } from './util.ts'
 import type { DailyBudget, IssueLimiter, StateFile, VoucherRecord } from './rate-limit.ts'
 
 type Hex = `0x${string}`
@@ -25,9 +25,9 @@ export type IssuerChain<Tx = unknown> = {
 	issueTx(spender: Hex, planck: bigint, durationBlocks: number, programs: Hex[]): Promise<{ tx: Tx; predictedId: Hex }>
 	revokeTx(spender: string, voucherId: string): Tx
 	/**
-	 * Signs with the next free nonce, counting the issuer's transactions still in the pool
-	 * (`nonce: -1`), and resolves as soon as the pool accepted it. Rejects with `Rejected` when
-	 * the pool refuses it.
+	 * Signs with the next free nonce, counting the issuer's transactions still in the pool and
+	 * those in flight (`nonceManagedSend`, RCD-05), and resolves as soon as the pool accepted it.
+	 * Rejects with `Rejected` when the pool refuses it.
 	 */
 	send(tx: Tx): Promise<Submitted>
 	/** Every voucher `spender` holds, by id. */
@@ -264,7 +264,66 @@ export { describeError }
 
 /** The part of a polkadot-js extrinsic `submitTx` uses. */
 export type Signable<Result> = {
-	signAndSend(account: unknown, options: { nonce: number }, cb: (result: Result) => void): Promise<() => void>
+	signAndSend(account: unknown, options: { nonce: number } & Record<string, unknown>, cb: (result: Result) => void): Promise<() => void>
+	/** Set once signed: finds the transaction in the node's pool (RCD-03). */
+	readonly hash?: { toHex(): string }
+}
+
+/** A nonce and the era options to sign one transaction with (see `NonceSource`). */
+export type Signing = { nonce: number } & Record<string, unknown>
+
+/** What `nonceManagedSend` needs of `NonceSource`. */
+export type Nonces = {
+	take(): Promise<{ nonce: number; signing: Record<string, unknown> }>
+	settled(nonce: number): void
+	unknown(nonce: number, hash?: string): void
+	notInPool(nonce: number, hash?: string): Promise<void>
+}
+
+/**
+ * Sends every issuer transaction (issues and the sweeper's revokes) with a nonce from one
+ * `NonceSource` (re-check RCD-05). With `nonce: -1` polkadot-js asks the runtime's
+ * `AccountNonceApi`, which on Vara is the on-chain nonce and ignores the pool: two issuer
+ * transactions signed in one block got the same nonce and the second was refused (`1014`).
+ * The nonce is held until the transaction is in a block or refused; an unknown fate holds it
+ * until its era has ended.
+ */
+export function nonceManagedSend<Tx>(
+	nonces: Nonces,
+	submit: (tx: Tx, signing: Signing) => Promise<Submitted>,
+	hashOf: (tx: Tx) => string | undefined = (tx) => (tx as { hash?: { toHex(): string } }).hash?.toHex()
+): (tx: Tx) => Promise<Submitted> {
+	const fate = async (nonce: number, tx: Tx, e: unknown) => {
+		const message = e instanceof Rejected ? e.message : describeError(e)
+		if (e instanceof Rejected || isPoolRefusal(message)) nonces.settled(nonce)
+		else if (isNotInPool(message)) await nonces.notInPool(nonce, safeHash(hashOf, tx))
+		else nonces.unknown(nonce, safeHash(hashOf, tx))
+	}
+	return async (tx) => {
+		const { nonce, signing } = await nonces.take()
+		let submitted: Submitted
+		try {
+			submitted = await submit(tx, { ...signing, nonce })
+		} catch (e) {
+			await fate(nonce, tx, e)
+			throw e
+		}
+		submitted.included
+			.then(
+				() => nonces.settled(nonce),
+				(e) => fate(nonce, tx, e)
+			)
+			.catch(() => undefined)
+		return submitted
+	}
+}
+
+function safeHash<Tx>(hashOf: (tx: Tx) => string | undefined, tx: Tx): string | undefined {
+	try {
+		return hashOf(tx)
+	} catch {
+		return undefined
+	}
 }
 
 type TxResult<E, Ev> = {
@@ -274,14 +333,16 @@ type TxResult<E, Ev> = {
 }
 
 /**
- * Signs with the next free nonce (`nonce: -1`: the node counts the account's transactions
- * still in the pool, so a stuck one is never signed over) and resolves as soon as the pool
- * accepted the transaction. `included` settles when it is in a block, with `issuedId(events)`.
+ * Signs with `signing` (its nonce and era: see `nonceManagedSend`) and resolves as soon as the
+ * pool accepted the transaction. `included` settles when it is in a block, with
+ * `issuedId(events)`. `nonce: -1`, the default, is not pool-aware on Vara (RCD-05): use it only
+ * for a transaction that is alone in its block.
  */
 export function submitTx<E, Ev>(
 	tx: Signable<TxResult<E, Ev>>,
 	signer: unknown,
-	decode: { errorName: (e: E) => string; issuedId: (events: Ev[]) => Hex | undefined }
+	decode: { errorName: (e: E) => string; issuedId: (events: Ev[]) => Hex | undefined },
+	signing: Signing = { nonce: -1 }
 ): Promise<Submitted> {
 	let settle!: { resolve: (id: Hex | undefined) => void; reject: (e: unknown) => void }
 	const included = new Promise<Hex | undefined>((resolve, reject) => (settle = { resolve, reject }))
@@ -295,7 +356,7 @@ export function submitTx<E, Ev>(
 		unsub?.()
 	}
 	return tx
-		.signAndSend(signer, { nonce: -1 }, ({ status, dispatchError, events }) => {
+		.signAndSend(signer, signing, ({ status, dispatchError, events }) => {
 			if (dispatchError) finish(() => settle.reject(new Rejected(decode.errorName(dispatchError))))
 			else if (status.isInBlock) finish(() => settle.resolve(decode.issuedId(events)))
 			else if (status.isInvalid || status.isUsurped) finish(() => settle.reject(new Rejected(status.type)))

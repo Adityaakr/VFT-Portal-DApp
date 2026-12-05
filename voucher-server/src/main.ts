@@ -10,12 +10,12 @@ import { cryptoWaitReady } from '@polkadot/util-crypto'
 import { Sails } from 'sails-js'
 import { SailsIdlParser } from 'sails-js-parser'
 
-import { HttpError, type VoucherRoute, createHandler, healthy } from './app.ts'
+import { HttpError, type VoucherRoute, createHandler, healthProblems } from './app.ts'
 import { ReplayGuard } from './auth.ts'
-import { isDevChain, isDevSeed, isProduction, loadConfig } from './config.ts'
-import { Issuer, type IssuerChain, describeError, submitTx } from './issuer.ts'
-import { KEEPER_ERA_BLOCKS, Keeper, type LaunchpadPort, withTimeout } from './keeper.ts'
-import { DailyBudget, IssueLimiter, SlidingCap, StateFile } from './rate-limit.ts'
+import { VARA_MAINNET_GENESIS, isDevChain, isDevSeed, isProduction, loadConfig } from './config.ts'
+import { Issuer, type IssuerChain, describeError, nonceManagedSend, submitTx } from './issuer.ts'
+import { type Checkpoint, KEEPER_ERA_BLOCKS, Keeper, type LaunchpadPort, MAINNET_PAIR_CODE_ID, NonceSource, withTimeout } from './keeper.ts'
+import { DailyBudget, IssueLimiter, KeyedDailyBudget, SlidingCap, StateFile } from './rate-limit.ts'
 import { LaunchFeeGate, launchFeeFromConfig } from './launch-fee.ts'
 import { TimelockWatch } from './timelock.ts'
 import { turnstileGate } from './turnstile.ts'
@@ -29,6 +29,8 @@ const EXPIRY_MARGIN_BLOCKS = 2
 const SWEEP_MS = 60_000
 /** How often the wVARA pause state and role holders are read. */
 const WVARA_CHECK_MS = 60_000
+/** Accounts whose keys everybody has; their seeds, in any spelling, are refused off dev chains. */
+const DEV_ACCOUNTS = ['//Alice', '//Bob', '//Charlie', '//Dave', '//Eve', '//Ferdie']
 
 async function main() {
 	const cfg = loadConfig(process.env)
@@ -59,6 +61,14 @@ async function main() {
 	const runKeeper = cfg.mode !== 'api'
 	const issuer = cfg.issuerSeed === undefined ? undefined : await GearKeyring.fromSuri(cfg.issuerSeed)
 	const keeperSigner = cfg.keeperSeed === undefined ? undefined : await GearKeyring.fromSuri(cfg.keeperSeed)
+	// A dev account's key written as its raw hex seed is still a key everybody has (RCD-10).
+	if (!isDevChain(chainType, genesis)) {
+		const dev = new Set<string>()
+		for (const uri of DEV_ACCOUNTS) dev.add((await GearKeyring.fromSuri(uri)).address)
+		if ([issuer, keeperSigner].some((k) => k && dev.has(k.address))) {
+			throw new Error(`ISSUER_SEED / KEEPER_SEED is the key of a public dev account; refusing to use it on "${chain}"`)
+		}
+	}
 	// In split mode each process holds one key; the operator must still use two accounts.
 	if (issuer && keeperSigner && issuer.address === keeperSigner.address) {
 		throw new Error('ISSUER_SEED and KEEPER_SEED are the same account; their nonces would collide')
@@ -96,10 +106,25 @@ async function main() {
 	const limiter = new IssueLimiter(cfg.windowMs, store)
 	const budget = new DailyBudget(cfg.dailyBudgetPlanck, store.data.budget, () => store.save())
 	const replays = new ReplayGuard()
-	const perIp = new SlidingCap(3600_000, cfg.perIpPerHour)
-	const global = new SlidingCap(3600_000, cfg.globalPerHour)
+	// The hourly caps survive a restart (RCD-09): a restart must not hand out a fresh hour.
+	const capStore = (name: string) => ({ slot: (store.data.caps[name] ??= {}), save: saveQuietly })
+	const perIp = new SlidingCap(3600_000, cfg.perIpPerHour, Date.now, 10_000, store.ok ? capStore('perNetwork') : undefined)
+	const global = new SlidingCap(3600_000, cfg.globalPerHour, Date.now, 10_000, store.ok ? capStore('global') : undefined)
 	const attempts = new SlidingCap(60_000, cfg.requestsPerIpPerMinute)
+	const networkChecks = new SlidingCap(60_000, cfg.signatureChecksPerNetworkPerMinute)
+	const blockChecks = new SlidingCap(60_000, cfg.signatureChecksPerBlockPerMinute)
 	const verifications = new SlidingCap(1000, cfg.signatureChecksPerSecond)
+	// A network's first check in the minute: a CPU ceiling, not a share (RCD-01).
+	const firstVerifications = new SlidingCap(1000, cfg.signatureChecksPerSecond * 5)
+	// Gas sponsorship is off in production unless the owners turn it on (OD-11, RCD-08).
+	const sponsorship = cfg.sponsorship ?? (production ? 'off' : 'on')
+	if (runApi) {
+		console.log(
+			sponsorship === 'on'
+				? `[voucher] gas sponsorship is ON${production ? ' (SPONSORSHIP=on)' : ' (not production)'}`
+				: '[voucher] gas sponsorship is OFF: every POST /voucher gets 503 SPONSORSHIP_OFF. Set SPONSORSHIP=on to issue vouchers'
+		)
+	}
 	// IPs are logged only as a short hash, salted per process so it cannot be reversed by listing.
 	const logSalt = randomBytes(16)
 	const ipTag = (ip: string) => createHash('sha256').update(logSalt).update(ip).digest('hex').slice(0, 8)
@@ -109,7 +134,40 @@ async function main() {
 	sails.setApi(api)
 	sails.setProgramId(cfg.launchpad)
 	const launchpad = sails.services.Launchpad.queries
+
+	/**
+	 * The block a transaction's era starts at, chosen before signing so its end is known (R-07):
+	 * the finalized block, unless finality lags so far that an era from it would be nearly over;
+	 * then the best block. `best` lets a nonce go while finality stalls (RCD-03).
+	 */
+	const checkpoint = async (): Promise<Checkpoint> => {
+		const best = await read(api.rpc.chain.getHeader(), 'checkpoint')
+		const finalized = await read(api.rpc.chain.getHeader(await read(api.rpc.chain.getFinalizedHead(), 'finalized head')), 'checkpoint')
+		const lagging = best.number.toNumber() - finalized.number.toNumber() > KEEPER_ERA_BLOCKS / 2
+		const anchor = lagging ? best : finalized
+		const number = anchor.number.toNumber()
+		return {
+			number,
+			finalized: finalized.number.toNumber(),
+			best: best.number.toNumber(),
+			signing: {
+				blockHash: anchor.hash.toHex(),
+				era: api.registry.createType('ExtrinsicEra', { current: number, period: KEEPER_ERA_BLOCKS }),
+			},
+		}
+	}
+	/** Whether this node's pool holds the extrinsic with `hash` (RCD-03). */
+	const inPool = async (hash: string) =>
+		(await read(api.rpc.author.pendingExtrinsics(), 'pending extrinsics')).some((x) => x.hash.toHex() === hash)
 	async function startKeeper(keeperSigner: Awaited<ReturnType<typeof GearKeyring.fromSuri>>) {
+		// The pair code the keeper drives the pool into (C-02): the reviewed mainnet pair on
+		// mainnet unless PAIR_CODE_IDS says otherwise; elsewhere only when PAIR_CODE_IDS is set.
+		const pairCodeIds = cfg.pairCodeIds ?? (genesis.toLowerCase() === VARA_MAINNET_GENESIS ? [MAINNET_PAIR_CODE_ID] : undefined)
+		console.log(
+			pairCodeIds
+				? `[keeper] pairs must run code ${pairCodeIds.join(' or ')} before the keeper approves to or deposits into them`
+				: '[keeper] WARNING PAIR_CODE_IDS is not set: the code of a launch\'s pair is not checked before the keeper deposits into it'
+		)
 		// wVARA's pauser, admin, minter and burner are bridge accounts: watch them (H-04).
 		const wvaraAddress =
 			cfg.wvaraAddress ?? (await read(launchpad.Config().call(), 'Config').then(wvaraFromConfig, () => null))
@@ -140,25 +198,11 @@ async function main() {
 				head: async () => (await read(api.rpc.chain.getHeader(), 'head')).number.toNumber(),
 				balance: async () => (await read(api.balance.findOut(keeperSigner.address), 'keeper balance')).toBigInt(),
 				nextNonce: async () => (await read(api.rpc.system.accountNextIndex(keeperSigner.address), 'keeper nonce')).toNumber(),
-				// The era of each keeper transaction starts at this block, chosen before signing,
-				// so the keeper knows when it can no longer be included (R-07).
-				// The finalized block, unless finality lags so far that an era from it would be nearly
-				// over; then the best block (the hold is released by the finalized number anyway).
-				checkpoint: async () => {
-					const best = await read(api.rpc.chain.getHeader(), 'checkpoint')
-					const finalized = await read(api.rpc.chain.getHeader(await read(api.rpc.chain.getFinalizedHead(), 'finalized head')), 'checkpoint')
-					const lagging = best.number.toNumber() - finalized.number.toNumber() > KEEPER_ERA_BLOCKS / 2
-					const anchor = lagging ? best : finalized
-					const number = anchor.number.toNumber()
-					return {
-						number,
-						finalized: finalized.number.toNumber(),
-						signing: {
-							blockHash: anchor.hash.toHex(),
-							era: api.registry.createType('ExtrinsicEra', { current: number, period: KEEPER_ERA_BLOCKS }),
-						},
-					}
-				},
+				checkpoint,
+				inPool,
+				// The pair's code before the keeper approves to it and deposits into it (C-02).
+				codeIdOf: async (program) =>
+					(await read(api.program.exists(program), 'program exists')) ? await read(api.program.codeId(program), 'code id') : null,
 			},
 			sails.services.Launchpad as unknown as LaunchpadPort,
 			keeperSigner,
@@ -166,10 +210,20 @@ async function main() {
 				valuePerGas,
 				maxGas: cfg.keeperMaxGas,
 				budget: new DailyBudget(cfg.keeperDailyBudgetPlanck, store.ok ? store.data.keeperBudget : undefined, saveQuietly),
+				// A tenth of the day's budget per launch unless set (OD-7, RCD-04); kept across restarts.
+				launchBudget: new KeyedDailyBudget(
+					cfg.keeperLaunchBudgetPlanck ?? cfg.keeperDailyBudgetPlanck / 10n,
+					store.ok ? store.data.keeperLaunchBudgets : undefined,
+					saveQuietly
+				),
 				keepAlivePlanck: api.existentialDeposit.toBigInt(),
 				tipPlanck: cfg.keeperTipPlanck,
 				maxTipPlanck: cfg.keeperMaxTipPlanck,
+				tipCeilingBps: cfg.keeperTipCeilingBps,
 				fastRetries: cfg.keeperFastRetries,
+				hotPerTick: cfg.keeperHotPerTick,
+				stallBlocks: cfg.keeperStallBlocks,
+				pairCodeIds,
 				wvaraPaused: () => wvara.isKnownPaused(),
 			}
 		)
@@ -191,26 +245,47 @@ async function main() {
 		}, cfg.keeperMs)
 		// Events bring launches that need the keeper into the next pass, whatever the scan order.
 		const events = sails.services.Launchpad.events
-		const watch = (name: string, f: (e: Record<string, unknown>) => void) =>
-			events[name].subscribe(f).catch((e: unknown) => console.error(`[keeper] cannot watch ${name} events: ${describeError(e)}`))
+		const watch = (name: string, f: (e: Record<string, unknown>) => void) => {
+			// An event this launchpad's IDL does not have yet (GraduationRetry before the 2026-12
+			// interface batch) is skipped, not a crash.
+			if (!events[name]) return console.log(`[keeper] the launchpad IDL has no ${name} event; not watching it`)
+			return events[name].subscribe(f).catch((e: unknown) => console.error(`[keeper] cannot watch ${name} events: ${describeError(e)}`))
+		}
 		watch('Ready', (e) => keeper.wake(e.token as HexString))
 		watch('TradeStuck', (e) => keeper.wake(e.token as HexString))
 		watch('GraduationFailed', (e) => keeper.onGraduationFailed(e.token as HexString, e))
 		// A paused LP token deferred the LP burn: alert, then try BurnDeferredLp hourly (P3-04).
 		watch('LpBurnDeferred', (e) => keeper.onLpBurnDeferred(e.token as HexString, e.pair))
 		watch('LpBurned', (e) => keeper.wake(e.token as HexString))
+		// "Nothing left, run the step again": at a pair step, someone may be holding the pair (RCA-01).
+		watch('GraduationRetry', (e) => keeper.onGraduationRetry(e.token as HexString, e))
 		return { keeper, wvara, timelock }
 	}
 
 	async function startApi(issuer: Awaited<ReturnType<typeof GearKeyring.fromSuri>>) {
-		const send = (tx: SubmittableExtrinsic<'promise'>) =>
-			submitTx(tx, issuer, {
-				errorName: (e) => (e.isModule ? api.registry.findMetaError(e.asModule).name : e.type),
-				issuedId: (events) => {
-					const issued = events.find(({ event }) => api.events.gearVoucher.VoucherIssued.is(event))
-					return issued ? (issued.event.data[2].toHex() as HexString) : undefined
+		// Issues and revokes take their nonces from the node's count of the issuer's transactions,
+		// pool included, plus those still in flight: `nonce: -1` reads the on-chain nonce on Vara,
+		// so two issuer transactions in one block got the same one (RCD-05).
+		const issuerNonces = new NonceSource(
+			async () => (await read(api.rpc.system.accountNextIndex(issuer.address), 'issuer nonce')).toNumber(),
+			checkpoint,
+			KEEPER_ERA_BLOCKS,
+			{ inPool }
+		)
+		const send = nonceManagedSend<SubmittableExtrinsic<'promise'>>(issuerNonces, (tx, signing) =>
+			submitTx(
+				tx,
+				issuer,
+				{
+					errorName: (e) => (e.isModule ? api.registry.findMetaError(e.asModule).name : e.type),
+					issuedId: (events) => {
+						const issued = events.find(({ event }) => api.events.gearVoucher.VoucherIssued.is(event))
+						return issued ? (issued.event.data[2].toHex() as HexString) : undefined
+					},
 				},
-			})
+				signing
+			)
+		)
 
 		const chainForIssuer: IssuerChain<SubmittableExtrinsic<'promise'>> = {
 			owner: u8aToHex(issuer.publicKey),
@@ -283,7 +358,11 @@ async function main() {
 			perIp,
 			global,
 			attempts,
+			networkChecks,
+			blockChecks,
 			verifications,
+			firstVerifications,
+			sponsorship,
 			turnstile,
 			launchFee: (spender) => launchFee.check(spender),
 			queued: () => issuerService.queued,
@@ -295,7 +374,7 @@ async function main() {
 		return {
 			route,
 			issuer: u8aToHex(issuer.publicKey),
-			issuing: () => store.ok && !paused && turnstile.mode !== 'missing',
+			issuing: () => sponsorship === 'on' && store.ok && !paused && turnstile.mode !== 'missing',
 			turnstile: turnstile.mode,
 		}
 	}
@@ -309,28 +388,35 @@ async function main() {
 			origins: cfg.origins,
 			health: () => {
 				const keeperTickAgeMs = keeperPart?.keeper.lastTickAt ? Date.now() - keeperPart.keeper.lastTickAt : null
-				const ok = healthy(cfg.mode, {
+				const keeperStatus = keeperPart?.keeper.status()
+				const problems = healthProblems(cfg.mode, {
 					connected: api.isConnected,
 					keeperTickAgeMs,
 					keeperMs: cfg.keeperMs,
-					keeperCanSend: keeperPart?.keeper.status().canSend,
+					keeperCanSend: keeperStatus?.canSend,
+					keeperProblems: keeperStatus?.problems,
 				})
+				const ok = problems.length === 0
 				return {
 					status: ok ? 200 : 503,
 					body: {
 						ok,
+						// Why it is not ok (RCD-04): monitoring pages on these.
+						...(ok ? {} : { problems }),
 						mode: cfg.mode,
 						// What a browser needs to build the signed text (see auth.ts `sponsorMessage`).
 						genesis,
 						launchpad: cfg.launchpad,
 						// turnstile: on (a token is required), off, or missing (production without a
 						// secret: issuing is off). Not part of `ok`, so the keeper is never restarted for it.
-						...(apiPart ? { issuer: apiPart.issuer, issuing: apiPart.issuing(), turnstile: apiPart.turnstile } : {}),
+						...(apiPart
+							? { issuer: apiPart.issuer, sponsorship, issuing: apiPart.issuing(), turnstile: apiPart.turnstile }
+							: {}),
 						...(keeperPart
 							? {
 									keeperTickAgeMs,
 									// Balance, whether it can pay for its next message, launches it tracks.
-									keeper: keeperPart.keeper.status(),
+									keeper: keeperStatus,
 									// Paused wVARA blocks every listing and unwind; its role holders can
 									// mint, burn or pause it (H-04): pause state, roles and changes seen.
 									// Not part of `ok`: a restart would only reset the role baseline.

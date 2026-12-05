@@ -1,8 +1,8 @@
 import type { HexString } from '@gear-js/api'
 import type { KeyringPair } from '@polkadot/keyring/types'
 
-import type { DailyBudget } from './rate-limit.ts'
-import { describeError, isPoolRefusal, withTimeout } from './util.ts'
+import { type DailyBudget, KeyedDailyBudget } from './rate-limit.ts'
+import { describeError, isNotInPool, isPoolRefusal, withTimeout } from './util.ts'
 
 export { withTimeout }
 
@@ -26,6 +26,12 @@ export type LaunchView = {
 	pair?: string
 	/** The LP token was paused at `BurnLp`: the LP waits in the launchpad for `BurnDeferredLp` (P3-04). */
 	lp_burn_deferred?: boolean
+	/** The pool VARA has been wrapped into wVARA; an unwind of a launch that is not needs no wVARA. */
+	wrapped?: boolean
+	/** VARA the launch puts in its pool: what is at stake in its listing (sets its tip ceiling, RCD-04). */
+	pool_vara?: number | string | bigint
+	/** Blocks after which anyone may `Unwind` a `Stuck` launch (plan 5.1, OD-4); not sent by the keeper. */
+	stuck_timeout_blocks?: number | string
 }
 
 export type KeeperAction = 'graduate' | 'unwind' | 'reconcile' | 'burnlp' | 'none'
@@ -39,9 +45,9 @@ const UNWINDABLE_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'Appro
 /** States in which the keeper has nothing left to do. A trade in flight still needs a Reconcile. */
 const TERMINAL_STATES = ['Graduated', 'Aborted']
 /**
- * States the keeper drives forward. `Stuck` (the pair kept the pool's wVARA) is never graduated
- * (`Graduate` refuses it); like `Failed` it is unwound once its timeout has passed. Anything else
- * (Trading, or a state it does not know) only waits.
+ * States the keeper watches. `Stuck` (the pair kept the pool's wVARA) is never graduated
+ * (`Graduate` refuses it) and never unwound by the keeper (RCA-04): it is read in rotation so its
+ * ALERT repeats. Anything else (Trading, or a state it does not know) only waits.
  */
 const ACTIVE_STATES = ['Ready', 'Graduating', 'Failed', 'Stuck']
 
@@ -60,6 +66,20 @@ const WAIT_PANICS = ['WvaraBusy']
 const LOCK_LOST = 'the lock expired and another call took over'
 /** `CallError::Retry`: nothing landed and nothing changed; the step simply runs again. */
 const NOTHING_LANDED = 'nothing landed; run the step again'
+/**
+ * Steps at which a `Retry` means RivrDEX's pair refused or timed us out (another caller's
+ * operation held its lock, or it paused its LP token): a third party is delaying the listing, so
+ * it is treated like contention, with a rising tip and an ALERT (re-check RCA-01, plan 4.4).
+ */
+const PAIR_STEPS = ['AddLiquidity', 'BurnLp']
+/**
+ * Steps after the pair was pinned and before liquidity exists: the keeper approves our tokens
+ * to the pair and deposits into it, so it first checks the pair's code (C-02, plan 4.5).
+ */
+const PAIR_CHECK_STEPS = ['ApproveToken', 'ApproveWvara', 'AddLiquidity']
+/** The code of every pair the RivrDEX mainnet factory has created (contracts/launchpad/tests-wasm). */
+export const MAINNET_PAIR_CODE_ID = '0x8c0c03e478a0d73be8bfa6396cb2ba94eb06438d48d71a8416b7b3e17384d715'
+const ZERO_ACTOR = `0x${'00'.repeat(32)}`
 
 export function isContention(message: string): boolean {
 	return CONTENTION_PANICS.some((p) => message.includes(p))
@@ -73,6 +93,19 @@ export function isWait(message: string): boolean {
 function graduationFailure(err: unknown): { step?: unknown; reason?: unknown; retryable?: unknown } | undefined {
 	const e = err as Record<string, { step?: unknown; reason?: unknown; retryable?: unknown }> | null
 	return e?.graduationFailed ?? e?.GraduationFailed
+}
+
+/**
+ * A `GraduationRetry` answer of the new launchpad interface (plan 4.4, 10.2: "nothing left our
+ * hands, run the step again", without `Failed` or `failed_since`), however it is cased. Today's
+ * launchpad says the same with `GraduationFailed { reason: NOTHING_LANDED }`.
+ */
+function graduationRetry(err: unknown): { step?: unknown; reason?: unknown } | undefined {
+	const e = err as Record<string, { step?: unknown; reason?: unknown } | null> | null
+	const r = e?.graduationRetry ?? e?.GraduationRetry
+	if (r !== undefined) return r ?? {}
+	const failed = graduationFailure(err)
+	return failed && String(failed.reason ?? '') === NOTHING_LANDED ? failed : undefined
 }
 
 /**
@@ -128,6 +161,11 @@ export class Backoff {
 		return this.state.get(key)?.failures ?? 0
 	}
 
+	/** When `key` may be tried again (ms since epoch); 0 when it may now. */
+	nextAt(key: string): number {
+		return this.state.get(key)?.nextAt ?? 0
+	}
+
 	/** Failing for so long that an operator should look. */
 	alerting(key: string): boolean {
 		return this.failures(key) >= this.maxFailures
@@ -157,10 +195,12 @@ export function decide(launch: LaunchView, head: number): KeeperAction {
 			if (timedOut(launch, head) && unwindable) return 'unwind'
 			return launch.fail_retryable ? 'graduate' : 'none'
 		}
-		// The pair kept the pool: `Graduate` refuses, RivrDEX has the timeout to give the wVARA
-		// back, then the launch is unwound with whatever came back.
+		// The pair kept the pool. `Graduate` refuses it, and the keeper never unwinds it: one
+		// balance read would decide for good that the pool is lost, and with two Stuck launches
+		// the first to unwind would take the other's return (re-check RCA-04, owner decision
+		// OD-4). An operator follows the runbook; anyone may unwind it after its own timeout.
 		case 'Stuck':
-			return timedOut(launch, head) ? 'unwind' : 'none'
+			return 'none'
 		// Listed, but RivrDEX had paused the LP token at BurnLp: the LP still has to reach the
 		// dead address. `BurnDeferredLp` fails harmlessly while the LP token stays paused (P3-04).
 		case 'Graduated':
@@ -202,6 +242,17 @@ const READ_MS = 20_000
 /** A griefer who keeps forcing stuck trades gets at most one Reconcile per launch per this. */
 const RECONCILE_GAP_MS = 30_000
 const ALERT_EVERY_MS = 300_000
+/** A pair delaying a listing, a Stuck launch, a refused pair: ALERT once, then hourly while it lasts. */
+const HOURLY = 3_600_000
+/**
+ * The wVARA monitor reads the pause once a minute (about 20 blocks): a pause the keeper first
+ * sees at block B may have begun this many blocks earlier (RCD-06).
+ */
+const PAUSE_NOTICE_BLOCKS = 40
+/** `Graduate` attempts after a wVARA pause for a launch whose failure fell inside it (RCD-06). */
+const PAUSE_RETRIES = 3
+/** Pause windows remembered for RCD-06. */
+const PAUSES_KEPT = 16
 /**
  * A deferred LP burn is tried again this long after a failed attempt: it fails (and costs a
  * failed message's gas) for as long as RivrDEX keeps the LP token paused (P3-04).
@@ -213,6 +264,15 @@ const DEFERRED_LISTED = 20
 /** JSON for log lines: bigints as decimal strings. */
 const toJson = (v: unknown) => JSON.stringify(v, (_, x) => (typeof x === 'bigint' ? x.toString() : x))
 
+/** The hash of a signed keeper transaction, when the builder exposes it. */
+function txHash(tx: KeeperTx): string | undefined {
+	try {
+		return tx.extrinsic?.hash.toHex()
+	} catch {
+		return undefined
+	}
+}
+
 /** One keeper message as sails-js builds it (the subset the keeper uses). */
 export type KeeperTx = {
 	withAccount(account: KeyringPair, options?: { nonce?: number; tip?: bigint } & Record<string, unknown>): unknown
@@ -220,6 +280,8 @@ export type KeeperTx = {
 	calculateGas(): Promise<unknown>
 	readonly gasInfo: { min_limit: { toString(): string } } | undefined
 	signAndSend(): Promise<{ response: () => Promise<unknown> }>
+	/** The extrinsic, signed once `signAndSend` has run: its hash finds it in the node's pool (RCD-03). */
+	readonly extrinsic?: { hash: { toHex(): string } }
 }
 
 /** The launchpad service as sails-js exposes it (the subset the keeper uses). */
@@ -245,9 +307,29 @@ export type KeeperChain = {
 	 * finalized block number now.
 	 */
 	checkpoint(): Promise<Checkpoint>
+	/** Whether the node's pool holds the extrinsic with this hash (`author_pendingExtrinsics`, RCD-03). */
+	inPool?(hash: string): Promise<boolean>
+	/** The code id a program runs, or null when there is no such program (C-02, plan 4.5). */
+	codeIdOf?(program: HexString): Promise<string | null>
 }
 
-export type Checkpoint = { number: number; finalized: number; signing: Record<string, unknown> }
+/**
+ * `number` is the block a transaction's era is anchored on, `finalized` the finalized block and
+ * `best` (when known; else `number`) the best block, all read before signing.
+ */
+export type Checkpoint = { number: number; finalized: number; best?: number; signing: Record<string, unknown> }
+
+export type NonceSourceOptions = {
+	/** Whether the node's pool still holds an extrinsic; lets a nonce go once it does not (RCD-03). */
+	inPool?: (hash: string) => Promise<boolean>
+	/** Told when the best block runs more than half an era ahead of the finalized one (RCD-03). */
+	onLag?: (best: number, finalized: number) => void
+	/**
+	 * Blocks past the end of its era, counted on the best chain, after which a nonce of unknown fate
+	 * is free even while finality stalls; default one era.
+	 */
+	releaseAfterBlocks?: number
+}
 
 /**
  * Blocks a keeper transaction stays valid (its mortal era, from a checkpoint the keeper chose).
@@ -273,27 +355,42 @@ export const KEEPER_ERA_BLOCKS = 64
  * from the pool) is handed out again once nothing of ours holds it.
  */
 export class NonceSource {
-	/** Held nonces: the checkpoint their transaction's era starts from, and their fate. */
-	private held = new Map<number, { fate: 'sending' | 'unknown'; from: number }>()
+	/** Held nonces: the checkpoint their transaction's era starts from, their fate and hash. */
+	private held = new Map<number, { fate: 'sending' | 'unknown'; from: number; hash?: string }>()
 	private queue: Promise<unknown> = Promise.resolve()
+	private readonly releaseAfter: number
 
 	constructor(
 		private readonly readNonce: () => Promise<number>,
 		private readonly readCheckpoint: () => Promise<Checkpoint>,
-		private readonly eraBlocks = KEEPER_ERA_BLOCKS
-	) {}
+		private readonly eraBlocks = KEEPER_ERA_BLOCKS,
+		private readonly opts: NonceSourceOptions = {}
+	) {
+		this.releaseAfter = opts.releaseAfterBlocks ?? eraBlocks
+	}
 
 	/** A nonce and the era options for a transaction to be signed with them. */
 	take(): Promise<{ nonce: number; signing: Record<string, unknown> }> {
 		const run = this.queue.then(async () => {
 			const checkpoint = await this.readCheckpoint()
+			const best = checkpoint.best ?? checkpoint.number
+			if (best - checkpoint.finalized > this.eraBlocks / 2) this.opts.onLag?.(best, checkpoint.finalized)
 			const chain = await this.readNonce()
 			for (const [n, h] of this.held) {
-				// Only the end of its era frees a nonce of unknown fate: the node also counts a
+				if (h.fate !== 'unknown') continue
+				// The end of its era frees a nonce of unknown fate: the node also counts a
 				// transaction merely ready in its pool, and that one can still drop out. An era
 				// from block B ends at B + period; compared with the finalized number, which no
 				// reorganisation takes back, with one more block of margin.
-				if (h.fate === 'unknown' && h.from + this.eraBlocks + 1 < checkpoint.finalized) this.held.delete(n)
+				if (h.from + this.eraBlocks + 1 < checkpoint.finalized) {
+					this.held.delete(n)
+					continue
+				}
+				// Finality can stall while blocks go on (RCD-03b): then the best chain decides, once it
+				// is `releaseAfter` blocks past the era's end and the pool does not hold the transaction.
+				// Only a reorganisation deeper than that could still include it, and a nonce handed out
+				// twice costs one refused transaction, never a double spend.
+				if (best > h.from + this.eraBlocks + this.releaseAfter && !(await this.stillInPool(h.hash))) this.held.delete(n)
 			}
 			let n = chain
 			while (this.held.has(n)) n++
@@ -310,9 +407,32 @@ export class NonceSource {
 	}
 
 	/** Its fate is unknown (a timeout, a lost connection): held until its era has ended. */
-	unknown(nonce: number) {
+	unknown(nonce: number, hash?: string) {
 		const h = this.held.get(nonce)
-		if (h) h.fate = 'unknown'
+		if (!h) return
+		h.fate = 'unknown'
+		if (hash) h.hash = hash
+	}
+
+	/**
+	 * The node said the transaction did not enter its pool (`1016 Immediately Dropped`, `1002`,
+	 * `1015`). Free at once when its pending extrinsics confirm it, else held like an unknown fate
+	 * (RCD-03): one such answer no longer parks every later message for an era.
+	 */
+	async notInPool(nonce: number, hash?: string) {
+		if (hash && this.opts.inPool && !(await this.stillInPool(hash))) this.settled(nonce)
+		else this.unknown(nonce, hash)
+	}
+
+	/** Whether the pool may still hold `hash`; true when the node does not answer. */
+	private async stillInPool(hash?: string): Promise<boolean> {
+		// Nothing to ask: past the era on the best chain is all that can be known.
+		if (!hash || !this.opts.inPool) return false
+		try {
+			return await withTimeout(this.opts.inPool(hash), READ_MS, 'pending extrinsics')
+		} catch {
+			return true
+		}
 	}
 }
 
@@ -321,21 +441,42 @@ export type KeeperOptions = {
 	valuePerGas: bigint
 	/** Ceiling for one message's gas, and the amount used when estimation fails. */
 	maxGas: bigint
-	/** What the keeper may spend per UTC day; beyond it the keeper only logs. */
+	/** What the keeper may spend per UTC day; beyond it the keeper only logs, and /health is red. */
 	budget: DailyBudget
+	/**
+	 * What the keeper may spend on one launch per UTC day; default a tenth of `budget`, in memory.
+	 * A launch that spent its share is held while the others go on (RCD-04, owner decision OD-7).
+	 */
+	launchBudget?: KeyedDailyBudget
 	/** Balance that must stay in the account on top of one message's gas. */
 	keepAlivePlanck: bigint
 	/** Tip on every keeper transaction, so a 1-planck tip cannot order a griefer ahead of it (H-01). */
 	tipPlanck: bigint
-	/** The tip doubles with each consecutive failed or contested attempt on a launch, up to this. */
+	/**
+	 * The tip doubles with each consecutive failed or contested attempt on a launch, up to the
+	 * launch's ceiling: this, or `tipCeilingBps` of its pool VARA when that is more, and never more
+	 * than the launch's budget has left (RCD-04).
+	 */
 	maxTipPlanck: bigint
+	/** Basis points of a launch's pool VARA its tip may reach per message (OD-7: 10 = 0.1 %). */
+	tipCeilingBps?: number
+	/** Blocks a launch may go without progress while the keeper sends for it before /health is red. */
+	stallBlocks?: number
+	/**
+	 * Code ids (lower-case 0x hex) a pair may run for the keeper to approve and deposit into it
+	 * (C-02, plan 4.5); undefined: not checked.
+	 */
+	pairCodeIds?: string[]
 	/** Own failures retried in the very next block before backing off. */
 	fastRetries?: number
 	/** Launches found since the last pass, read per pass. */
 	newPerTick?: number
 	/** Launches still trading, re-read per pass in rotation (events bring the urgent ones sooner). */
 	coldPerTick?: number
-	/** Launches the keeper is driving, read per pass at most. */
+	/**
+	 * Launches the keeper is driving, read per pass at most: the ones with something to do first,
+	 * then the ones only waiting (Stuck, backing off, held), in rotation (RCD-02).
+	 */
 	hotPerTick?: number
 	readConcurrency?: number
 	/** Keeper messages awaiting their block or reply at once. */
@@ -404,6 +545,34 @@ async function mapLimit<T, R>(items: T[], limit: number, f: (t: T) => Promise<R>
 	return out
 }
 
+/** Up to `n` of `items`, starting at `start` (wrapping), and where the next call should start. */
+function rotating<T>(items: T[], start: number, n: number): { taken: T[]; next: number } {
+	if (!items.length || n <= 0) return { taken: [], next: start }
+	const k = Math.min(n, items.length)
+	const from = start % items.length
+	return { taken: Array.from({ length: k }, (_, i) => items[(from + i) % items.length]), next: from + k }
+}
+
+/** A planck amount as sails-js decodes it; 0 for anything else. */
+function planckOf(v: unknown): bigint {
+	try {
+		if (typeof v === 'bigint') return v
+		if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) return BigInt(v)
+		if (typeof v === 'string' && /^(\d+|0x[0-9a-fA-F]+)$/.test(v)) return BigInt(v)
+	} catch {
+		// fall through
+	}
+	return 0n
+}
+
+/** The next UTC midnight after `ms`. */
+function nextUtcMidnight(ms: number): number {
+	const d = new Date(ms)
+	return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1)
+}
+
+const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10)
+
 /** The gas estimate already hit another message's lock: sending now would only panic. */
 class ContendedError extends Error {}
 /** The gas estimate found wVARA busy with another launch: wait, nothing to send yet. */
@@ -450,8 +619,32 @@ export class Keeper {
 	/** The `failed_since` already examined per launch. */
 	private readonly seenFailure = new Map<HexString, string>()
 	private readonly unknownStates = new Set<string>()
-	/** `token:failed_since` of Stuck launches already reported. */
-	private readonly stuckSeen = new Set<string>()
+	/**
+	 * Driven launches with nothing to do now, and from when (ms) they may have: `Infinity` means
+	 * only in rotation (RCD-02). Absent: read every pass.
+	 */
+	private readonly waitingUntil = new Map<HexString, number>()
+	private dueCursor = 0
+	private idleCursor = 0
+	/** Each launch's pool VARA, last read: what its tip ceiling scales with (RCD-04). */
+	private readonly poolVara = new Map<HexString, bigint>()
+	/** Cost of the keeper's messages per launch that may have been paid since the last balance read. */
+	private unmetered = new Map<HexString, bigint>()
+	/** Per launch: its state and step as last read, since when, and the keeper's messages since. */
+	private readonly progress = new Map<HexString, { key: string; since: number; sends: number }>()
+	/** Code id per pair already read (null: no such program). */
+	private readonly pairCodes = new Map<string, string | null>()
+	/** Launches held because their own budget for the day (the UTC day named) is spent. */
+	private readonly heldForBudget = new Map<HexString, string>()
+	/** The UTC day on which the global budget was found spent, until a message fits again. */
+	private budgetSpentOn?: string
+	private finalityLag?: { best: number; finalized: number; at: number }
+	/** Block the current wVARA pause counts from (`-Infinity`: it began before the keeper saw wVARA). */
+	private pauseStart?: number
+	private sawUnpaused = false
+	private readonly pauses: Array<{ from: number; to: number }> = []
+	/** `token:failed_since` → Graduate attempts after a pause that the failure fell inside (RCD-06). */
+	private readonly pauseRetries = new Map<string, number>()
 	/** When a launch's wait for wVARA was last logged. */
 	private readonly waitLogged = new Map<HexString, number>()
 	/** Graduated launches whose LP burn was deferred (P3-04), and the keeper's attempts to finish it. */
@@ -466,7 +659,11 @@ export class Keeper {
 	private canSend = true
 	private readonly meter = new SpendMeter()
 	private readonly nonces: NonceSource
-	private readonly o: Required<Omit<KeeperOptions, 'budget'>> & { budget: DailyBudget }
+	private readonly o: Required<Omit<KeeperOptions, 'budget' | 'launchBudget' | 'pairCodeIds'>> & {
+		budget: DailyBudget
+		launchBudget: KeyedDailyBudget
+		pairCodeIds?: string[]
+	}
 
 	constructor(
 		private readonly chain: KeeperChain,
@@ -486,12 +683,26 @@ export class Keeper {
 			replyTimeoutMs: 120_000,
 			now: Date.now,
 			wvaraPaused: () => false,
+			tipCeilingBps: 10,
+			stallBlocks: 100,
 			...opts,
+			launchBudget: opts.launchBudget ?? new KeyedDailyBudget(opts.budget.limit / 10n, {}, () => {}, opts.now ?? Date.now),
 		}
 		this.backoff = new Backoff(6_000, 3_600_000, 12, this.o.now, this.o.fastRetries)
 		this.nonces = new NonceSource(
 			() => this.read(this.chain.nextNonce(), 'keeper nonce'),
-			() => this.read(this.chain.checkpoint(), 'checkpoint')
+			() => this.read(this.chain.checkpoint(), 'checkpoint'),
+			KEEPER_ERA_BLOCKS,
+			{
+				inPool: this.chain.inPool ? (hash) => this.chain.inPool!(hash) : undefined,
+				onLag: (best, finalized) => {
+					this.finalityLag = { best, finalized, at: this.o.now() }
+					this.alert(
+						'finality',
+						`finality lags: best block ${best}, finalized ${finalized}. Keeper nonces of unknown fate are released on the best chain once their era is over`
+					)
+				},
+			}
 		)
 	}
 
@@ -499,11 +710,11 @@ export class Keeper {
 		return withTimeout(p, READ_MS, what)
 	}
 
-	/** Logs a line an operator must act on, at most once per `ALERT_EVERY_MS` per kind. */
-	private alert(kind: string, msg: string) {
+	/** Logs a line an operator must act on, at most once per `everyMs` per kind. */
+	private alert(kind: string, msg: string, everyMs = ALERT_EVERY_MS) {
 		const now = this.o.now()
 		const last = this.alerted.get(kind)
-		if (last !== undefined && now - last < ALERT_EVERY_MS) return
+		if (last !== undefined && now - last < everyMs) return
 		this.alerted.set(kind, now)
 		this.log(`[keeper] ALERT ${msg}`)
 	}
@@ -514,7 +725,21 @@ export class Keeper {
 
 	/** Something happened to `token` (an event): read it in the next pass, whatever it was. */
 	wake(token: HexString) {
-		this.setPlace(token.toLowerCase() as HexString, 'hot')
+		const t = token.toLowerCase() as HexString
+		this.setPlace(t, 'hot')
+		this.waitingUntil.delete(t)
+	}
+
+	/**
+	 * A `GraduationRetry` event (new launchpad interface, plan 4.4): a step answered "nothing left,
+	 * run it again" without failing the launch. At a pair step, from a message the keeper did not
+	 * send, it means a third party is holding the pair up: ALERT at once and hourly (RCA-01).
+	 */
+	onGraduationRetry(token: HexString, detail: { step?: unknown; reason?: unknown } = {}) {
+		const t = token.toLowerCase() as HexString
+		this.wake(t)
+		if (this.inflight.has(t) || !PAIR_STEPS.includes(String(detail.step))) return
+		this.pairAlert(t, String(detail.step), `${String(detail.reason ?? '?')}, in a message the keeper did not send`)
 	}
 
 	/**
@@ -580,15 +805,31 @@ export class Keeper {
 		}
 	}
 
-	/** The launches this pass reads: driven ones, new ones, and a slice of the trading ones. */
+	/**
+	 * The launches this pass reads: driven ones, new ones, and a slice of the trading ones. Driven
+	 * launches with something to do come first; those only waiting (Stuck, a backoff not yet due,
+	 * one that cannot be retried, held for its budget or a wVARA pause) share what is left of
+	 * `hotPerTick`, in rotation. Both groups rotate, so no number of launches ahead of it keeps a
+	 * launch from being read (RCD-02).
+	 */
 	private pick(): HexString[] {
-		const hot: HexString[] = []
+		const now = this.o.now()
+		const due: HexString[] = []
+		const waiting: HexString[] = []
 		const fresh: HexString[] = []
 		for (const [t, p] of this.place) {
 			if (this.inflight.has(t)) continue
-			if (p === 'hot' && hot.length < this.o.hotPerTick) hot.push(t)
-			else if (p === 'fresh' && fresh.length < this.o.newPerTick) fresh.push(t)
+			if (p === 'hot') {
+				const until = this.waitingUntil.get(t)
+				if (until === undefined || now >= until) due.push(t)
+				else waiting.push(t)
+			} else if (p === 'fresh' && fresh.length < this.o.newPerTick) fresh.push(t)
 		}
+		const first = rotating(due, this.dueCursor, this.o.hotPerTick)
+		this.dueCursor = first.next
+		const rest = rotating(waiting, this.idleCursor, this.o.hotPerTick - first.taken.length)
+		this.idleCursor = rest.next
+		const hot = [...first.taken, ...rest.taken]
 		const cold: HexString[] = []
 		for (let scanned = 0; scanned < this.tokens.length && cold.length < this.o.coldPerTick; scanned++) {
 			const t = this.tokens[this.cursor]
@@ -625,12 +866,96 @@ export class Keeper {
 		this.backoff.reset(`${token}:graduate`)
 	}
 
+	/**
+	 * Follows wVARA's pause: the window of each pause, so a failure stamped inside one is not
+	 * taken as the launch's own (RCD-06). A pause first seen at block B may have begun up to
+	 * `PAUSE_NOTICE_BLOCKS` earlier; one already on when the keeper started has no known start.
+	 */
+	private trackPause(paused: boolean) {
+		if (paused) {
+			this.pauseStart ??= this.sawUnpaused ? this.lastHead - PAUSE_NOTICE_BLOCKS : -Infinity
+			return
+		}
+		if (this.pauseStart !== undefined) {
+			this.pauses.push({ from: this.pauseStart, to: this.lastHead })
+			if (this.pauses.length > PAUSES_KEPT) this.pauses.shift()
+			this.pauseStart = undefined
+			// Everything held for the pause is read again at once.
+			this.waitingUntil.clear()
+		}
+		this.sawUnpaused = true
+	}
+
+	/** The launch's `failed_since` falls inside a wVARA pause (the current one or a past one). */
+	private failedDuringPause(info: LaunchView): boolean {
+		if (info.failed_since === null || info.failed_since === undefined) return false
+		const at = Number(info.failed_since)
+		if (this.pauseStart !== undefined && at >= this.pauseStart) return true
+		return this.pauses.some((p) => at >= p.from && at <= p.to)
+	}
+
+	/** Whether `action` moves wVARA: a graduation step, or an unwind of a launch that may hold wVARA. */
+	private needsWvara(action: KeeperAction, info: LaunchView): boolean {
+		return action === 'graduate' || (action === 'unwind' && info.wrapped !== false)
+	}
+
+	/** Notes the launch's state and step; a change is progress (RCD-04). */
+	private trackProgress(token: HexString, info: LaunchView) {
+		if (isTerminal(info)) {
+			this.progress.delete(token)
+			return
+		}
+		const key = `${info.state}/${info.step}/${info.busy ? 'busy' : ''}/${String(info.failed_since ?? '')}`
+		const p = this.progress.get(token)
+		if (!p || p.key !== key) this.progress.set(token, { key, since: this.lastHead, sends: 0 })
+	}
+
+	/**
+	 * Whether the keeper may approve to and deposit into this launch's pair: its code id must be
+	 * one of `pairCodeIds` (C-02, plan 4.5). A rogue pair registered at the factory would pass the
+	 * launchpad's own checks; this catches it before the keeper drives the pool into it. Advisory
+	 * (anyone may call `Graduate`), so a refusal is an ALERT for people to act on.
+	 */
+	private async pairAllowed(token: HexString, info: LaunchView): Promise<boolean> {
+		const ids = this.o.pairCodeIds
+		if (!ids || !PAIR_CHECK_STEPS.includes(info.step)) return true
+		const pair = typeof info.pair === 'string' ? info.pair.toLowerCase() : ''
+		// No pair yet: FindOrCreatePair has not run, and it is what pins one.
+		if (!/^0x[0-9a-f]{64}$/.test(pair) || pair === ZERO_ACTOR) return true
+		let code = this.pairCodes.get(pair)
+		if (code === undefined) {
+			if (!this.chain.codeIdOf) {
+				this.alert('pair-code', `PAIR_CODE_IDS is set but the keeper cannot read code ids: not driving ${token} at ${info.step}`, HOURLY)
+				return false
+			}
+			try {
+				const read = await this.read(this.chain.codeIdOf(pair as HexString), 'pair code id')
+				code = read === null ? null : read.toLowerCase()
+				// A program never changes its code: one read per pair.
+				this.pairCodes.set(pair, code)
+			} catch (e) {
+				this.log(`[keeper] cannot read the code id of pair ${pair} of ${token}: ${describeError(e)}; not driving it this pass`)
+				return false
+			}
+		}
+		if (code !== null && ids.includes(code)) return true
+		this.alert(
+			`pair-code:${token}`,
+			`refusing to drive the graduation of ${token} at ${info.step}: its pair ${pair} runs code ${code ?? '(no program)'}, ` +
+				`not one of PAIR_CODE_IDS (${ids.join(', ')}). It may be a rogue pair (C-02): check it before anyone sends Graduate`,
+			HOURLY
+		)
+		return false
+	}
+
 	/** One pass; returns the messages it sent (their outcome is logged when it arrives). */
 	async tick(head?: number): Promise<Dispatched[]> {
 		if (this.running) return []
 		this.running = true
 		try {
 			this.lastHead = head ?? (await this.read(this.chain.head(), 'head'))
+			const paused = this.o.wvaraPaused()
+			this.trackPause(paused)
 			await this.refreshTokens()
 			await this.refreshBalance()
 			const picked = this.pick()
@@ -655,6 +980,9 @@ export class Keeper {
 				this.classify(token, info)
 				this.checkFailure(token, info)
 				this.trackDeferral(token, info)
+				this.trackProgress(token, info)
+				if (info.pool_vara !== undefined) this.poolVara.set(token, planckOf(info.pool_vara))
+				this.waitingUntil.delete(token)
 				let action = decide(info, this.lastHead)
 				if (info.state === 'Failed' && !info.fail_retryable && action === 'none') {
 					this.alert(
@@ -666,17 +994,59 @@ export class Keeper {
 				if (action === 'unwind' && info.state === 'Failed' && info.fail_retryable && !this.backoff.ready(`${token}:unwind`)) {
 					action = 'graduate'
 				}
+				// A failure stamped while wVARA was paused is the pause's, not the launch's: after the
+				// resume the keeper tries to list it before it unwinds it, and while the pause lasts it
+				// waits rather than unwind (RCD-06).
+				let pauseRetry: string | undefined
+				if (action === 'unwind' && info.state === 'Failed' && info.fail_retryable && this.failedDuringPause(info)) {
+					const key = `${token}:${String(info.failed_since)}`
+					if (paused) {
+						this.waitingUntil.set(token, Infinity)
+						continue
+					}
+					if ((this.pauseRetries.get(key) ?? 0) < PAUSE_RETRIES) {
+						action = 'graduate'
+						pauseRetry = key
+					}
+				}
 				if (info.state === 'Stuck') this.reportStuck(token, info)
-				if (action === 'none' || this.inflight.has(token)) continue
+				if (action === 'none') {
+					// Waiting for a lock or a trade to expire is a matter of blocks: read it every pass.
+					if (!info.busy && !info.lock) this.waitingUntil.set(token, Infinity)
+					continue
+				}
+				if (this.inflight.has(token)) continue
 				if (action === 'burnlp') {
 					// Hourly, whatever the failures: it fails until RivrDEX resumes the LP token.
-					if ((this.deferred.get(token)?.nextAttemptAt ?? 0) > this.o.now()) continue
-				} else if (!this.backoff.ready(`${token}:${action}`)) continue
-				// A paused wVARA fails every step that moves it and every unwind, and a failed step
-				// starts the unwind clock: wait for it to resume (the monitor raises the ALERT). The
-				// deferred LP burn does not touch wVARA.
-				if (action !== 'reconcile' && action !== 'burnlp' && this.o.wvaraPaused()) continue
-				if (this.inflight.size >= this.o.maxInFlight) break
+					const at = this.deferred.get(token)?.nextAttemptAt ?? 0
+					if (at > this.o.now()) {
+						this.waitingUntil.set(token, at)
+						continue
+					}
+				} else if (!this.backoff.ready(`${token}:${action}`)) {
+					this.waitingUntil.set(token, this.backoff.nextAt(`${token}:${action}`))
+					continue
+				}
+				// A paused wVARA fails every step that moves it, and the unwind of a launch that holds
+				// wVARA: wait for it to resume (the monitor raises the ALERT). Reconcile, the deferred
+				// LP burn and the unwind of a launch that never wrapped do not touch wVARA (RCD-06).
+				if (paused && this.needsWvara(action, info)) {
+					this.waitingUntil.set(token, Infinity)
+					continue
+				}
+				// Held for the rest of the UTC day: its own budget is spent (RCD-04).
+				if (this.heldForBudget.get(token) === utcDay(this.o.now())) {
+					this.waitingUntil.set(token, nextUtcMidnight(this.o.now()))
+					continue
+				}
+				if (action === 'graduate' && !(await this.pairAllowed(token, info))) {
+					this.waitingUntil.set(token, Infinity)
+					continue
+				}
+				// Every launch read is still classified; one that finds no free slot is sent for in a
+				// later pass (the driven set rotates, RCD-02).
+				if (this.inflight.size >= this.o.maxInFlight) continue
+				if (pauseRetry) this.pauseRetries.set(pauseRetry, (this.pauseRetries.get(pauseRetry) ?? 0) + 1)
 				if (action === 'unwind') {
 					this.alert(
 						`unwind:${token}`,
@@ -684,6 +1054,9 @@ export class Keeper {
 					)
 				}
 				this.dispatch(token, action)
+				const p = this.progress.get(token)
+				// The deferred LP burn fails by design while RivrDEX keeps the LP token paused.
+				if (p && action !== 'burnlp') p.sends++
 				sent.push({ token, action })
 			}
 			this.lastTickAt = this.o.now()
@@ -693,12 +1066,34 @@ export class Keeper {
 		}
 	}
 
-	/** Charges the budget with what the account really spent since the last pass (net of refunds). */
+	/**
+	 * Charges the budget with what the account really spent since the last pass (net of refunds),
+	 * and each launch's budget with its share of it: in proportion to the cost of the keeper's
+	 * messages for it that may have been paid meanwhile (RCD-04). Refunds are credited to the
+	 * global budget only, so a launch's share is never understated.
+	 */
 	private async refreshBalance() {
-		this.balance = await this.read(this.chain.balance(), 'keeper balance')
+		const weights = this.unmetered
+		this.unmetered = new Map()
+		try {
+			this.balance = await this.read(this.chain.balance(), 'keeper balance')
+		} catch (e) {
+			for (const [t, w] of weights) this.unmetered.set(t, (this.unmetered.get(t) ?? 0n) + w)
+			throw e
+		}
 		const spent = this.meter.observe(this.balance)
 		if (spent > 0n) this.o.budget.spend(spent)
 		else if (spent < 0n) this.o.budget.refund(-spent)
+		if (spent <= 0n || !weights.size) return
+		const entries = [...weights]
+		const total = entries.reduce((a, [, w]) => a + w, 0n)
+		if (total <= 0n) return
+		let given = 0n
+		entries.forEach(([t, w], i) => {
+			const share = i === entries.length - 1 ? spent - given : (spent * w) / total
+			given += share
+			this.o.launchBudget.spend(t, share)
+		})
 	}
 
 	/** Resolves when every message sent so far has its outcome. */
@@ -713,22 +1108,65 @@ export class Keeper {
 		this.inflight.set(token, job)
 	}
 
-	private tipFor(token: HexString): bigint {
-		const doublings = BigInt(Math.min(this.streak.get(token) ?? 0, 30))
-		const tip = this.o.tipPlanck << doublings
-		return tip < this.o.maxTipPlanck ? tip : this.o.maxTipPlanck
+	/**
+	 * The most the keeper tips for one message of this launch: `maxTipPlanck`, or `tipCeilingBps`
+	 * of its pool VARA when that is more. What is at stake sets the price of outbidding the keeper,
+	 * not one fixed setting (RCD-04, OD-7); `send` also keeps it within the launch's budget.
+	 */
+	private tipCeiling(token: HexString): bigint {
+		const byPool = ((this.poolVara.get(token) ?? 0n) * BigInt(this.o.tipCeilingBps)) / 10_000n
+		return byPool > this.o.maxTipPlanck ? byPool : this.o.maxTipPlanck
 	}
 
-	/** A launch whose pair kept its pool: one ALERT, and when it can be unwound. */
+	private tipFor(token: HexString): bigint {
+		const doublings = BigInt(Math.min(this.streak.get(token) ?? 0, 64))
+		const tip = this.o.tipPlanck << doublings
+		const ceiling = this.tipCeiling(token)
+		return tip < ceiling ? tip : ceiling
+	}
+
+	/**
+	 * A launch whose pair kept its pool: an ALERT, repeated hourly while it lasts. The keeper never
+	 * unwinds it (RCA-04, OD-4): one balance read must not write the pool off for good.
+	 */
 	private reportStuck(token: HexString, info: LaunchView) {
-		const key = `${token}:${String(info.failed_since)}`
-		if (this.stuckSeen.has(key)) return
-		this.stuckSeen.add(key)
-		const at = info.failed_since === null ? '?' : Number(info.failed_since) + Number(info.graduation_timeout_blocks)
-		this.log(
-			`[keeper] ALERT launch ${token} is Stuck: the pair kept the pool's wVARA without minting liquidity ` +
-				`(${info.fail_reason ?? '?'}). Ask RivrDEX to return it; the keeper unwinds the launch from block ${at}`
+		const from =
+			info.failed_since === null || info.failed_since === undefined || info.stuck_timeout_blocks === undefined
+				? undefined
+				: Number(info.failed_since) + Number(info.stuck_timeout_blocks)
+		this.alert(
+			`stuck:${token}`,
+			`launch ${token} is Stuck: the pair kept the pool's wVARA without minting liquidity (${info.fail_reason ?? '?'}). ` +
+				'The keeper never unwinds a Stuck launch (RCA-04): ask RivrDEX to return the pool and follow the Stuck-pool ' +
+				`runbook in docs/OPERATIONS.md. Anyone may unwind it ${from === undefined ? 'once its stuck timeout has passed' : `from block ${from}`}; ` +
+				'a pool returned later is booked by Reclaim',
+			HOURLY
 		)
+	}
+
+	/** A third party is delaying a listing at the pair: ALERT at once, then hourly while it lasts (RCA-01). */
+	private pairAlert(token: HexString, step: string, reason: string) {
+		this.alert(
+			`pair:${token}`,
+			`the pair refused or timed out the ${step} step of ${token} (${reason}); nothing left the launchpad. ` +
+				`Another caller's operation may be holding the pair (RCA-01): retrying every block, tip now ${this.tipFor(token)} planck`,
+			HOURLY
+		)
+	}
+
+	/**
+	 * The launchpad answered "nothing left, run the step again". At a pair step it is a third
+	 * party's doing: no backoff, a rising tip and an ALERT (RCA-01, plan 4.4); else simply again.
+	 */
+	private retried(token: HexString, key: string, action: string, r: { step?: unknown; reason?: unknown }) {
+		this.backoff.contended(key)
+		const step = String(r.step ?? '')
+		if (PAIR_STEPS.includes(step)) {
+			this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
+			this.pairAlert(token, step, String(r.reason ?? NOTHING_LANDED))
+			return
+		}
+		this.log(`[keeper] ${action} ${token}: ${String(r.reason ?? NOTHING_LANDED)}`)
 	}
 
 	/**
@@ -769,8 +1207,8 @@ export class Keeper {
 	private async send(token: HexString, action: Exclude<KeeperAction, 'none'>) {
 		const key = `${token}:${action}`
 		const name = FN[action]
-		const { valuePerGas, keepAlivePlanck, budget } = this.o
-		const tip = this.tipFor(token)
+		const { valuePerGas, keepAlivePlanck, budget, launchBudget } = this.o
+		let tip = this.tipFor(token)
 		const tx = this.svc.functions[name](token)
 		// The nonce is taken right before signing (R-07); this one only serves the gas estimate.
 		tx.withAccount(this.signer, { nonce: -1, tip })
@@ -782,8 +1220,12 @@ export class Keeper {
 			if (e instanceof WaitError) return this.waiting(token, key, action, e.message)
 			throw e
 		}
-		// Spend guards: neither is the launch's fault, so neither counts as a failure.
-		const cost = gas * valuePerGas + tip
+		// Spend guards: none is the launch's fault, so none counts as a failure.
+		const gasCost = gas * valuePerGas
+		// Never tip more than the launch's own budget has left after the gas (RCD-04).
+		const left = launchBudget.remaining(token) - gasCost
+		if (tip > left) tip = left > 0n ? left : 0n
+		const cost = gasCost + tip
 		const available = (this.balance ?? 0n) - this.reserved
 		if (available < cost + keepAlivePlanck) {
 			this.canSend = false
@@ -795,9 +1237,23 @@ export class Keeper {
 			return
 		}
 		if (!budget.covers(cost + this.reserved)) {
-			this.alert('budget', `daily keeper budget reached; not sending ${action} ${token}`)
+			this.budgetSpentOn = utcDay(this.o.now())
+			this.alert('budget', `daily keeper budget reached; not sending ${action} ${token}. /health is red until UTC midnight`)
 			return
 		}
+		this.budgetSpentOn = undefined
+		// One launch's share of the day: a launch somebody keeps outbidding the keeper on spends its
+		// own share, then waits for the next day, and every other launch keeps going (RCD-04).
+		if (!launchBudget.covers(token, cost)) {
+			this.heldForBudget.set(token, utcDay(this.o.now()))
+			this.alert(
+				`launch-budget:${token}`,
+				`the keeper's budget for ${token} today is spent (${launchBudget.spent(token)} of ${launchBudget.limit} planck); ` +
+					`holding it until UTC midnight while the other launches go on. Someone may be outbidding the keeper on it (RCD-04)`
+			)
+			return
+		}
+		this.heldForBudget.delete(token)
 		this.canSend = true
 		this.reserved += cost
 		const sentAt = this.lastHead
@@ -811,6 +1267,7 @@ export class Keeper {
 			const { response } = await withTimeout(tx.signAndSend(), this.o.submitTimeoutMs, `${name} submit`)
 			this.nonces.settled(nonce)
 			nonce = undefined // in a block: used
+			this.meterFor(token, cost)
 			const result = (await withTimeout(response(), this.o.replyTimeoutMs, `${name} reply`)) as
 				| { ok?: unknown; err?: unknown }
 				| undefined
@@ -821,14 +1278,20 @@ export class Keeper {
 			// Read it again next pass: the launch is finished once its LP is burned.
 			if (action === 'burnlp') this.wake(token)
 		} catch (e) {
-			if (nonce !== undefined) {
-				// Refused by the pool: free now. Anything else (a timeout, a dropped connection)
-				// may still be in the pool: held until its era ends.
-				if (isPoolRefusal(describeError(e))) this.nonces.settled(nonce)
-				else this.nonces.unknown(nonce)
-			}
 			// Chain errors arrive as objects; log their name and docs, not "[object Object]" (P4A-09).
 			const message = describeError(e)
+			if (nonce !== undefined) {
+				const hash = txHash(tx)
+				// Refused by the pool: free now. Never entered it (`1016` and kin): free once the pool
+				// confirms it (RCD-03). Anything else (a timeout, a dropped connection) may still be
+				// in the pool: held until its era ends.
+				if (isPoolRefusal(message)) this.nonces.settled(nonce)
+				else if (isNotInPool(message)) await this.nonces.notInPool(nonce, hash)
+				else {
+					this.nonces.unknown(nonce, hash)
+					this.meterFor(token, cost) // it may have been paid for
+				}
+			}
 			if (isWait(message)) return this.waiting(token, key, action, message)
 			if (isContention(message)) return this.contended(token, key, action, message)
 			if (action === 'burnlp') return this.burnLpFailed(token, message)
@@ -838,11 +1301,8 @@ export class Keeper {
 				// Our lock expired while we waited and another call took over: a race, not our failure.
 				if (reason === LOCK_LOST) return this.contended(token, key, action, reason)
 				// Nothing landed and nothing changed: run the step again next pass.
-				if (reason === NOTHING_LANDED) {
-					this.backoff.contended(key)
-					this.log(`[keeper] ${action} ${token}: ${reason}`)
-					return
-				}
+				const retry = graduationRetry(e.err)
+				if (retry) return this.retried(token, key, action, retry)
 				// Our own message failed the step and may have stamped `failed_since`. A send
 				// failure (too little gas) is returned without touching the launch.
 				if (reason !== 'send failed') this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
@@ -881,6 +1341,35 @@ export class Keeper {
 		}
 	}
 
+	/** Notes a cost that may have left the balance for `token`'s message (see `refreshBalance`). */
+	private meterFor(token: HexString, cost: bigint) {
+		this.unmetered.set(token, (this.unmetered.get(token) ?? 0n) + cost)
+	}
+
+	/**
+	 * What is wrong, for /health to turn red on (RCD-04): the daily budget is spent, launches are
+	 * held because their own budget is spent, launches make no progress while the keeper keeps
+	 * sending for them, finality lags. Empty when nothing is.
+	 */
+	problems(): string[] {
+		const now = this.o.now()
+		const today = utcDay(now)
+		const out: string[] = []
+		if (this.budgetSpentOn === today) out.push('the keeper daily budget is spent: nothing is sent until UTC midnight')
+		const held = [...this.heldForBudget].filter(([, day]) => day === today).map(([t]) => t)
+		if (held.length) out.push(`${held.length} launch(es) held for the day, their keeper budget spent: ${held.slice(0, 5).join(', ')}`)
+		const stalled = [...this.progress]
+			.filter(([, p]) => p.sends > 0 && this.lastHead - p.since >= this.o.stallBlocks)
+			.map(([t, p]) => `${t} (${p.key.split('/').slice(0, 2).join('/')} since block ${p.since}, ${p.sends} messages)`)
+		if (stalled.length) {
+			out.push(`${stalled.length} launch(es) without progress for ${this.o.stallBlocks}+ blocks while the keeper sends for them: ${stalled.slice(0, 5).join(', ')}`)
+		}
+		if (this.finalityLag && now - this.finalityLag.at < ALERT_EVERY_MS) {
+			out.push(`finality lags: best block ${this.finalityLag.best}, finalized ${this.finalityLag.finalized}`)
+		}
+		return out
+	}
+
 	/** For /health. */
 	status() {
 		const count = (p: Place) => [...this.place.values()].filter((x) => x === p).length
@@ -889,6 +1378,8 @@ export class Keeper {
 			balance: this.balance?.toString() ?? null,
 			// False when the last message could not be paid for: the keeper is idle until topped up.
 			canSend: this.canSend,
+			// Why /health is red, if it is (RCD-04).
+			problems: this.problems(),
 			inFlight: this.inflight.size,
 			launches: { driving: count('hot'), trading: count('cold'), new: count('fresh'), finished: count('terminal') },
 			// Listed launches whose LP still waits in the launchpad for BurnDeferredLp (P3-04).
