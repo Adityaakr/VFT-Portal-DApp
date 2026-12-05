@@ -28,6 +28,6 @@ describe('P3-04: a deferred LP burn is explained and anyone can finish it', () =
 		const hook = src('lib/sails/use-launchpad.ts')
 		expect(hook).toMatch(/run\(program\.launchpad\.burnDeferredLp\(token\), account\)/)
 		expect(hook).toMatch(/if \('err' in res\) throw new ContractError\(deferredBurnError\(res\.err\)\)/)
-		expect(hook).toMatch(/claimPayout,\s*burnDeferredLp,\s*\}/)
+		expect(hook).toMatch(/claimPayout,\s*burnDeferredLp,\s*(claimAllPayouts,\s*)?\}/)
 	})
 })

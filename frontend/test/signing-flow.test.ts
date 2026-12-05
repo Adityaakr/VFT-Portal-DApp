@@ -11,7 +11,10 @@ import {
 	voucherCaptcha,
 	voucherRefusal,
 	voucherRequestBody,
+	voucherWidget,
+	VOUCHER_TURNSTILE_ACTION,
 } from '@/lib/sails/sponsorship'
+import { readFileSync } from 'node:fs'
 
 const CID_V0 = 'QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG'
 const CID_V1 = 'bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi'
@@ -37,11 +40,25 @@ describe('P4C-15: the upload proxy cannot put ipfs://undefined on chain', () => 
 
 describe('P4C-15: contract error keys become readable text', () => {
 	it('maps panic text, including the new keys', () => {
-		for (const key of ['BadLink', 'SymbolTaken', 'NameTaken', 'InsufficientGas', 'TransfersLocked', 'DailyLaunchLimit', 'WvaraBusy']) {
+		for (const key of ['BadLink', 'SymbolTaken', 'NameTaken', 'InsufficientGas', 'TransfersLocked', 'DailyLaunchLimit', 'ListingDeadlinePassed']) {
 			const text = explainContractError(`Panic occurred: panicked with '${key}'`)
 			expect(text).toBe(CONTRACT_ERRORS[key])
 			expect(text).not.toContain(key)
 		}
+	})
+
+	it('has a text for every panic key and LaunchpadError variant of the launchpad (S1+S2 interface)', () => {
+		const dir = `${__dirname}/../../contracts/launchpad/launchpad/app/src`
+		const service = readFileSync(`${dir}/service.rs`, 'utf8') + readFileSync(`${dir}/wire.rs`, 'utf8')
+		const state = readFileSync(`${dir}/state.rs`, 'utf8')
+		const panics = [...service.matchAll(/panic!\("([A-Z][A-Za-z]+)/g)].map((m) => m[1])
+		const variants = [...(state.match(/pub enum LaunchpadError \{([\s\S]*?)\n\}/)?.[1] ?? '').matchAll(/^ {4}([A-Z][A-Za-z]+)/gm)].map((m) => m[1])
+		expect(panics).toContain('ListingDeadlinePassed')
+		expect(variants).toContain('NotReclaimable')
+		for (const key of new Set([...panics, ...variants])) expect(CONTRACT_ERRORS, key).toHaveProperty(key)
+		// The program-wide wVARA lock is gone (re-check RCA-02): no text for a refusal that cannot happen.
+		expect(service).not.toContain('WvaraBusy')
+		expect(CONTRACT_ERRORS).not.toHaveProperty('WvaraBusy')
 	})
 
 	it('maps LaunchpadError results with sails-js lower-camel variants', () => {
@@ -167,7 +184,7 @@ describe('M-20: the voucher request carries a fresh Cloudflare Turnstile token',
 		expect(hook).toMatch(/notify\?\.\(sponsorshipFallbackNotice\(/)
 		const confirm = readFileSync(`${__dirname}/../src/components/sections/tokens/create-token/confirm.tsx`, 'utf8')
 		expect(confirm).toMatch(/\{ turnstileToken: voucherToken \|\| undefined \}\s*\)\.finally\(\(\) => \{[^}]*setVoucherRound\(\(n\) => n \+ 1\)/)
-		expect(confirm).toMatch(/<Turnstile siteKey=\{TURNSTILE_SITE_KEY\} onToken=\{setVoucherToken\} resetKey=\{voucherRound\} \/>/)
+		expect(confirm).toMatch(/<Turnstile\s+siteKey=\{TURNSTILE_SITE_KEY\}\s+onToken=\{setVoucherToken\}\s+resetKey=\{voucherRound\}/)
 	})
 })
 
@@ -203,5 +220,23 @@ describe('re-check RCF-12: a voucher the chain refuses for payment falls back to
 		expect(run).toMatch(/tx\.signAndSend\(\)\.catch\(\(e: unknown\) => \{\s*throw new SubmitError\(/)
 		expect(run.match(/new SubmitError\(/g)).toHaveLength(1)
 		expect(run.indexOf('new SubmitError(')).toBeLessThan(run.indexOf('await withTimeout(response()'))
+	})
+})
+
+describe('re-check RCD-09: the voucher widget solves its token for the voucher action and the wallet', () => {
+	const KEY = '0x' + 'ab'.repeat(32)
+	it('names the action the voucher server requires and the wallet’s public key as cdata', () => {
+		expect(voucherWidget(KEY)).toEqual({ action: 'voucher', cData: KEY })
+		expect(voucherWidget(KEY.toUpperCase().replace('0X', '0x'))).toEqual({ action: 'voucher', cData: KEY })
+		// No wallet yet (or not a public key): no cdata, and the server refuses the token.
+		for (const none of [undefined, '', '5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY']) expect(voucherWidget(none)).toEqual({ action: 'voucher' })
+	})
+	it('is the action voucher-server checks, and the page renders the voucher widget with it', () => {
+		const server = readFileSync(`${__dirname}/../../voucher-server/src/turnstile.ts`, 'utf8')
+		expect(server).toContain(`export const VOUCHER_ACTION = '${VOUCHER_TURNSTILE_ACTION}'`)
+		const page = readFileSync(`${__dirname}/../src/components/sections/tokens/create-token/confirm.tsx`, 'utf8')
+		expect(page).toMatch(/onToken=\{setVoucherToken\}[\s\S]{0,120}\{\.\.\.voucherWidget\(walletAccount\?\.decodedAddress\)\}/)
+		const widget = readFileSync(`${__dirname}/../src/components/common/turnstile/turnstile.tsx`, 'utf8')
+		expect(widget).toMatch(/\.\.\.\(cData \? \{ cData \} : \{\}\)/)
 	})
 })

@@ -9,6 +9,8 @@ type TurnstileApi = {
 		options: {
 			sitekey: string
 			theme?: 'dark' | 'light' | 'auto'
+			action?: string
+			cData?: string
 			callback: (token: string) => void
 			'expired-callback'?: () => void
 			'error-callback'?: () => void
@@ -29,6 +31,10 @@ type Props = {
 	onToken: (token: string) => void
 	/** Change this to throw the widget away and ask for a new token (a token works once). */
 	resetKey?: number
+	/** What the token is for; the server that checks it may require it (`voucherWidget`, RCD-09). */
+	action?: string
+	/** Data bound into the token (the voucher's wallet, RCD-09); a new value renders a new widget. */
+	cData?: string
 }
 
 /**
@@ -36,7 +42,7 @@ type Props = {
  * Loaded with `next/dynamic` and only when the build has a site key, so neither this file nor
  * Cloudflare's script ships otherwise.
  */
-export default function Turnstile({ siteKey, onToken, resetKey = 0 }: Props) {
+export default function Turnstile({ siteKey, onToken, resetKey = 0, action, cData }: Props) {
 	const container = useRef<HTMLDivElement>(null)
 	const [loaded, setLoaded] = useState(() => typeof window !== 'undefined' && !!window.turnstile)
 	const onTokenRef = useRef(onToken)
@@ -50,6 +56,8 @@ export default function Turnstile({ siteKey, onToken, resetKey = 0 }: Props) {
 		const id = api.render(container.current, {
 			sitekey: siteKey,
 			theme: 'dark',
+			...(action ? { action } : {}),
+			...(cData ? { cData } : {}),
 			callback: (token) => onTokenRef.current(token),
 			'expired-callback': () => onTokenRef.current(''),
 			'error-callback': () => onTokenRef.current(''),
@@ -58,7 +66,7 @@ export default function Turnstile({ siteKey, onToken, resetKey = 0 }: Props) {
 			onTokenRef.current('')
 			api.remove(id)
 		}
-	}, [loaded, siteKey, resetKey])
+	}, [loaded, siteKey, resetKey, action, cData])
 
 	return (
 		<>

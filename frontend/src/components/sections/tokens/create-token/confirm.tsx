@@ -14,6 +14,7 @@ import { useMessages } from '@/lib/sails/use-send-message-factory'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Input } from '@/components/ui/input'
 import { describeError, useLaunchpad, vouchersEnabled } from '@/lib/sails/use-launchpad'
+import { voucherWidget } from '@/lib/sails/sponsorship'
 import { formatTokens, formatVara, minOutWithSlippage, parseVara } from '@/lib/curve'
 import { quoteFirstBuy } from '@/lib/curve/math'
 import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
@@ -456,7 +457,12 @@ export const ConfirmCreate = ({ data }: Props) => {
 
 						{Turnstile && sponsored && (
 							<div className="font-poppins flex flex-col gap-2">
-								<Turnstile siteKey={TURNSTILE_SITE_KEY} onToken={setVoucherToken} resetKey={voucherRound} />
+								<Turnstile
+									siteKey={TURNSTILE_SITE_KEY}
+									onToken={setVoucherToken}
+									resetKey={voucherRound}
+									{...voucherWidget(walletAccount?.decodedAddress)}
+								/>
 								<p className="text-center text-[12px] text-[#FDFDFD]/60">
 									One more check, for free gas. If it does not pass, you can still launch by paying your own gas.
 								</p>

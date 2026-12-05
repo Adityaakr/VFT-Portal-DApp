@@ -56,6 +56,18 @@ export function voucherCaptcha(siteKey: string, token: string | undefined): stri
 	return token
 }
 
+/**
+ * The Turnstile widget of a gas-sponsorship request (re-check RCD-09): the voucher server takes
+ * only a token solved for the action `voucher` with the requesting wallet's public key as its
+ * cdata (voucher-server/src/turnstile.ts, `VOUCHER_ACTION`), so a token solved elsewhere, or for
+ * another wallet, gets no voucher. `decodedAddress` is the wallet's 0x public key.
+ */
+export const VOUCHER_TURNSTILE_ACTION = 'voucher'
+export function voucherWidget(decodedAddress: string | undefined): { action: string; cData?: string } {
+	const key = decodedAddress?.toLowerCase()
+	return { action: VOUCHER_TURNSTILE_ACTION, ...(key && /^0x[0-9a-f]{64}$/.test(key) ? { cData: key } : {}) }
+}
+
 export type VoucherRequest = {
 	address: string
 	timestamp: number

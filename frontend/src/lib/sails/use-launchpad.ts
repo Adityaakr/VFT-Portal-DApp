@@ -15,6 +15,7 @@ import { applicableLaunchTermChanges, termsChangeApplicableText } from '@/lib/cu
 import { frozenTermsMismatch, launchPayment, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
 import { CONTRACT_ERRORS, ContractError, deferredBurnError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
 import { launchMetaError } from '@/lib/curve/launch-rules'
+import { heldPayouts } from '@/lib/curve/claims'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '@/lib/timeout'
 import {
 	SubmitError,
@@ -276,6 +277,7 @@ export const useLaunchpad = () => {
 		queryClient.invalidateQueries({ queryKey: ['quote', token] })
 		queryClient.invalidateQueries({ queryKey: ['vft-balance', token] })
 		queryClient.invalidateQueries({ queryKey: ['pending-payout', token] })
+		queryClient.invalidateQueries({ queryKey: ['payouts-of'] })
 	}
 
 	const launch = useCallback(
@@ -487,6 +489,19 @@ export const useLaunchpad = () => {
 		[account, program, canWrite]
 	)
 
+	/** Everything held for the wallet under every launch, in one reply (re-check RCB-02, RCF-04). */
+	const claimAllPayouts = useCallback(
+		async () => {
+			const { account, program } = requireAccount()
+			const res = await run(program.launchpad.claimAllPayouts(), account)
+			queryClient.invalidateQueries({ queryKey: ['pending-payout'] })
+			queryClient.invalidateQueries({ queryKey: ['payouts-of'] })
+			return BigInt(unwrap(res))
+		},
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+		[account, program, canWrite]
+	)
+
 	return {
 		isReady,
 		/** True once `config()` has succeeded; launch, buy, sell and the rest are disabled before. */
@@ -502,6 +517,7 @@ export const useLaunchpad = () => {
 		claimCreatorFees,
 		claimPayout,
 		burnDeferredLp,
+		claimAllPayouts,
 	}
 }
 
@@ -569,6 +585,20 @@ export const usePendingPayout = (token: HexString | undefined, who: HexString | 
 		enabled: isReady && !!token && !!who,
 		refetchInterval: CURVE.QUOTE_POLL_MS * 2,
 		queryFn: async () => BigInt(await program!.launchpad.pendingPayout(token!, who!).withAddress(ZERO_ADDRESS).call()),
+	})
+}
+
+/**
+ * Every launch under which VARA is held for `who`, with the amount (`PayoutsOf`, re-check RCF-04):
+ * small sell proceeds per launch, and under the zero token a failed launch's fee and first buy.
+ */
+export const usePayoutsOf = (who: HexString | undefined) => {
+	const { program, isReady } = useLaunchpad()
+	return useQuery({
+		queryKey: ['payouts-of', who],
+		enabled: isReady && !!who,
+		refetchInterval: CURVE.QUOTE_POLL_MS * 2,
+		queryFn: async () => heldPayouts(await program!.launchpad.payoutsOf(who!).withAddress(ZERO_ADDRESS).call()),
 	})
 }
 

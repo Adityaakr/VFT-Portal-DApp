@@ -51,10 +51,14 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	TransfersLocked: 'Curve tokens cannot be sent between wallets before the token graduates.',
 	// Graduation, unwind, reconcile
 	GraduationInProgress: 'A graduation step is already running for this token. Try again in a minute.',
-	WvaraBusy: 'The launchpad is busy with another launch’s wVARA step. Nothing was changed; try again shortly.',
 	NotGraduating: 'This token is not graduating.',
 	NotRetryable: 'This graduation step cannot be retried.',
-	NotUnwindable: 'This graduation cannot be unwound: only a graduation that failed before the deposit can be, after its timeout.',
+	ListingDeadlinePassed:
+		'This token’s listing deadline has passed before its pool reached RivrDEX, so it can no longer be listed. Nothing was changed: it can now be unwound, and holders redeem their share of the curve’s VARA.',
+	NotUnwindable:
+		'This graduation cannot be unwound yet. A launch whose pool is not on RivrDEX can be unwound after a failure has lasted its timeout, or once its listing deadline has passed; a launch whose pool is stuck in the pair, once RivrDEX has returned it or its stuck timeout has passed.',
+	NotReclaimable:
+		'There is no returned pool to book for this token: RivrDEX has not sent its pool back to the launchpad, or it was already booked. Nothing was changed.',
 	GraduationFailed: 'A graduation step failed.',
 	NotStuck: 'There is no stuck trade to resolve.',
 	ReconcileInProgress: 'The stuck trade is already being resolved.',
