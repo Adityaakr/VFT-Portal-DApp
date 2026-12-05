@@ -2,19 +2,20 @@ import { describe, expect, it } from 'vitest'
 
 import {
 	checkLink,
+	checkLinkAs,
 	descriptionOk,
-	isReserved,
 	launchMetaError,
 	lineCount,
 	nameKey,
 	nameOk,
 	nameReserved,
-	RESERVED_ANYWHERE,
-	RESERVED_EXACT,
+	RESERVED_BRANDS,
+	RESERVED_TICKERS,
 	skeleton,
 	symbolKey,
 	symbolOk,
 	symbolReserved,
+	TICKER_AFFIXES,
 } from '@/lib/curve/launch-rules'
 import { createCurveTokenSchema, createTokenSchema } from '@/components/sections/tokens/create-token/schema'
 import { CONTRACT_ERRORS, explainContractError } from '@/lib/curve/errors'
@@ -43,9 +44,11 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 			expect(taken.has(nameKey(name)), name).toBe(true)
 		}
 		for (const name of ['Moon Rocket', 'Sun Rocket', 'Pepe Classic']) expect(taken.has(nameKey(name)), name).toBe(false)
-		// rn/m and vv/w; a name of filler words only is its own key
-		expect(nameKey('Burn')).toBe(nameKey('Bum'))
-		expect(nameKey('Vvave')).toBe(nameKey('Wave'))
+		// rn/m, vv/w and 5/s no longer merge keys (RCC-03); a name of filler words only is its own key
+		expect(nameKey('Burn')).not.toBe(nameKey('Bum'))
+		expect(nameKey('Vvave')).not.toBe(nameKey('Wave'))
+		expect(nameKey('Level 5')).not.toBe(nameKey('Levels'))
+		expect(nameKey('Breathe')).not.toBe(nameKey('Brea'))
 		expect(nameKey('The Token')).toBe('thetoken')
 	})
 
@@ -61,8 +64,63 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 		}
 		expect(symbolReserved('usdt')).toBe(true)
 		expect(nameReserved('Vara Coin')).toBe(true)
-		expect(nameReserved('My Vara Coin')).toBe(false)
+		// A brand is refused anywhere in a name now (RCC-01).
+		expect(nameReserved('My Vara Coin')).toBe(true)
 	})
+
+	// contracts/launchpad/names/tests/recheck_c_names.rs, `s3_plan_5_5_impersonation_and_honest_sets`
+	// and the inverted re-check PoCs (RCC-01 to RCC-04).
+	it('refuses impersonations and accepts honest names like name_reserved / symbol_reserved', () => {
+		for (const name of ['Bitcoin', 'USD Coin', 'OfficialVara', 'Vara Classic', 'xVARA', 'Staked VARA', 'RealUSDT', 'Bridged USDT', 'Wrapped BTC', 'Solana', 'Wrapped Dot', 'Real Sol', 'xDOT', 'ETH2', 'Bit Coin', 'Dot Coin', 'Gear Token', 'Polkadot Dress', 'Tetherball'])
+			expect(nameReserved(name), name).toBe(true)
+		for (const symbol of ['VARAX', 'XVARA', 'USDTV', 'WETH2', 'DOT', 'XDOT', 'DOT2', 'SOL', 'GEAR', 'STDOT', 'WBTC', 'BTC']) expect(symbolReserved(symbol), symbol).toBe(true)
+		for (const name of ['Dot', 'The Dot', 'Gear', 'Sol', 'Ada', '50L', 'Polka Dot', 'Polka Dots', 'Gear Technology', 'Burn', 'Bum', 'Pepe', 'Moon Cat']) expect(nameReserved(name), name).toBe(false)
+		expect([symbolReserved('CAT5'), symbolReserved('CATS')]).toEqual([false, false])
+		expect(symbolKey('CAT5')).not.toBe(symbolKey('CATS'))
+		for (const text of ['\u2764\uFE0F', '\u26A0\uFE0F', '\u{1F468}\u200D\u{1F469}\u200D\u{1F467}']) expect(descriptionOk(text), text).toBe(true)
+		for (const text of ['\u200Dlead', 'a\u200D\u200D\u200Db', 'a \uFE0F', '\uFE0E']) expect(descriptionOk(text), JSON.stringify(text)).toBe(false)
+	})
+
+	it('checks each link with its own rules, like check_link_as (RCC-05)', () => {
+		for (const link of ['https://127.0.0.1/x', 'https://0x7f.1/x', 'https://xn--80ak6aa92e.com/x', 'https://a.1b/x', 'https://a.b/x']) expect(checkLink(link, false), link).toBe('BadLink')
+		expect(checkLinkAs('https://t.me/pepe', 'telegram')).toBeNull()
+		expect(checkLinkAs('https://evil.example/pepe', 'telegram')).toBe('BadLink')
+		expect(checkLinkAs('https://x.com/pepe', 'twitter')).toBeNull()
+		expect(checkLinkAs('https://twitter.com.evil.example/pepe', 'twitter')).toBe('BadLink')
+		expect(launchMetaError(meta({ telegram: 'https://evil.example/join' }))).toBe('BadLink')
+		expect(launchMetaError(meta({ telegram: 'https://t.me/join', twitter: 'https://x.com/j' }))).toBeNull()
+	})
+
+	// The full differential check runs the contract crate's corpus when it is given:
+	//   RC_CORPUS_OUT=/tmp/names-corpus.tsv cargo test --release -p tokenator-names --test recheck_c_names \
+	//     recheck_c_write_frontend_parity_corpus   (in contracts/launchpad)
+	//   NAMES_PARITY_CORPUS=/tmp/names-corpus.tsv pnpm test
+	it.skipIf(!process.env.NAMES_PARITY_CORPUS)('agrees with the contract crate on its parity corpus', async () => {
+		const { readFileSync } = await import('node:fs')
+		const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+		const fromHex = (h: string) => decoder.decode(Uint8Array.from(h.match(/../g) ?? [], (b) => parseInt(b, 16)))
+		const port: Record<string, (s: string) => string> = {
+			name_ok: (s) => String(nameOk(s)),
+			symbol_ok: (s) => String(symbolOk(s)),
+			name_key: nameKey,
+			symbol_key: symbolKey,
+			name_reserved: (s) => String(nameReserved(s)),
+			symbol_reserved: (s) => String(symbolReserved(s)),
+			link: (s) => checkLink(s, false) ?? 'ok',
+			image: (s) => checkLink(s, true) ?? 'ok',
+			telegram: (s) => checkLinkAs(s, 'telegram') ?? 'ok',
+			twitter: (s) => checkLinkAs(s, 'twitter') ?? 'ok',
+			description: (s) => String(descriptionOk(s)),
+		}
+		const differences: string[] = []
+		for (const line of readFileSync(process.env.NAMES_PARITY_CORPUS!, 'utf8').split('\n')) {
+			if (!line) continue
+			const [kind, hex, contract] = line.split('\t')
+			const input = fromHex(hex)
+			if (port[kind](input) !== contract) differences.push(`${kind} ${JSON.stringify(input)}`)
+		}
+		expect(differences.slice(0, 10)).toEqual([])
+	}, 300_000)
 
 	// contracts/launchpad/names/src/lib.rs, unit test `m07_reviewed_lists_and_look_alikes`.
 	it('matches the reviewed reserved lists and look-alike digits of the shared names crate (M-07)', () => {
@@ -70,16 +128,16 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 		expect(skeleton('2ebra')).toBe(skeleton('zebra'))
 		expect(skeleton('6oo6')).toBe(skeleton('boob'))
 		for (const reserved of ['WUSDC', 'wUSDT', 'WETH', 'W8TC', 'DAI', 'KSM', 'S0L', 'BNB', 'XRP', 'ADA', '9ear', 'Gear'])
-			expect(isReserved(symbolKey(reserved)), reserved).toBe(true)
+			expect(symbolReserved(reserved), reserved).toBe(true)
 		for (const name of ['Gear Foundation Fan', 'Supporters DAO Club', 'Vara Bridge Coin', 'VaraEth', 'Kusama Kat', 'Binance Moon'])
-			expect(isReserved(nameKey(name)), name).toBe(true)
+			expect(nameReserved(name), name).toBe(true)
 		// Ordinary names that merely contain a short reserved ticker stay allowed.
-		for (const name of ['Solar Cat', 'Adam', 'Ethan Dog', 'Daisy', 'Dotty', 'Gearbox Hero']) expect(isReserved(nameKey(name)), name).toBe(false)
-		// The filler words still fold away before the reserved check.
-		expect(isReserved(nameKey('The Official Vara Token'))).toBe(true)
+		for (const name of ['Solar Cat', 'Adam', 'Ethan Dog', 'Daisy', 'Dotty', 'Gearbox Hero']) expect(nameReserved(name), name).toBe(false)
+		// The filler words never hide a reserved name.
+		expect(nameReserved('The Official Vara Token')).toBe(true)
 		expect(nameKey('Pepe Coin')).toBe(nameKey('PEPE-OFFICIAL'))
 		expect(nameKey('D0GECOIN')).toBe(nameKey('Doge'))
-		expect([RESERVED_EXACT.length, RESERVED_ANYWHERE.length]).toEqual([20, 17])
+		expect([RESERVED_BRANDS.length, RESERVED_TICKERS.length, TICKER_AFFIXES.length]).toEqual([24, 11, 12])
 	})
 
 	it('accepts only plain names and symbols', () => {
@@ -150,7 +208,11 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 				...over,
 			}).success
 		expect(classic({})).toBe(true)
-		for (const name of ['Wrapped Vara', 'Vara', 'Gear Foundation Fan', '9ear', 'Tokenator Fans', ' Leading space', '=1+1', 'Café', 'x'.repeat(65)])
+		// `Gear` (and its look-alike `9ear`) is an ordinary word and a fine name since RCC-03; it stays
+		// refused as a symbol.
+		expect(classic({ name: '9ear' })).toBe(true)
+		expect(classic({ symbol: '9EAR' })).toBe(false)
+		for (const name of ['Wrapped Vara', 'Vara', 'Gear Foundation Fan', 'Tokenator Fans', ' Leading space', '=1+1', 'Café', 'x'.repeat(65)])
 			expect(classic({ name }), name).toBe(false)
 		for (const symbol of ['USDT', 'WETH', 'S0L', 'A B', 'SEVENTEENCHARSXXX', ''])
 			expect(classic({ symbol }), symbol).toBe(false)

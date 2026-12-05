@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-import { checkLink, descriptionOk, nameOk, nameReserved, symbolOk, symbolReserved } from '@/lib/curve/launch-rules'
+import { checkLinkAs, descriptionOk, type LinkKind, nameOk, nameReserved, symbolOk, symbolReserved } from '@/lib/curve/launch-rules'
 
 const MAX_FILE_SIZE = 5000000
 const ACCEPTED_IMAGE_TYPES = [
@@ -59,6 +59,19 @@ const twitterLinkSchema = z
 	.union([twitterUrl, twitterUsername, z.literal('')])
 	.superRefine(handleUnionError)
 
+const LINK_MESSAGE = {
+	BadLink: 'Use https:// and a plain host name: no user@ part, port, IP address, spaces, quotes, < >, \\ or `',
+	LinkTooLong: 'At most 256 characters',
+} as const
+
+/** The contract's check for one kind of link (`check_link_as`), on a non-empty field. */
+function launchpadLink(kind: LinkKind) {
+	return (value: string, ctx: z.core.$RefinementCtx<string>) => {
+		const err = value === '' ? null : checkLinkAs(value, kind)
+		if (err) ctx.addIssue({ code: 'custom', message: LINK_MESSAGE[err] })
+	}
+}
+
 /**
  * Name and symbol rules of both launch modes: the launchpad's and the new Classic factory's
  * (contracts/launchpad/names via src/lib/curve/launch-rules.ts), so neither refuses a name the
@@ -107,12 +120,13 @@ const tokenFields = z
 			)
 			.transform((value) => value ?? null),
 
+		// The new Classic factory checks links as the launchpad does (RCC-05, P3-11).
 		external_links: z.object({
-			website: optionalHttpsUrl,
-			telegram: telegramLinkSchema,
-			twitter: twitterLinkSchema,
-			discord: optionalHttpsUrl,
-			tokenomics: optionalHttpsUrl,
+			website: optionalHttpsUrl.superRefine(launchpadLink('website')),
+			telegram: telegramLinkSchema.superRefine(launchpadLink('telegram')),
+			twitter: twitterLinkSchema.superRefine(launchpadLink('twitter')),
+			discord: optionalHttpsUrl.superRefine(launchpadLink('discord')),
+			tokenomics: optionalHttpsUrl.superRefine(launchpadLink('tokenomics')),
 		}),
 
 		initial_supply: z.nullable(
@@ -197,15 +211,6 @@ export const createTokenDefault: ICreateTokenForm = {
 // The launchpad's own checks (src/lib/curve/launch-rules.ts), so the form refuses what the chain
 // would refuse before anything is signed (M-07, P2C-07, P2C-11, P2C-12).
 
-const LINK_MESSAGE = {
-	BadLink: 'Use https:// and a plain host name: no user@ part, port, spaces, quotes, < >, \\ or `',
-	LinkTooLong: 'At most 256 characters',
-} as const
-
-const launchpadLink = (value: string, ctx: z.core.$RefinementCtx<string>) => {
-	const err = value === '' ? null : checkLink(value, false)
-	if (err) ctx.addIssue({ code: 'custom', message: LINK_MESSAGE[err] })
-}
 
 const curveFields = {
 	...nameSymbolFields,
@@ -217,11 +222,11 @@ const curveFields = {
 			message: 'At most 20 lines; no invisible, bidi or tag characters and at most two stacked accents',
 		}),
 	external_links: z.object({
-		website: optionalHttpsUrl.superRefine(launchpadLink),
-		telegram: telegramLinkSchema.superRefine(launchpadLink),
-		twitter: twitterLinkSchema.superRefine(launchpadLink),
-		discord: optionalHttpsUrl.superRefine(launchpadLink),
-		tokenomics: optionalHttpsUrl.superRefine(launchpadLink),
+		website: optionalHttpsUrl.superRefine(launchpadLink('website')),
+		telegram: telegramLinkSchema.superRefine(launchpadLink('telegram')),
+		twitter: twitterLinkSchema.superRefine(launchpadLink('twitter')),
+		discord: optionalHttpsUrl.superRefine(launchpadLink('discord')),
+		tokenomics: optionalHttpsUrl.superRefine(launchpadLink('tokenomics')),
 	}),
 }
 
