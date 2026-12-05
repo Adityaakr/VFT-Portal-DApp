@@ -1,5 +1,6 @@
 import { SendCoin } from '@/components/sections/tokens/send/send'
 import { serverIndexerFetch } from '@/lib/indexer/server'
+import { isProgramId } from '@/lib/program-id'
 import { coinByIdFrom, sendPageCoin } from '@/lib/indexer/schemas'
 import { notFound } from 'next/navigation'
 
@@ -23,6 +24,8 @@ export default async function Page(props: { params: Promise<{ id: string }> }) {
 	const params = await props.params
 
 	const { id } = params
+	// Not a program id: nothing to look up, and no query reaches the indexer (re-check RCF-07).
+	if (!isProgramId(id)) return notFound()
 
 	const coinById = coinByIdFrom(sendPageCoin, await getData(id))
 
