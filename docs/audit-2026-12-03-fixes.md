@@ -36,7 +36,7 @@ Generated from the tables by `scripts/record-counts.sh`; CI fails when it does n
 - Register (Critical, High, Medium): 32 ids: 16 Fixed, 13 Partly fixed, 2 Accepted, 1 Not fixed.
 - Every id of the 2026-12-03 audit: 179, of which 62 are the same issue as another id; the 117 distinct findings: 68 Fixed, 27 Partly fixed, 12 Accepted, 3 Not fixed, 7 Not applicable.
 - Rows marked Fixed without a test or without a re-review, so not valid as Fixed until they have both: 8 (L0-02, L0-04, L0-05, L1-06, P2C-19, P4B-14, P4B-17, P5-12).
-- Re-check of 2026-12-04: 77 findings: 77 Not fixed. Fix written on this branch (in part or whole): 20; with a test: 13; re-reviewed: 0.
+- Re-check of 2026-12-04: 77 findings: 77 Not fixed. Fix written on this branch (in part or whole): 20; with a test: 15; re-reviewed: 0.
 <!-- record-counts:end -->
 
 - 179 finding ids in the 2026-12-03 report: 32 in the register (Critical, High, Medium) and 147 in the phase and verification reports.
@@ -429,7 +429,7 @@ their own branches and their rows change here when they land.
 | RCD-04 | Medium | **Not fixed** | 5.2 | S4 | no (not on this branch) | no | no |
 | RCD-05 | Low | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
 | RCD-06 | Low | **Not fixed** | 7.1, 7.4 | S2 (contract), S4 (keeper) | no (not on this branch) | no | no |
-| RCD-07 | Low | **Not fixed** | 7.4 | S6 | c984a3d | no: the dev-node dry run with three dev accounts is not done | no |
+| RCD-07 | Low | **Not fixed** | 7.4 | S6 | c984a3d | dev-node dry run, 2026-12-05 (Gear 2.1.1, runtime 20101, dev accounts, a balance transfer as the wrapped call): a first approver with 50 VARA fails with `InsufficientBalance`; 1,390.5 VARA is reserved on the first approver; a second approval with timepoint `null` fails with `NoTimepoint`; with the timepoint it executes and the deposit returns | no |
 | RCD-08 | Low | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
 | RCD-09 | Info | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
 | RCD-10 | Info | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
@@ -457,7 +457,7 @@ their own branches and their rows change here when they land.
 | RCF-08 | Low | **Not fixed** | 7.6 | S6 | 011e063 | `frontend/test/classic-powers.test.ts` "re-check RCF-08" | no |
 | RCF-09 | Low | **Not fixed** | 7.6 | S6 | e615c64, 8e808d6, a26e4b9 | `frontend/test/statements.test.ts` "re-check RCF-09", `disclosures.test.ts`, `admin-timelock.test.ts` | no |
 | RCF-10 | Low | **Not fixed** | 7.6 (4.5) | S6, S7 | c984a3d (drafts, not approved for sending) | review only | no |
-| RCF-11 | Low | **Not fixed** | 7.4 | S6 | c984a3d | no: the dev-node dry run with three dev accounts is not done | no |
+| RCF-11 | Low | **Not fixed** | 7.4 | S6 | c984a3d | dev-node dry run, 2026-12-05 (Gear 2.1.1, runtime 20101, dev accounts, a balance transfer as the wrapped call): a first approver with 50 VARA fails with `InsufficientBalance`; 1,390.5 VARA is reserved on the first approver; a second approval with timepoint `null` fails with `NoTimepoint`; with the timepoint it executes and the deposit returns | no |
 | RCF-12 | Info | **Not fixed** | 7.6 | S6 | e1041f2 | `frontend/test/signing-flow.test.ts` "re-check RCF-12", `launch-fee.test.ts` | no |
 | RCF-13 | Info | **Not fixed** | 7.6 | S6 | e615c64 (privacy page) | `frontend/test/statements.test.ts` "privacy page" | no |
 | RCF-14 | Info | **Not fixed** | 7.1 (`AGENTS.md`) | S6 | 431fadb (`AGENTS.md`), this record | review only | no |
