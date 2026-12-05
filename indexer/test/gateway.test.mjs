@@ -132,8 +132,8 @@ test('gateway: per-client rate and concurrency limits; a trusted server token sk
       assert.equal(trusted.status, 200)
       assert.deepEqual(await trusted.json(), { data: { ok: null } })
       assert.equal((await post(url, { query: '{ a }' }, { 'x-api-key': 'wrong' })).status, 429)
-      // a CORS preflight does not use the budget
-      assert.notEqual((await fetch(url, { method: 'OPTIONS' })).status, 429)
+      // a CORS preflight uses the budget too (re-check 2026-12-04, RCE-12: it was free)
+      assert.equal((await fetch(url, { method: 'OPTIONS' })).status, 429)
     })
   await withGateway({ maxConcurrentPerClient: 2, maxConcurrent: 3, trustedClientToken: 't'.repeat(32) },
     (req, res) => { req.resume(); if (req.headers['x-hold']) pending.push(res); else graphql(res, { data: {} }) },
@@ -176,10 +176,11 @@ test('serve:prod runs the gateway; GQL_TRUST_PROXY_HOPS must be set (M-24)', () 
   assert.deepEqual(commands.commands['serve:prod'].cmd, ['node', 'lib/server/serve.js'])
   assert.match(readFileSync(new URL('Dockerfile-explorer', root), 'utf8'), /CMD \["npm", "run", "serve:prod"\]/)
 
-  assert.throws(() => loadServeConfig({}), (e) => e instanceof GatewayConfigError && /GQL_TRUST_PROXY_HOPS must be set/.test(e.message))
-  assert.throws(() => loadServeConfig({ GQL_TRUST_PROXY_HOPS: '6' }), GatewayConfigError)
-  assert.throws(() => loadServeConfig({ GQL_TRUST_PROXY_HOPS: '1', GQL_TRUSTED_CLIENT_TOKEN: 'short' }), GatewayConfigError)
-  const c = loadServeConfig({ GQL_PORT: '4350', GQL_TRUST_PROXY_HOPS: '1' })
+  const D = { DEPLOY_ENV: 'production' }
+  assert.throws(() => loadServeConfig(D), (e) => e instanceof GatewayConfigError && /GQL_TRUST_PROXY_HOPS must be set/.test(e.message))
+  assert.throws(() => loadServeConfig({ ...D, GQL_TRUST_PROXY_HOPS: '6' }), GatewayConfigError)
+  assert.throws(() => loadServeConfig({ ...D, GQL_TRUST_PROXY_HOPS: '1', GQL_TRUSTED_CLIENT_TOKEN: 'short' }), GatewayConfigError)
+  const c = loadServeConfig({ ...D, GQL_PORT: '4350', GQL_TRUST_PROXY_HOPS: '1' })
   assert.equal(c.publicPort, 4350)
   assert.equal(c.gateway.upstreamPort, 4351)
   assert.equal(c.gateway.trustProxyHops, 1)
@@ -195,7 +196,7 @@ test('serve:prod runs the gateway; GQL_TRUST_PROXY_HOPS must be set (M-24)', () 
 test('the upstream GraphQL server listens on the gateway\'s upstream host only (review 2026-12-04, R-13)', async () => {
   const { upstreamProcess } = await import('../lib/server/config.js')
   const { withListenHost } = await import('../lib/server/listen-host.js')
-  const c = loadServeConfig({ GQL_PORT: '4350', GQL_TRUST_PROXY_HOPS: '1' })
+  const c = loadServeConfig({ DEPLOY_ENV: 'development', GQL_PORT: '4350', GQL_TRUST_PROXY_HOPS: '1' })
   assert.equal(c.gateway.upstreamHost, '127.0.0.1')
   const p = upstreamProcess(c, '/x/bin/run.js', { PATH: process.env.PATH, GQL_UPSTREAM_HOST: '0.0.0.0' })
   assert.equal(p.env.GQL_PORT, '4351')

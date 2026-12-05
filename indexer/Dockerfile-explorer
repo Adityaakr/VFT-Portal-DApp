@@ -42,5 +42,10 @@ COPY --from=builder /squid/db db
 COPY --from=builder /squid/schema.graphql schema.graphql
 # remove if no commands.json is in the root
 ADD commands.json .
-ENV PROCESSOR_PROMETHEUS_PORT 3000
+ENV PROCESSOR_PROMETHEUS_PORT=3000
+# Production by default (re-check 2026-12-04, RCE-04, RCE-12): serve:prod refuses to start
+# without DEPLOY_ENV, and runs the server with NODE_ENV=production (no introspection, no stack
+# traces). Unprivileged user: the API writes nothing to the image.
+ENV NODE_ENV=production DEPLOY_ENV=production
+USER node
 CMD ["npm", "run", "serve:prod"]

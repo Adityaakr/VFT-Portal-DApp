@@ -20,7 +20,11 @@ ADD src src
 RUN npm run build
 
 ADD commands.json .
-ENV PROCESSOR_PROMETHEUS_PORT 3000
+ENV PROCESSOR_PROMETHEUS_PORT=3000
+# Re-check 2026-12-04, RCE-12: production mode and an unprivileged user; the processor writes
+# only to Postgres.
+ENV NODE_ENV=production DEPLOY_ENV=production
+USER node
 # The image is already built: apply the migrations and start. Nothing is fetched or compiled
 # when the container starts.
 CMD ["sqd", "process:prod"]
