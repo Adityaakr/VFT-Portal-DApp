@@ -80,8 +80,9 @@ export class EntitiesService {
     return this.storage.getCoin(contract);
   }
 
-  async getCoinByMemeId(memeId: string) {
-    return this.storage.getByMemeId(memeId);
+  /** The coin `factoryProgram` created as `memeId` (RCE-05). */
+  async getCoinByMemeId(memeId: string, factoryProgram: string) {
+    return this.storage.getByMemeId(memeId, factoryProgram);
   }
 
   async removeCoin(coin: Coin) {

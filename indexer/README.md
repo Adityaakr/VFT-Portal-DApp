@@ -41,7 +41,7 @@ sqd build
 # 4. Start both the squid processor and the GraphQL server
 sqd run .
 ```
-A GraphiQL playground will be available at [localhost:4350/graphql](http://localhost:4350/graphql).
+A GraphiQL playground will be available at [localhost:4350/graphql](http://localhost:4350/graphql) with `DEPLOY_ENV=development` (as in `.env.example`); with `DEPLOY_ENV=production` the API serves `POST /graphql` only.
 
 ## Public archives for Parachains
 

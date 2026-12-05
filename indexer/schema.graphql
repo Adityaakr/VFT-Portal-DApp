@@ -16,6 +16,8 @@ type Coin @entity {
   "Coin address"
   id: ID!
   memeId: String! @index
+  "Program whose MemeCreated (or Launched) created the coin: MemeRemoved is matched on it and memeId, since every factory counts memeId from 1 (re-check 2026-12-04, RCE-05)"
+  factoryProgram: String @index
   "At most 64 characters"
   name: String! @byteWeight(value: 4.0)
   symbol: String!
@@ -33,8 +35,10 @@ type Coin @entity {
   description: String! @byteWeight(value: 32.0)
   image: String @byteWeight(value: 4.0)
   screenshots: [String!]!
-  "Admin at creation (and none once a Curve token renounced its roles); role grants and revocations emit no event"
-  admins: [String!]!
+  "At most 16 current admins, the earliest granted (none once a Curve token renounced its roles); adminCount counts them all (re-check 2026-12-04, RCE-07)"
+  admins: [String!]! @byteWeight(value: 18.0)
+  "Current admins: the creator plus RoleGranted(Admin) less RoleRevoked(Admin)"
+  adminCount: Int!
   distributed: BigInt!
   minted: BigInt!
   burned: BigInt!
