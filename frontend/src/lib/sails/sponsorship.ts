@@ -158,3 +158,45 @@ export async function requestVoucher(
 	if (!VOUCHER_ID.test(voucherId)) throw new Error('voucher service returned an invalid voucher')
 	return voucherId as `0x${string}`
 }
+
+/**
+ * Thrown by the launch flow when the chain did not take the signed launch (pool refusal, a failed
+ * dispatch, a cancelled signature): no message was queued. Errors after the transaction was
+ * included are never wrapped, so they are never retried.
+ */
+export class SubmitError extends Error {
+	constructor(readonly detail: string) {
+		super(detail)
+		this.name = 'SubmitError'
+	}
+}
+
+/** The text of a chain or wallet error, whatever shape sails-js or the extension gave it. */
+const errorDetail = (e: unknown): string => {
+	if (e instanceof SubmitError) return e.detail
+	if (e instanceof Error) return e.message
+	if (typeof e === 'string') return e
+	try {
+		return JSON.stringify(e) ?? String(e)
+	} catch {
+		return String(e)
+	}
+}
+
+const PAYMENT_REFUSAL = /voucher|1010|invalid transaction|inability to pay|payment|insufficient ?balance|balance too low|funds/i
+const USER_CANCELLED = /cancel|rejected by (the )?user|user rejected|denied|declined/i
+
+/**
+ * True when a launch sent with a voucher was refused because of how it was paid (an expired,
+ * spent or unusable voucher, or any fee-payment refusal, re-check RCF-12): nothing was queued,
+ * so the launch is retried at once on the creator's own gas. A cancelled signature, a lost reply
+ * or a contract refusal is never retried.
+ */
+export function isVoucherPaymentRefusal(e: unknown): boolean {
+	if (!(e instanceof SubmitError)) return false
+	const text = errorDetail(e)
+	return PAYMENT_REFUSAL.test(text) && !USER_CANCELLED.test(text)
+}
+
+/** Vouchers the chain refused in this page session: never offered again, even before they expire (re-check RCF-12). */
+export const refusedVouchers = new Set<string>()

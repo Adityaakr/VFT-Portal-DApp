@@ -72,7 +72,7 @@ describe('M-05: every launch pays the launch fee, and the UI says so', () => {
 		expect(describeError({ launchFeeRequired: null })).toBe(CONTRACT_ERRORS.LaunchFeeRequired)
 	})
 
-	it('a 402 from the voucher server (wallet cannot pay the fee) stops the launch with the amounts, instead of falling back', async () => {
+	it('re-check RCF-12: a 402 from the voucher server explains the amounts and the launch falls back to the creator’s own gas', async () => {
 		const body = { error: 'x', code: LAUNCH_FEE_UNFUNDED, launchFee: '1000000000000', required: '2000000000000', balance: '5' }
 		expect(voucherRefusal(402, body)).toBe(
 			'this wallet needs 2 VARA to launch: the 1 VARA launch fee plus the existential deposit. Free gas covers gas only, never the launch fee'
@@ -83,7 +83,11 @@ describe('M-05: every launch pays the launch fee, and the UI says so', () => {
 		expect(refusal).toBeInstanceOf(VoucherRefused)
 		expect([refusal.status, refusal.code]).toEqual([402, LAUNCH_FEE_UNFUNDED])
 		const hook = src('lib/sails/use-launchpad.ts')
-		expect(hook).toMatch(/if \(e instanceof VoucherRefused && e\.code === LAUNCH_FEE_UNFUNDED\) throw new ContractError\(`Not launched: \$\{e\.message\}\.`\)\s*notify\?\.\(sponsorshipFallbackNotice/)
+		// The server's view of the balance may be wrong: its refusal no longer ends the launch. Every
+		// sponsorship failure gets the fallback notice; the gas estimate stops a wallet that cannot pay.
+		expect(hook).not.toMatch(/LAUNCH_FEE_UNFUNDED\)\s*throw/)
+		expect(hook).not.toMatch(/Not launched: \$\{e\.message\}/)
+		expect(hook).toMatch(/voucher = await getVoucher\(api, account, notify, sponsorship\?\.turnstileToken\)\s*\} catch \(e\) \{\s*notify\?\.\(sponsorshipFallbackNotice\(errorText\(e\)\)\)\s*\}/)
 	})
 })
 
