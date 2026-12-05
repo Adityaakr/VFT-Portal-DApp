@@ -1,8 +1,10 @@
 import {
   allowedOrigins,
   ConfigError,
+  deployEnv,
   describeProxyTrust,
   intEnv,
+  isProduction,
   MAX_TRUST_PROXY_HOPS,
   trustProxyHops,
   turnstileSecret,
@@ -76,9 +78,12 @@ describe('intEnv', () => {
 });
 
 describe('turnstileSecret (M-25)', () => {
-  it('is mandatory in production unless the opt-out is explicit', () => {
+  it('is mandatory in production, with no opt-out (RCE-06)', () => {
     expect(() => turnstileSecret({ NODE_ENV: 'production' })).toThrow(
-      /TURNSTILE_SECRET must be set when NODE_ENV=production/,
+      /TURNSTILE_SECRET must be set in production/,
+    );
+    expect(() => turnstileSecret({ DEPLOY_ENV: 'production' })).toThrow(
+      /TURNSTILE_SECRET must be set in production/,
     );
     expect(() =>
       turnstileSecret({ NODE_ENV: 'production', TURNSTILE_SECRET: '  ' }),
@@ -98,9 +103,24 @@ describe('turnstileSecret (M-25)', () => {
         TURNSTILE_SECRET: '1x0000000000000000000000000000000AA',
       }),
     ).toBe('1x0000000000000000000000000000000AA');
-    expect(
+    // Re-check 2026-12-04, RCE-06: the opt-out made the daily budgets free to use up; it was
+    // accepted in production, and is refused now, with or without a secret.
+    expect(() =>
       turnstileSecret({
         NODE_ENV: 'production',
+        ALLOW_UPLOADS_WITHOUT_TURNSTILE: 'true',
+      }),
+    ).toThrow(/ALLOW_UPLOADS_WITHOUT_TURNSTILE is not accepted in production/);
+    expect(() =>
+      turnstileSecret({
+        DEPLOY_ENV: 'production',
+        TURNSTILE_SECRET: 's3cret',
+        ALLOW_UPLOADS_WITHOUT_TURNSTILE: '1',
+      }),
+    ).toThrow(ConfigError);
+    expect(
+      turnstileSecret({
+        DEPLOY_ENV: 'development',
         ALLOW_UPLOADS_WITHOUT_TURNSTILE: 'true',
       }),
     ).toBeUndefined();
@@ -111,5 +131,33 @@ describe('turnstileSecret (M-25)', () => {
       }),
     ).toThrow(ConfigError);
     expect(turnstileSecret({})).toBeUndefined();
+  });
+});
+
+describe('deployEnv (re-check 2026-12-04, RCE-12)', () => {
+  it('must be stated: production or development, nothing else', () => {
+    expect(() => deployEnv({})).toThrow(/DEPLOY_ENV must be/);
+    expect(() => deployEnv({ NODE_ENV: 'production' })).toThrow(
+      /DEPLOY_ENV must be/,
+    );
+    expect(() => deployEnv({ DEPLOY_ENV: 'prod' })).toThrow(ConfigError);
+    expect(deployEnv({ DEPLOY_ENV: 'production' })).toBe('production');
+    expect(deployEnv({ DEPLOY_ENV: 'development' })).toBe('development');
+  });
+
+  it('is production if either variable says so', () => {
+    expect(
+      deployEnv({ DEPLOY_ENV: 'development', NODE_ENV: 'production' }),
+    ).toBe('production');
+    expect(isProduction({ DEPLOY_ENV: 'production' })).toBe(true);
+    expect(isProduction({ NODE_ENV: 'production' })).toBe(true);
+    expect(isProduction({ DEPLOY_ENV: 'development' })).toBe(false);
+    // DEPLOY_ENV=production alone switches every safeguard on, NODE_ENV unset.
+    expect(() => trustProxyHops({ DEPLOY_ENV: 'production' })).toThrow(
+      /TRUST_PROXY_HOPS must be set in production/,
+    );
+    expect(allowedOrigins({ DEPLOY_ENV: 'production' })).toEqual([
+      'https://tokenator.club',
+    ]);
   });
 });

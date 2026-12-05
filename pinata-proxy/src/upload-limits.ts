@@ -1,18 +1,57 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { networkKey } from './client-key';
-import { intEnv, uploadBodyTimeoutMs } from './config';
+import { intEnv, isProduction, uploadBodyTimeoutMs } from './config';
+import { cookieSecret, ReturningClients } from './returning-client';
 
-/** Sliding window of events per key; idle keys are pruned so the map stays bounded. */
+/**
+ * Keys a limiter tracks at most. Past it the least recently active key is forgotten (its window
+ * starts again), so memory stays bounded whatever the number of clients. Each key costs at most
+ * `limit` timestamps.
+ */
+export const MAX_TRACKED_KEYS = 200_000;
+
+/**
+ * Sliding window of events per key. The map is kept in order of each key's latest event (a key
+ * that records an event moves to the end), so the keys whose window is over are always at the
+ * front: each call drops them from there and stops at the first live key. The cost of a request
+ * does not grow with the number of clients (re-check 2026-12-04, RCE-11: the old prune scanned
+ * every key on each request past 10 000).
+ */
 export class SlidingWindowLimiter {
   private readonly events = new Map<string, number[]>();
 
   constructor(
     readonly limit: number,
     readonly windowMs = 3600_000,
+    readonly maxKeys = MAX_TRACKED_KEYS,
   ) {}
 
+  /** Forgets the keys at the front whose latest event is out of the window. */
+  private evict(now: number): void {
+    for (const [key, times] of this.events) {
+      if (times[times.length - 1] > now - this.windowMs) break;
+      this.events.delete(key);
+    }
+    while (this.events.size > this.maxKeys) {
+      const oldest = this.events.keys().next();
+      if (oldest.done) break;
+      this.events.delete(oldest.value);
+    }
+  }
+
   private recent(key: string, now: number): number[] {
-    return (this.events.get(key) ?? []).filter((t) => t > now - this.windowMs);
+    const times = this.events.get(key);
+    if (!times) return [];
+    let first = 0;
+    while (first < times.length && times[first] <= now - this.windowMs) first++;
+    return first ? times.slice(first) : times;
+  }
+
+  /** Stores `times` for `key` as its most recent entry (moves it to the end of the order). */
+  private store(key: string, times: number[], now: number): void {
+    this.events.delete(key);
+    if (times.length) this.events.set(key, times);
+    this.evict(now);
   }
 
   /** True while the key still has room. Records nothing. */
@@ -23,24 +62,27 @@ export class SlidingWindowLimiter {
   /** Records up to `n` extra events (never past the limit): a penalty for an abusive request. */
   penalize(key: string, n: number, now = Date.now()): void {
     const recent = this.recent(key, now);
-    for (let i = 0; i < n && recent.length < this.limit; i++) recent.push(now);
-    this.events.set(key, recent);
+    const room = Math.max(0, Math.min(n, this.limit - recent.length));
+    if (room) this.store(key, [...recent, ...new Array(room).fill(now)], now);
+    else if (recent.length)
+      this.events.set(key, recent); // keeps its place: no new event
+    else this.events.delete(key);
   }
 
   /** Records one event if the key has room; false (and nothing recorded) otherwise. */
   tryRecord(key: string, now = Date.now()): boolean {
     const recent = this.recent(key, now);
     if (recent.length >= this.limit) {
-      this.events.set(key, recent);
+      if (recent !== this.events.get(key)) this.events.set(key, recent);
       return false;
     }
-    recent.push(now);
-    this.events.set(key, recent);
-    if (this.events.size > 10_000) {
-      for (const [k, v] of this.events)
-        if (!v.some((t) => t > now - this.windowMs)) this.events.delete(k);
-    }
+    this.store(key, [...recent, now], now);
     return true;
+  }
+
+  /** Keys tracked now (for tests and monitoring). */
+  get size(): number {
+    return this.events.size;
   }
 }
 
@@ -58,21 +100,41 @@ export type DailyLimits = {
   hardBytes: number;
   /** Uploads per client bucket per UTC day once the soft budget is used (counting earlier ones). */
   perClientAfterSoft: number;
+  /** Uploads per returning-client cookie per UTC day that may use the reserve (RCE-06). */
+  perReturningClient: number;
+  /** Percent of the soft budget and of the ceiling only returning clients may fill (RCE-06). */
+  reservePercent: number;
 };
 
 /**
- * Share of the hard ceiling (count and bytes) one network may use per UTC day: a tenth, so at
- * least ten networks are needed to switch uploads off for everyone. With the default ceiling of
- * ten times the soft budget the share equals the soft budget. A network is an IPv6 /48
- * (`networkKey`): per-/64 buckets alone let about 1 000 /64s of one /48 reach the 10 GiB ceiling
- * (review 2026-12-04, R-15). IPv4 clients have no network share: each address is already bound
- * by its own limits. A network past its share gets `client`, like a bucket past its soft-cap
- * share.
+ * Daily shares of one IPv6 network (re-check 2026-12-04, RCE-06): a /48 (`networkKey`, usually one
+ * site) may use a fiftieth of the shared soft budget per UTC day and a /32 (usually one provider's
+ * allocation) a tenth, counts and bytes alike. One /48 with its 65 536 /64 buckets used up the
+ * whole soft budget before (the R-15 share was a tenth of the ceiling, i.e. the soft budget), and
+ * ten /48s reached the ceiling. IPv4 clients have no network share: each address is bound by its
+ * own limits. A network past its share gets `client`, like a bucket past its soft-cap share.
  */
-export const NETWORK_SHARE_OF_HARD = 10;
+export const NETWORK48_SHARE_OF_SOFT = 50;
+export const NETWORK32_SHARE_OF_SOFT = 10;
+
+/**
+ * Default part of the soft budget and of the ceiling kept for returning clients (RCE-06): uploads
+ * that carry a valid returning-client cookie (see `returning-client.ts`) may use the whole budget;
+ * every other upload only the first 80 %. Whoever spends the budget with fresh addresses and fresh
+ * Turnstile tokens leaves the last fifth to people who uploaded on an earlier day.
+ */
+export const RETURNING_RESERVE_PERCENT = 20;
 
 /** `client`: this client's share is used today; `hard`: the service-wide ceiling is reached. */
 export type DailyVerdict = 'ok' | 'client' | 'hard';
+
+type Usage = { count: number; bytes: number };
+
+/** The IPv6 /32 of a `clientKey` /64 bucket, or undefined for IPv4 and `unknown`. */
+export function network32Key(key: string): string | undefined {
+  if (!key.endsWith('::/64')) return undefined;
+  return `${key.split(':').slice(0, 2).join(':')}::/32`;
+}
 
 /** Per UTC day: the service-wide soft and hard budgets and each client's uploads. */
 export class DailyCaps {
@@ -80,15 +142,13 @@ export class DailyCaps {
   private count = 0;
   private bytes = 0;
   private perClient = new Map<string, number>();
-  private perNetwork = new Map<string, { count: number; bytes: number }>();
+  private perNetwork = new Map<string, Usage>();
+  private perReturning = new Map<string, number>();
   private softAnnounced = false;
 
   constructor(
     readonly limits: DailyLimits,
-    private readonly onSoftCap: (usage: {
-      count: number;
-      bytes: number;
-    }) => void = () => undefined,
+    private readonly onSoftCap: (usage: Usage) => void = () => undefined,
   ) {}
 
   private roll(now: number): void {
@@ -99,64 +159,108 @@ export class DailyCaps {
       this.bytes = 0;
       this.perClient = new Map();
       this.perNetwork = new Map();
+      this.perReturning = new Map();
       this.softAnnounced = false;
     }
   }
 
-  private softReached(): boolean {
+  /** The fraction of a budget an upload may fill: all of it for a returning client, else 80 %. */
+  private part(limit: number, returning: boolean): number {
+    return returning
+      ? limit
+      : Math.floor((limit * (100 - this.limits.reservePercent)) / 100);
+  }
+
+  private softReached(returning: boolean): boolean {
     return (
-      this.count >= this.limits.softCount || this.bytes >= this.limits.softBytes
+      this.count >= this.part(this.limits.softCount, returning) ||
+      this.bytes >= this.part(this.limits.softBytes, returning)
     );
   }
 
-  private verdict(key: string, bytes: number): DailyVerdict {
+  private networks(key: string): Array<[string, number]> {
+    const out: Array<[string, number]> = [];
+    const n48 = networkKey(key);
+    if (n48 !== undefined) out.push([n48, NETWORK48_SHARE_OF_SOFT]);
+    const n32 = network32Key(key);
+    if (n32 !== undefined) out.push([n32, NETWORK32_SHARE_OF_SOFT]);
+    return out;
+  }
+
+  /** A returning-client id that may still use the reserve today, else undefined. */
+  private returningId(returning: string | undefined): string | undefined {
+    if (returning === undefined) return undefined;
+    const used = this.perReturning.get(returning) ?? 0;
+    return used < this.limits.perReturningClient ? returning : undefined;
+  }
+
+  private verdict(
+    key: string,
+    bytes: number,
+    returning: string | undefined,
+  ): DailyVerdict {
+    const back = returning !== undefined;
     if (
-      this.count + 1 > this.limits.hardCount ||
-      this.bytes + bytes > this.limits.hardBytes
+      this.count + 1 > this.part(this.limits.hardCount, back) ||
+      this.bytes + bytes > this.part(this.limits.hardBytes, back)
     )
       return 'hard';
-    const network = networkKey(key);
-    if (network !== undefined) {
-      const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
-      if (
-        net.count + 1 >
-          Math.ceil(this.limits.hardCount / NETWORK_SHARE_OF_HARD) ||
-        net.bytes + bytes >
-          Math.ceil(this.limits.hardBytes / NETWORK_SHARE_OF_HARD)
-      )
-        return 'client';
+    // A returning client is not held to its network's share (its uploads still count toward it):
+    // a site whose share fresh addresses used up still serves the people who uploaded before.
+    if (!back) {
+      for (const [network, share] of this.networks(key)) {
+        const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
+        if (
+          net.count + 1 > Math.ceil(this.limits.softCount / share) ||
+          net.bytes + bytes > Math.ceil(this.limits.softBytes / share)
+        )
+          return 'client';
+      }
     }
     if (
-      this.softReached() &&
+      this.softReached(back) &&
       (this.perClient.get(key) ?? 0) >= this.limits.perClientAfterSoft
     )
       return 'client';
     return 'ok';
   }
 
-  /** Whether `key` could upload (at least a minimal file) today. Records nothing. */
-  check(key: string, now = Date.now()): DailyVerdict {
+  /**
+   * Whether `key` could upload (at least a minimal file) today. Records nothing. `returning`: the
+   * id of a valid returning-client cookie, if the request carries one.
+   */
+  check(key: string, now = Date.now(), returning?: string): DailyVerdict {
     this.roll(now);
-    return this.verdict(key, 1);
+    return this.verdict(key, 1, this.returningId(returning));
   }
 
-  /** Books one upload of `bytes` for `key` if the budgets allow it; nothing is booked otherwise. */
-  tryReserve(key: string, bytes: number, now = Date.now()): DailyVerdict {
+  /**
+   * Books one upload of `bytes` for `key` if the budgets allow it; nothing is booked otherwise.
+   * `returning`: as for `check`; pass the same id to `refund`.
+   */
+  tryReserve(
+    key: string,
+    bytes: number,
+    now = Date.now(),
+    returning?: string,
+  ): DailyVerdict {
     this.roll(now);
-    const verdict = this.verdict(key, bytes);
+    const id = this.returningId(returning);
+    const verdict = this.verdict(key, bytes, id);
     if (verdict !== 'ok') return verdict;
     this.count += 1;
     this.bytes += bytes;
     this.perClient.set(key, (this.perClient.get(key) ?? 0) + 1);
-    const network = networkKey(key);
-    if (network !== undefined) {
+    for (const [network] of this.networks(key)) {
       const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
       this.perNetwork.set(network, {
         count: net.count + 1,
         bytes: net.bytes + bytes,
       });
     }
-    if (!this.softAnnounced && this.softReached()) {
+    if (id !== undefined)
+      this.perReturning.set(id, (this.perReturning.get(id) ?? 0) + 1);
+    if (!this.softAnnounced && this.softReached(false)) {
       this.softAnnounced = true;
       this.onSoftCap(this.usage(now));
     }
@@ -169,18 +273,22 @@ export class DailyCaps {
     bytes: number,
     reservedAt: number,
     now = Date.now(),
+    returning?: string,
   ): void {
     this.roll(now);
     if (new Date(reservedAt).toISOString().slice(0, 10) !== this.day) return;
     this.count = Math.max(0, this.count - 1);
     this.bytes = Math.max(0, this.bytes - bytes);
-    const used = this.perClient.get(key) ?? 0;
-    if (used <= 1) this.perClient.delete(key);
-    else this.perClient.set(key, used - 1);
-    const network = networkKey(key);
-    const net =
-      network === undefined ? undefined : this.perNetwork.get(network);
-    if (network !== undefined && net) {
+    const down = (map: Map<string, number>, k: string) => {
+      const used = map.get(k) ?? 0;
+      if (used <= 1) map.delete(k);
+      else map.set(k, used - 1);
+    };
+    down(this.perClient, key);
+    if (returning !== undefined) down(this.perReturning, returning);
+    for (const [network] of this.networks(key)) {
+      const net = this.perNetwork.get(network);
+      if (!net) continue;
       if (net.count <= 1) this.perNetwork.delete(network);
       else
         this.perNetwork.set(network, {
@@ -190,7 +298,7 @@ export class DailyCaps {
     }
   }
 
-  usage(now = Date.now()): { count: number; bytes: number } {
+  usage(now = Date.now()): Usage {
     this.roll(now);
     return { count: this.count, bytes: this.bytes };
   }
@@ -225,7 +333,28 @@ export function dailyLimitsFromEnv(
     2,
     1,
   );
-  return { softCount, softBytes, hardCount, hardBytes, perClientAfterSoft };
+  const perReturningClient = intEnv(
+    env,
+    'UPLOADS_PER_RETURNING_CLIENT_PER_DAY',
+    5,
+    1,
+  );
+  const reservePercent = intEnv(
+    env,
+    'UPLOAD_RETURNING_RESERVE_PERCENT',
+    RETURNING_RESERVE_PERCENT,
+    0,
+    50,
+  );
+  return {
+    softCount,
+    softBytes,
+    hardCount,
+    hardBytes,
+    perClientAfterSoft,
+    perReturningClient,
+    reservePercent,
+  };
 }
 
 /** Caps the uploads in flight. `tryEnter` returns a release function that is safe to call twice. */
@@ -297,13 +426,52 @@ export class UploadLimits {
         `If this is not organic use, look for many client buckets in the upload log.`,
     ),
   );
+  /**
+   * Uploads processed at the same time (Turnstile, image check and re-encode, pin) and, below, per
+   * client bucket. Taken only once the whole body has arrived (re-check 2026-12-04, RCE-09): a
+   * slow body no longer holds one of these.
+   */
   readonly gate = new ConcurrencyGate(
     intEnv(process.env, 'MAX_CONCURRENT_UPLOADS', 8, 1),
   );
-  /** Uploads in flight per client bucket (a share of `gate`). */
   readonly perClientGate = new KeyedConcurrencyGate(
     intEnv(process.env, 'MAX_CONCURRENT_UPLOADS_PER_IP', 2, 1),
   );
-  /** The whole body must arrive within this time, or the connection is dropped. */
+  /** Bodies being received at the same time, in total and per client bucket (RCE-09). */
+  readonly readingGate = new ConcurrencyGate(
+    intEnv(process.env, 'MAX_READING_UPLOADS', 16, 1),
+  );
+  readonly perClientReadingGate = new KeyedConcurrencyGate(
+    intEnv(process.env, 'MAX_READING_UPLOADS_PER_IP', 2, 1),
+  );
+  /** Signs and reads the returning-client cookie (RCE-06). */
+  readonly returning = new ReturningClients(
+    cookieSecret(process.env).secret,
+    isProduction(process.env),
+  );
+  /** The longest any body may take to arrive (UPLOAD_BODY_TIMEOUT_MS). */
   readonly bodyTimeoutMs = uploadBodyTimeoutMs(process.env);
+
+  /** The deadline of one body of `length` declared bytes (see `bodyDeadlineMs`). */
+  bodyDeadline(length: number): number {
+    return bodyDeadlineMs(length, this.bodyTimeoutMs);
+  }
+}
+
+/** Every body gets this long, whatever its size. */
+export const BODY_GRACE_MS = 3000;
+/** The slowest upload rate a body may arrive at past the grace time (2 Mbit/s). */
+export const MIN_BODY_BYTES_PER_SECOND = 256 * 1024;
+
+/**
+ * The time a body of `length` declared bytes may take to arrive, counted from its headers: 3 s
+ * plus the time at 256 KiB/s, at most UPLOAD_BODY_TIMEOUT_MS. A small body that trickles in is
+ * dropped after about 3 s instead of the full timeout, and a large one must keep sending the bytes
+ * it declared (RCE-09: bodies that ended just under one 20 s deadline held every slot).
+ */
+export function bodyDeadlineMs(length: number, maxMs: number): number {
+  const ms =
+    BODY_GRACE_MS +
+    Math.ceil((Math.max(0, length) * 1000) / MIN_BODY_BYTES_PER_SECOND);
+  return Math.min(maxMs, ms);
 }

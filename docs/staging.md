@@ -91,11 +91,12 @@ allows the origins of the build-time `NEXT_PUBLIC_*` values.
 | Variable | Staging value |
 | --- | --- |
 | `DB_URL` | staging Postgres |
+| `NODE_ENV`, `DEPLOY_ENV` | `production` (both set by the image). `serve:prod` does not start without `DEPLOY_ENV`; in production it serves `POST /graphql` only (no GraphiQL, no introspection). |
 | `GQL_PORT` | public port of the gateway |
 | `GQL_UPSTREAM_PORT` | default `GQL_PORT + 1`; the GraphQL server behind the gateway listens there. Never publish it. |
 | `GQL_TRUST_PROXY_HOPS` | **required**: `1` on Railway. `serve:prod` refuses to start without it. To check it, set `GQL_LOG_CLIENT_ADDRESS=yes`, send a request with `X-Forwarded-For: 198.51.100.1` and confirm the gateway's "POST from <address>" line shows your real address; then remove `GQL_LOG_CLIENT_ADDRESS`. |
 | `GQL_TRUSTED_CLIENT_TOKEN` | optional, at least 32 characters, same value as the frontend's. Requests that send it as `x-api-key` skip the per-client limits. |
-| `GQL_RATE_LIMIT_PER_MINUTE` 600, `GQL_RATE_LIMIT_BURST` 120, `GQL_MAX_CONCURRENT_PER_CLIENT` 4, `GQL_MAX_CONCURRENT` 16, `GQL_MAX_REQUEST_BYTES` 65536, `GQL_MAX_RESPONSE_BYTES` 8388608, `GQL_REQUEST_TIMEOUT_MS` 20000 | optional limits; the defaults are shown |
+| `GQL_RATE_LIMIT_PER_MINUTE` 600, `GQL_RATE_LIMIT_BURST` 120, `GQL_MAX_CONCURRENT_PER_CLIENT` 4, `GQL_MAX_CONCURRENT` 16, `GQL_MAX_REQUEST_BYTES` 65536, `GQL_MAX_RESPONSE_BYTES` 8388608, `GQL_REQUEST_TIMEOUT_MS` 20000, `GQL_BODY_TIMEOUT_MS` 5000, `GQL_MAX_READING_PER_CLIENT` 8, `GQL_MAX_READING` 1024, `GQL_TRUSTED_RESERVED_SLOTS` 4 | optional limits; the defaults are shown |
 | `GQL_DB_CONNECTION_POOL_SIZE` | default 5. Keep this pool + the processor's connections + 5 below Postgres `max_connections`. |
 
 ### pinata-proxy — Railway staging
@@ -103,10 +104,11 @@ allows the origins of the build-time `NEXT_PUBLIC_*` values.
 | Variable | Staging value |
 | --- | --- |
 | `PINATA_API_KEY` / `PINATA_SECRET_API_KEY` | separate keys preferred |
-| `NODE_ENV` | `production` (set by the image) |
+| `NODE_ENV`, `DEPLOY_ENV` | `production` (both set by the image). The service does not start without `DEPLOY_ENV`. |
 | `ALLOWED_ORIGINS` | every frontend origin that uploads: `https://stg.tokenator.club`, plus any preview host that must upload. An upload from an origin not listed is refused (403). |
 | `REQUIRE_ORIGIN` | on in production (the default when `NODE_ENV=production`) |
-| `TURNSTILE_SECRET` | **required** in production, with the frontend's `NEXT_PUBLIC_TURNSTILE_SITE_KEY` of the same widget. Without it the service refuses to start unless `ALLOW_UPLOADS_WITHOUT_TURNSTILE=true` is set knowingly. |
+| `TURNSTILE_SECRET` | **required** in production, with the frontend's `NEXT_PUBLIC_TURNSTILE_SITE_KEY` of the same widget. Without it the service refuses to start; `ALLOW_UPLOADS_WITHOUT_TURNSTILE` is refused in production. |
+| `UPLOAD_COOKIE_SECRET` | at least 32 characters (`openssl rand -hex 32`); signs the returning-client cookie that may use the reserved fifth of the daily budget. Unset: a key per process, so the cookies lapse at every restart. |
 | `UPLOADS_PER_IP_PER_HOUR` | `20` |
 | `MAX_UPLOADS_PER_DAY` / `MAX_UPLOAD_BYTES_PER_DAY` | daily soft cap (defaults 1000 uploads and 1 GiB) |
 | `UPLOADS_PER_IP_AFTER_DAILY_SOFT_CAP` | `2` |
