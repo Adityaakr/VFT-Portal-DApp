@@ -290,29 +290,26 @@ test('a GraduationFailed event the keeper did not cause is an ALERT and resets i
 	assert.equal((await keeper.tick(1010)).length, 1, 'retried at once')
 })
 
-test('a Stuck launch is never graduated, gets one ALERT and is unwound after its timeout (contract 2026-12)', async () => {
+test('a Stuck launch is never graduated and never unwound by the keeper; its ALERT repeats hourly (RCA-04, OD-4)', async () => {
 	const stuck = { ...base, state: 'Stuck', step: 'AddLiquidity', failed_since: 1000, graduation_timeout_blocks: 100, fail_retryable: true }
 	assert.equal(decide(stuck, 1099), 'none', 'RivrDEX has the timeout to give the wVARA back')
-	assert.equal(decide(stuck, 1100), 'unwind')
-	// Unlike Failed, neither the step nor pre_add_balances keeps it from being unwound.
-	assert.equal(decide({ ...stuck, liquidity_added: true, pre_add_balances: ['1', '2'] }, 1100), 'unwind')
+	// Was 'unwind' at the timeout: one balance read wrote the pool off for good (re-check RCA-04).
+	assert.equal(decide(stuck, 1100), 'none')
+	assert.equal(decide({ ...stuck, liquidity_added: true, pre_add_balances: ['1', '2'] }, 1_000_000), 'none')
 	assert.equal(isTerminal(stuck), false)
 	const lp = new MockLaunchpad()
-	const t = lp.add(1, stuck)
-	const { keeper, alerts } = keeperFor(lp)
+	lp.add(1, { ...stuck, stuck_timeout_blocks: 201_600 })
+	let now = 0
+	const { keeper, alerts } = keeperFor(lp, { now: () => now })
 	for (let head = 1050; head < 1053; head++) assert.deepEqual(await keeper.tick(head), [])
-	assert.equal(lp.calls.length, 0, 'no Graduate: the contract refuses it')
 	assert.equal(alerts().length, 1)
-	assert.match(alerts()[0], /is Stuck: the pair kept the pool's wVARA .* unwinds the launch from block 1100/)
-	assert.deepEqual(await keeper.tick(1100), [{ token: t, action: 'unwind' }])
-	await keeper.idle()
-	// A refused unwind is retried later; it never falls back to Graduate.
-	lp.outcome = () => ({ panic: 'NotUnwindable' })
-	for (let head = 1101; head < 1110; head++) {
-		await keeper.tick(head)
-		await keeper.idle()
+	assert.match(alerts()[0], /is Stuck: the pair kept the pool's wVARA .*never unwinds a Stuck launch.*OPERATIONS\.md.*from block 202600/)
+	for (let head = 1100; head < 30_000; head += 1000) {
+		now += 600_000
+		assert.deepEqual(await keeper.tick(head), [], `block ${head}: nothing sent`)
 	}
-	assert.ok(lp.calls.every((c) => c.fn === 'Unwind'))
+	assert.equal(lp.calls.length, 0, 'neither Graduate (the contract refuses it) nor Unwind')
+	assert.ok(alerts().length >= 4, 'the ALERT repeats hourly while it lasts')
 })
 
 test('states the keeper does not know get no message (contract change tolerance)', async () => {
@@ -354,9 +351,22 @@ test('a lost lock is a race (no backoff, rising tip); "nothing landed" is simply
 	}
 	const tips = lp.calls.map((c) => c.options?.tip)
 	assert.deepEqual(tips.slice(0, 6), [10n, 20n, 40n, 80n, 160n, 320n], 'each lost race raises the tip')
-	assert.deepEqual(tips.slice(6, 11), [320n, 320n, 320n, 320n, 320n], '"nothing landed" leaves it')
+	// At a pair step "nothing landed" means a third party held the pair: bid up like a race (RCA-01).
+	assert.deepEqual(tips.slice(6, 11), [640n, 1000n, 1000n, 1000n, 1000n], '"nothing landed" at AddLiquidity raises it too')
 	const est = (lp.estimate * 3n) / 2n
 	assert.ok(lp.calls.every((c) => c.gas === est), 'neither counts as our failure: gas is not raised')
+
+	// At any other step it is simply run again: no tip rise.
+	const lp2 = new MockLaunchpad()
+	lp2.add(1, { state: 'Graduating', step: 'ApproveToken' })
+	lp2.outcome = (_t, _fn, n) =>
+		n <= 4 ? { err: { graduationFailed: { step: 'ApproveToken', reason: 'nothing landed; run the step again', retryable: true } } } : { ok: 'ApproveWvara' }
+	const k2 = keeperFor(lp2, { fastRetries: 0 }).keeper
+	for (let head = 1000; head < 1005; head++) {
+		assert.equal((await k2.tick(head)).length, 1)
+		await k2.idle()
+	}
+	assert.deepEqual(lp2.calls.map((c) => c.options?.tip), [10n, 10n, 10n, 10n, 10n])
 })
 
 test('a retry does not lock KEEPER_MAX_GAS: the estimate grows with our failures instead (P4A-09)', async () => {

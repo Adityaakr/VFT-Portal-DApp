@@ -9,6 +9,12 @@ export const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile
 export const TURNSTILE_TIMEOUT_MS = 5000
 /** A Turnstile token is at most 2048 characters. */
 export const TURNSTILE_TOKEN_MAX = 2048
+/**
+ * The widget action of the voucher request's Turnstile check (re-check RCD-09). The page renders
+ * the voucher widget with `action: 'voucher'` and `cdata: <the wallet's 0x public key>`, so a
+ * token solved for the upload widget, or for another wallet, is refused.
+ */
+export const VOUCHER_ACTION = 'voucher'
 /** siteverify answers are a few hundred bytes; anything far larger is not one. */
 const MAX_ANSWER_CHARS = 64 * 1024
 
@@ -32,7 +38,9 @@ export async function verifyTurnstile(
 	fetchImpl: FetchLike = fetch,
 	onError: (message: string) => void = () => {},
 	timeoutMs = TURNSTILE_TIMEOUT_MS,
-	hostnames: readonly string[] = []
+	hostnames: readonly string[] = [],
+	/** What the token must have been solved for: the widget's action and its cdata (RCD-09). */
+	expect: { action?: string; cdata?: string } = {}
 ): Promise<TurnstileOutcome> {
 	const form = new URLSearchParams({ secret, response: token })
 	if (remoteIp) form.set('remoteip', remoteIp)
@@ -53,13 +61,23 @@ export async function verifyTurnstile(
 			onError('siteverify answer too large')
 			return 'unavailable'
 		}
-		const answer = JSON.parse(text) as { success?: unknown; hostname?: unknown; 'error-codes'?: unknown }
+		const answer = JSON.parse(text) as { success?: unknown; hostname?: unknown; action?: unknown; cdata?: unknown; 'error-codes'?: unknown }
 		if (answer?.success === true) {
 			// A token is good for any site that shows the widget with our site key; only one solved
 			// on our own pages counts (review 2026-12-04, R-09).
 			const hostname = typeof answer.hostname === 'string' ? answer.hostname.toLowerCase() : ''
 			if (hostnames.length && !hostnames.includes(hostname)) {
 				onError(`siteverify token solved on hostname "${hostname.slice(0, 100)}", not one of ALLOWED_ORIGINS`)
+				return 'invalid'
+			}
+			// A token solved for another widget of the same site key (the image upload) or for
+			// another wallet is not this request's human check (re-check RCD-09).
+			if (expect.action !== undefined && answer.action !== expect.action) {
+				onError(`siteverify token solved for action "${String(answer.action ?? '').slice(0, 40)}", not "${expect.action}"`)
+				return 'invalid'
+			}
+			if (expect.cdata !== undefined && (typeof answer.cdata !== 'string' || answer.cdata.toLowerCase() !== expect.cdata.toLowerCase())) {
+				onError('siteverify token was solved for another wallet (cdata does not match)')
 				return 'invalid'
 			}
 			return 'ok'
@@ -85,7 +103,8 @@ export async function verifyTurnstile(
  *   keeper and /health keep running.
  */
 export type TurnstileGate =
-	| { mode: 'on'; verify: (token: string, remoteIp: string) => Promise<TurnstileOutcome> }
+	/** `wallet`: the 0x public key the request is for; the token's cdata must name it (RCD-09). */
+	| { mode: 'on'; verify: (token: string, remoteIp: string, wallet?: string) => Promise<TurnstileOutcome> }
 	| { mode: 'off' }
 	| { mode: 'missing' }
 
@@ -115,10 +134,21 @@ export function turnstileGate(
 			`[voucher] Turnstile is on: POST /voucher needs a turnstileToken that Cloudflare accepts` +
 				(hostnames.length ? `, solved on ${hostnames.join(', ')}` : '')
 		)
+		// Cloudflare's test secrets answer with no action and no cdata: nothing to bind them to.
+		const bind = !isTestSecret(secret)
 		return {
 			mode: 'on',
-			verify: (token, remoteIp) =>
-				verifyTurnstile(secret, token, remoteIp, fetchImpl, (m) => log.error(`[voucher] Turnstile ${m}`), TURNSTILE_TIMEOUT_MS, hostnames),
+			verify: (token, remoteIp, wallet) =>
+				verifyTurnstile(
+					secret,
+					token,
+					remoteIp,
+					fetchImpl,
+					(m) => log.error(`[voucher] Turnstile ${m}`),
+					TURNSTILE_TIMEOUT_MS,
+					hostnames,
+					bind ? { action: VOUCHER_ACTION, cdata: wallet } : {}
+				),
 		}
 	}
 	if (cfg.production && !cfg.allowWithoutTurnstile) {

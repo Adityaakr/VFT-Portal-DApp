@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { decodeAddress } from '@polkadot/util-crypto'
 
 import { ReplayGuard, SIGNATURE_WINDOW_MS, verifySponsorSignature } from './auth.ts'
-import { IssueLimiter, SlidingCap, clientIp, ipBucket, normaliseAddress, proxyWarning } from './rate-limit.ts'
+import { IssueLimiter, SlidingCap, clientIp, ipBucket, ipNetworks, normaliseAddress, proxyWarning } from './rate-limit.ts'
 import { type LaunchFeeCheck, formatVara } from './launch-fee.ts'
 import { TURNSTILE_TOKEN_MAX, type TurnstileGate } from './turnstile.ts'
 
@@ -50,20 +50,36 @@ export async function readJson(req: IncomingMessage, limit = 4096): Promise<Reco
 	}
 }
 
+export type HealthInput = {
+	connected: boolean
+	keeperTickAgeMs: number | null
+	keeperMs: number
+	keeperCanSend?: boolean
+	/** What the keeper itself reports as wrong (budget spent, a launch with no progress, ...). */
+	keeperProblems?: string[]
+}
+
 /**
- * Whether the parts this process runs are working: the node connection, and for a process that
- * runs the keeper, a keeper pass within the last `max(5 min, 10 intervals)` and a balance that
- * pays for its next message (P4A-09: a keeper too poor to send used to report ok). An API-only
- * process does not depend on a keeper it does not run (M-19).
+ * Why the parts this process runs are not working; empty when they are. The node connection,
+ * and for a process that runs the keeper: a pass within the last `max(5 min, 10 intervals)`, a
+ * balance that pays for its next message (P4A-09), and none of the keeper's own problems: a
+ * spent daily budget, a launch held because its own budget is spent, a launch that makes no
+ * progress while the keeper keeps sending for it, stalled finality (re-check RCD-04). An
+ * API-only process does not depend on a keeper it does not run (M-19).
  */
-export function healthy(
-	mode: 'api' | 'keeper' | 'both',
-	s: { connected: boolean; keeperTickAgeMs: number | null; keeperMs: number; keeperCanSend?: boolean }
-): boolean {
-	if (!s.connected) return false
-	if (mode === 'api') return true
-	if (s.keeperCanSend === false) return false
-	return s.keeperTickAgeMs !== null && s.keeperTickAgeMs < Math.max(300_000, 10 * s.keeperMs)
+export function healthProblems(mode: 'api' | 'keeper' | 'both', s: HealthInput): string[] {
+	if (!s.connected) return ['not connected to the node']
+	if (mode === 'api') return []
+	const out: string[] = []
+	if (s.keeperCanSend === false) out.push('the keeper cannot pay for its next message: top it up')
+	if (s.keeperTickAgeMs === null || s.keeperTickAgeMs >= Math.max(300_000, 10 * s.keeperMs)) out.push('no recent keeper pass')
+	out.push(...(s.keeperProblems ?? []))
+	return out
+}
+
+/** Whether `healthProblems` finds nothing. */
+export function healthy(mode: 'api' | 'keeper' | 'both', s: HealthInput): boolean {
+	return healthProblems(mode, s).length === 0
 }
 
 /** What the voucher route needs; absent when this process only runs the keeper. */
@@ -84,8 +100,27 @@ export type VoucherRoute = {
 	global: SlidingCap
 	/** Every request per client network, counted before the body is even read. */
 	attempts: SlidingCap
+	/**
+	 * Signature checks per network (IPv4 /24, IPv6 /56) and per block (IPv4 /16, IPv6 /48), taken
+	 * before the global budget: a sender spread over thousands of addresses meets one small budget
+	 * per block and cannot use up the global one (re-check RCD-01).
+	 */
+	networkChecks: SlidingCap
+	blockChecks: SlidingCap
 	/** Signature checks, all clients together: bounds the CPU a flood of forged requests takes. */
 	verifications: SlidingCap
+	/**
+	 * A network's first signature check in the minute is counted here instead, a ceiling a few
+	 * times `verifications`: a creator, usually alone on its network, is never queued behind a
+	 * flood whose networks spend the shared budget with their later checks (RCD-01). Unset: the
+	 * shared budget.
+	 */
+	firstVerifications?: SlidingCap
+	/**
+	 * `off`: no voucher is issued (503 SPONSORSHIP_OFF) and nothing else is looked at. The default
+	 * in production until the owners turn sponsorship on (owner decision OD-11, re-check RCD-08).
+	 */
+	sponsorship: 'on' | 'off'
 	/** Cloudflare Turnstile (M-20): checked last, right before issuing (see turnstile.ts). */
 	turnstile: TurnstileGate
 	/** Whether the wallet can pay the launch fee a voucher cannot carry (M-05, see launch-fee.ts). */
@@ -151,6 +186,9 @@ export function createHandler(deps: AppDeps) {
 		if (req.headers.origin && !origin) return json(res, 403, { error: 'origin not allowed' })
 
 		try {
+			if (v.sponsorship === 'off') {
+				throw new HttpError(503, 'gas sponsorship is off on this deployment: launch with your own gas', { code: 'SPONSORSHIP_OFF' })
+			}
 			if (!v.storeOk()) throw new HttpError(503, 'sponsorship is paused')
 			if (v.turnstile.mode === 'missing') {
 				throw new HttpError(503, 'sponsorship is off: the captcha is not configured', { code: 'TURNSTILE_NOT_CONFIGURED' })
@@ -193,7 +231,15 @@ export function createHandler(deps: AppDeps) {
 			if (v.replays.seen(spender, timestamp as number)) throw new HttpError(409, 'this signature was already used')
 			const wait = v.limiter.retryAfterMs(spender)
 			if (wait > 0) throw new HttpError(429, 'one gas-sponsored launch per wallet per day', { retryAfterMs: wait })
-			if (!v.verifications.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
+			// The network's and its block's share first, then the global budget: a distributed
+			// sender exhausts its own blocks, not everyone's (re-check RCD-01).
+			const { network, block } = ipNetworks(ip)
+			const first = v.networkChecks.count(network) === 0
+			if (!v.networkChecks.allow(network) || !v.blockChecks.allow(block)) {
+				throw new HttpError(429, 'too many requests from this network, slow down')
+			}
+			const budget = first && v.firstVerifications ? v.firstVerifications : v.verifications
+			if (!budget.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
 			const request = { chain: v.genesis, launchpad: v.launchpad, address: spender, timestamp: timestamp as number }
 			if (!verifySponsorSignature(request, body.signature)) {
 				throw new HttpError(401, 'invalid signature')
@@ -227,7 +273,7 @@ export function createHandler(deps: AppDeps) {
 			// make this service flood Cloudflare. A refused token counts against nothing: the same
 			// signed request may be retried with a new token.
 			if (v.turnstile.mode === 'on' && captcha !== undefined) {
-				const outcome = await v.turnstile.verify(captcha, ip)
+				const outcome = await v.turnstile.verify(captcha, ip, spender)
 				if (outcome === 'unavailable') {
 					throw new HttpError(503, 'verification is unavailable, try again shortly', { code: 'TURNSTILE_UNAVAILABLE' })
 				}

@@ -1,13 +1,17 @@
-# Node 22, the version the service is developed and tested on (AGENTS.md)
-FROM node:22-alpine
+# Node 22, the version the service is developed and tested on (AGENTS.md). The base image is
+# pinned by version and digest (re-check RCD-11); update both together.
+ARG NODE_IMAGE=node:22.23.5-alpine3.25@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+FROM ${NODE_IMAGE}
 
 RUN apk add --no-cache libc6-compat
 
 WORKDIR /app
 
-RUN npm install -g pnpm@10.24.0
-
 COPY package.json pnpm-lock.yaml ./
+# pnpm through corepack, which checks the download against the sha512 in package.json
+# "packageManager" (re-check RCD-11), instead of an unpinned `npm install -g`.
+ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+RUN corepack enable pnpm && pnpm --version
 # tsx is a devDependency but is the runtime for this service, so install it too.
 RUN pnpm install --frozen-lockfile
 
@@ -26,10 +30,10 @@ ENV NODE_ENV=production
 ENV PORT=4010
 ENV STATE_FILE=/data/voucher-state.json
 ENV KEEPER_STATE_FILE=/data/keeper-state.json
-# MODE=both runs the API and the keeper in one container. For production run two containers
-# from this image, one with MODE=api (ISSUER_SEED only) and one with MODE=keeper (KEEPER_SEED
-# only), each with its own /data volume.
-ENV MODE=both
+# MODE has no default here: the service refuses to start in production without it (re-check
+# RCD-11). Run two containers from this image, one with MODE=api (ISSUER_SEED only) and one with
+# MODE=keeper (KEEPER_SEED only), each with its own /data volume; MODE=both puts both seeds in
+# one container.
 EXPOSE 4010
 
 USER node

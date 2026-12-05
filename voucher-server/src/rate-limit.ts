@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { isIP } from 'node:net'
 
 /**
@@ -13,6 +13,10 @@ type State = {
 	vouchers: VoucherRecord[]
 	budget: BudgetSlot
 	keeperBudget: BudgetSlot
+	/** The keeper's spending per launch for the current UTC day (re-check RCD-04). */
+	keeperLaunchBudgets: Record<string, BudgetSlot>
+	/** Hourly caps (vouchers per network, all vouchers): event times per key (re-check RCD-09). */
+	caps: Record<string, Record<string, number[]>>
 }
 
 /** A running total for one UTC day, in planck. */
@@ -23,6 +27,8 @@ const emptyState = (): State => ({
 	vouchers: [],
 	budget: { day: '', spent: '0' },
 	keeperBudget: { day: '', spent: '0' },
+	keeperLaunchBudgets: {},
+	caps: {},
 })
 
 function parseState(text: string): State {
@@ -44,7 +50,14 @@ function parseState(text: string): State {
 				['undefined', 'boolean'].includes(typeof v.confirmed) &&
 				['undefined', 'boolean'].includes(typeof v.launched)
 		) &&
-		[state.budget, state.keeperBudget].every((b) => isObject(b) && typeof b.day === 'string' && /^\d+$/.test(b.spent))
+		isObject(state.keeperLaunchBudgets) &&
+		[state.budget, state.keeperBudget, ...Object.values(state.keeperLaunchBudgets)].every(
+			(b) => isObject(b) && typeof b.day === 'string' && /^\d+$/.test(b.spent)
+		) &&
+		isObject(state.caps) &&
+		Object.values(state.caps).every(
+			(cap) => isObject(cap) && Object.values(cap).every((times) => Array.isArray(times) && times.every((t) => Number.isFinite(t)))
+		)
 	if (!ok) throw new Error('unexpected shape')
 	return state
 }
@@ -95,12 +108,18 @@ export class StateFile {
 		}
 	}
 
-	/** Atomic: a crash mid-write leaves the previous file, never a truncated one. */
+	/**
+	 * Atomic: a crash mid-write leaves the previous file, never a truncated one. Readable by the
+	 * service's own user only (re-check RCD-11): it holds no secret, but it lists every wallet that
+	 * was sponsored and when.
+	 */
 	save() {
 		if (!this.file) return
 		if (!this.ok) throw new Error('state file is unusable')
 		const tmp = `${this.file}.tmp`
-		writeFileSync(tmp, JSON.stringify(this.data, null, 2))
+		writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 })
+		// `mode` applies only when the file is created; a leftover temporary file keeps its own.
+		chmodSync(tmp, 0o600)
 		renameSync(tmp, this.file)
 	}
 }
@@ -154,7 +173,7 @@ export class IssueLimiter {
  */
 export class DailyBudget {
 	constructor(
-		private readonly limit: bigint,
+		readonly limit: bigint,
 		private readonly slot: BudgetSlot = { day: '', spent: '0' },
 		private readonly save: () => void = () => {},
 		private readonly now: () => number = Date.now
@@ -179,6 +198,73 @@ export class DailyBudget {
 	refund(amount: bigint) {
 		const spent = this.spent
 		this.slot.spent = (spent > amount ? spent - amount : 0n).toString()
+		this.save()
+	}
+}
+
+/**
+ * A daily cap per key (the keeper: per launch, re-check RCD-04), in planck, next to the global
+ * `DailyBudget`. One contested launch can then spend at most its own share of a day, and the
+ * other launches keep theirs. `slots` is where the totals live (the keeper's state file); entries
+ * of an earlier day are dropped as they are met, and at most `maxKeys` are kept.
+ */
+export class KeyedDailyBudget {
+	constructor(
+		readonly limit: bigint,
+		private readonly slots: Record<string, BudgetSlot> = {},
+		private readonly save: () => void = () => {},
+		private readonly now: () => number = Date.now,
+		private readonly maxKeys = 10_000
+	) {}
+
+	private today(): string {
+		return new Date(this.now()).toISOString().slice(0, 10)
+	}
+
+	/** Planck spent for `key` today. */
+	spent(key: string): bigint {
+		const slot = this.slots[key]
+		return slot && slot.day === this.today() ? BigInt(slot.spent) : 0n
+	}
+
+	/** Planck `key` may still spend today. */
+	remaining(key: string): bigint {
+		const left = this.limit - this.spent(key)
+		return left > 0n ? left : 0n
+	}
+
+	covers(key: string, amount: bigint): boolean {
+		return this.spent(key) + amount <= this.limit
+	}
+
+	spend(key: string, amount: bigint) {
+		if (amount <= 0n) return
+		this.set(key, this.spent(key) + amount)
+	}
+
+	/** Gives back a spend that did not happen (never below zero). */
+	refund(key: string, amount: bigint) {
+		if (amount <= 0n) return
+		const spent = this.spent(key)
+		this.set(key, spent > amount ? spent - amount : 0n)
+	}
+
+	/** Keys whose share of today is spent. */
+	exhausted(): string[] {
+		const day = this.today()
+		return Object.entries(this.slots)
+			.filter(([, s]) => s.day === day && BigInt(s.spent) >= this.limit)
+			.map(([k]) => k)
+	}
+
+	private set(key: string, spent: bigint) {
+		const day = this.today()
+		for (const [k, s] of Object.entries(this.slots)) if (s.day !== day) delete this.slots[k]
+		delete this.slots[key]
+		this.slots[key] = { day, spent: spent.toString() }
+		const keys = Object.keys(this.slots)
+		// Oldest first (insertion order): a key over the cap is forgotten, never another's total raised.
+		for (let i = 0; keys.length - i > this.maxKeys; i++) delete this.slots[keys[i]]
 		this.save()
 	}
 }
@@ -275,8 +361,30 @@ export function ipBucket(ip: string): string {
 }
 
 /**
+ * The prefixes a client's signature checks are counted under (re-check RCD-01): its network (an
+ * IPv4 /24, an IPv6 /56) and the wider block around it (an IPv4 /16, an IPv6 /48). Many addresses
+ * of one provider or one tunnel account share them, so a sender who spreads forged requests over
+ * thousands of addresses still meets one small budget per block instead of draining the global one.
+ */
+export function ipNetworks(ip: string): { network: string; block: string } {
+	const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)
+	const v4 = mapped ? mapped[1] : isIP(ip) === 4 ? ip : undefined
+	if (v4) {
+		const [a, b, c] = v4.split('.')
+		return { network: `${a}.${b}.${c}.0/24`, block: `${a}.${b}.0.0/16` }
+	}
+	const network = ipBucket(ip)
+	const words = network.replace('::/56', '').split(':')
+	return { network, block: `${words.slice(0, 3).join(':')}::/48` }
+}
+
+/** Where a `SlidingCap` keeps its events across restarts (re-check RCD-09): a state-file slot. */
+export type CapStore = { slot: Record<string, number[]>; save: () => void }
+
+/**
  * At most `max` events per key in a sliding window. The map holds at most `maxKeys` keys: expired
- * ones go first, then the least recently used, so it cannot grow without bound.
+ * ones go first, then the least recently used, so it cannot grow without bound. With `store` the
+ * events survive a restart, so a restart does not hand out a fresh hour.
  */
 export class SlidingCap {
 	private events = new Map<string, number[]>()
@@ -285,12 +393,36 @@ export class SlidingCap {
 		private readonly windowMs: number,
 		private readonly max: number,
 		private readonly now: () => number = Date.now,
-		private readonly maxKeys = 10_000
-	) {}
+		private readonly maxKeys = 10_000,
+		private readonly store?: CapStore
+	) {
+		if (!store) return
+		for (const [key, times] of Object.entries(store.slot)) {
+			const recent = times.filter((x) => x > this.now() - this.windowMs)
+			if (recent.length) this.events.set(key, recent)
+		}
+	}
+
+	/** Writes the live events to the store; expired keys are left out. */
+	private persist() {
+		if (!this.store) return
+		const slot = this.store.slot
+		for (const k of Object.keys(slot)) delete slot[k]
+		for (const [k, times] of this.events) {
+			const recent = times.filter((x) => x > this.now() - this.windowMs)
+			if (recent.length) slot[k] = recent
+		}
+		this.store.save()
+	}
 
 	private recent(key: string): number[] {
 		const t = this.now()
 		return (this.events.get(key) ?? []).filter((x) => x > t - this.windowMs)
+	}
+
+	/** Events of `key` in the window. */
+	count(key: string): number {
+		return this.recent(key).length
 	}
 
 	/** Whether `allow(key)` would pass, without recording anything. */
@@ -312,12 +444,14 @@ export class SlidingCap {
 				this.events.delete(k)
 			}
 		}
+		this.persist()
 		return true
 	}
 
 	/** Gives back the newest slot of `key`: the request it was taken for issued nothing. */
 	release(key: string) {
 		this.events.get(key)?.pop()
+		this.persist()
 	}
 
 	get size() {

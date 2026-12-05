@@ -1,7 +1,7 @@
 import type { HexString } from '@gear-js/api'
 import type { KeyringPair } from '@polkadot/keyring/types'
 
-import { KEEPER_ERA_BLOCKS, Keeper, type KeeperOptions, type KeeperTx, type LaunchView } from '../src/keeper.ts'
+import { KEEPER_ERA_BLOCKS, Keeper, type KeeperChain, type KeeperOptions, type KeeperTx, type LaunchView } from '../src/keeper.ts'
 import { DailyBudget } from '../src/rate-limit.ts'
 
 export const tok = (n: number) => `0x${n.toString(16).padStart(64, '0')}` as HexString
@@ -22,7 +22,15 @@ export const base: LaunchView = {
 	pre_add_balances: null,
 }
 
-type Call = { token: HexString; fn: string; options?: { nonce?: number; tip?: bigint; era?: number; eraFrom?: number }; gas?: bigint; sent: boolean }
+type Call = {
+	token: HexString
+	fn: string
+	options?: { nonce?: number; tip?: bigint; era?: number; eraFrom?: number }
+	gas?: bigint
+	sent: boolean
+	/** Set when signed, like the extrinsic's hash. */
+	hash?: string
+}
 
 /**
  * The keeper account as its node sees it (R-07): the nonce on chain and the transactions in the
@@ -36,7 +44,7 @@ export class MockNode {
 	head = 1000
 	onChain = 7
 	congested = false
-	pool = new Map<number, { until: number; include: () => void }>()
+	pool = new Map<number, { until: number; include: () => void; hash?: string }>()
 	/** Nonces included, in order. */
 	included: number[] = []
 
@@ -50,13 +58,18 @@ export class MockNode {
 	 * Submits a transaction mortal for `era` blocks from block `from` (default: now); resolves
 	 * when it is included (never, if it leaves the pool otherwise).
 	 */
-	submit(nonce: number, era = 128, from = this.head): Promise<void> {
+	submit(nonce: number, era = 128, from = this.head, hash?: string): Promise<void> {
 		if (nonce < this.onChain) throw new Error('1010: Invalid Transaction: Transaction is outdated')
 		if (this.pool.has(nonce)) throw new Error('1014: Priority is too low: (1 vs 1)')
 		return new Promise<void>((include) => {
-			this.pool.set(nonce, { until: from + era, include })
+			this.pool.set(nonce, { until: from + era, include, hash })
 			this.process()
 		})
+	}
+
+	/** Whether the pool holds a transaction with this hash (`author_pendingExtrinsics`). */
+	hasHash(hash: string): boolean {
+		return [...this.pool.values()].some((t) => t.hash === hash)
 	}
 
 	/** The transaction leaves the pool without being included (another node's pool, a restart). */
@@ -130,13 +143,17 @@ export class MockLaunchpad {
 			get gasInfo() {
 				return gasInfo
 			},
+			get extrinsic() {
+				return call.hash ? { hash: { toHex: () => call.hash! } } : undefined
+			},
 			signAndSend: async () => {
 				call.sent = true
+				call.hash = `0x${this.calls.indexOf(call).toString(16).padStart(64, '0')}`
 				if (typeof outcome === 'object' && 'chainError' in outcome) throw outcome.chainError
 				// -1 is the node's next nonce when the transaction is signed.
 				const nonce = call.options?.nonce === -1 || call.options?.nonce === undefined ? this.node.nextIndex() : call.options.nonce
 				await new Promise((r) => setTimeout(r, 1)) // signing and submitting take a moment
-				const included = this.node.submit(nonce, call.options?.era, call.options?.eraFrom)
+				const included = this.node.submit(nonce, call.options?.era, call.options?.eraFrom, call.hash)
 				// Like sails-js: resolves once the transaction is in a block.
 				await included
 				if (outcome === 'stall') return new Promise<never>(() => {})
@@ -172,14 +189,21 @@ export class MockLaunchpad {
 	}
 }
 
-export function keeperFor(lp: MockLaunchpad, over: Partial<KeeperOptions> = {}, balance = 10_000n * VARA) {
+export function keeperFor(
+	lp: MockLaunchpad,
+	over: Partial<KeeperOptions> = {},
+	balance = 10_000n * VARA,
+	chainOver: Partial<KeeperChain> = {}
+) {
 	const logs: string[] = []
-	const chain = {
+	const chain: KeeperChain = {
 		head: async () => lp.node.head,
 		balance: async () => balance,
 		nextNonce: async () => lp.node.nextIndex(),
 		// The mock node reads the era from these options as the real signer would.
 		checkpoint: async () => ({ number: lp.node.head, finalized: lp.node.head, signing: { era: KEEPER_ERA_BLOCKS, eraFrom: lp.node.head } }),
+		inPool: async (hash: string) => lp.node.hasHash(hash),
+		...chainOver,
 	}
 	const signer = { address: 'kKeeper' } as unknown as KeyringPair
 	const keeper = new Keeper(

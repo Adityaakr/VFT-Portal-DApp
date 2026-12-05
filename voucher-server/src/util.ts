@@ -37,3 +37,13 @@ export function isPoolRefusal(message: string): boolean {
 	// Service Restart" (1011 and 1012 are close codes too), and that is no refusal.
 	return /^\s*(1010|1011|1012|1014):\s|^\s*(Invalid Transaction|Priority is too low|Transaction is temporarily banned)\b/i.test(message)
 }
+
+/**
+ * A node's answer that says the transaction did not enter its pool, but that is not a plain
+ * refusal: `1016 Immediately Dropped` (the pool is at its limit), `1002` (verification failed)
+ * and `1015` (cycle detected). The caller frees the nonce once the node's pending extrinsics
+ * confirm the transaction is not there (re-check RCD-03).
+ */
+export function isNotInPool(message: string): boolean {
+	return /^\s*(1002|1015|1016):\s|^\s*(Immediately Dropped|Verification Error|Cycle Detected)\b/i.test(message)
+}

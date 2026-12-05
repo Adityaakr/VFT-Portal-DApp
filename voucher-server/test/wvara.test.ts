@@ -94,19 +94,32 @@ test('the inline IDL asks wVARA VftAdmin.IsPaused and decodes its answer (H-04)'
 	assert.equal(asked, `${WVARA} ${u8aToHex(prefix)}`)
 })
 
-test('the keeper holds graduations and unwinds while wVARA is paused, not reconciles (H-04)', async () => {
+test('the keeper holds graduations and unwinds that move wVARA while it is paused, not reconciles (H-04, RCD-06)', async () => {
 	const lp = new MockLaunchpad()
 	lp.add(1, { state: 'Ready' })
-	lp.add(2, { state: 'Failed', failed_since: 0, graduation_timeout_blocks: 10 })
-	lp.add(3, { state: 'Trading', busy: { stuck: true, expires_at: 0 } })
-	let paused = true
+	// Failed long before the pause, past its timeout, its pool already wrapped: the unwind burns wVARA.
+	lp.add(2, { state: 'Failed', failed_since: 0, graduation_timeout_blocks: 10, wrapped: true })
+	lp.add(3, { state: 'Trading' })
+	// The same but never wrapped: its unwind needs no wVARA, so the pause does not hold it (RCD-06).
+	lp.add(4, { state: 'Failed', failed_since: 0, graduation_timeout_blocks: 10, wrapped: false })
+	let paused = false
 	const { keeper } = keeperFor(lp, { wvaraPaused: () => paused })
-	const held = await keeper.tick(1000)
-	assert.deepEqual(
-		held.map((s) => s.action),
-		['reconcile']
-	)
+	lp.launches.get(lp.order[0])!.state = 'Trading'
+	lp.launches.get(lp.order[1])!.state = 'Trading'
+	lp.launches.get(lp.order[3])!.state = 'Trading'
+	await keeper.tick(900) // wVARA seen unpaused: the pause that follows has a known start
 	await keeper.idle()
+	lp.launches.get(lp.order[0])!.state = 'Ready'
+	lp.launches.get(lp.order[1])!.state = 'Failed'
+	lp.launches.get(lp.order[3])!.state = 'Failed'
+	lp.launches.get(lp.order[2])!.busy = { stuck: true, expires_at: 0 }
+	for (const t of lp.order) keeper.wake(t)
+	paused = true
+	const held = await keeper.tick(1000)
+	assert.deepEqual(held.map((s) => s.action).sort(), ['reconcile', 'unwind'])
+	assert.equal(held.find((s) => s.action === 'unwind')!.token, lp.order[3])
+	await keeper.idle()
+	lp.launches.get(lp.order[3])!.state = 'Aborted' // what its unwind did
 	paused = false
 	const resumed = await keeper.tick(1001)
 	assert.deepEqual(resumed.map((s) => s.action).sort(), ['graduate', 'unwind'])

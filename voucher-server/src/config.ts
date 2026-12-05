@@ -37,6 +37,24 @@ function optionalHex(env: Env, key: string): HexString | undefined {
 	return v as HexString
 }
 
+/** A comma-separated list of 0x + 64 hex code ids (any case), lower-cased; undefined when unset. */
+function codeIds(env: Env, key: string): string[] | undefined {
+	const v = env[key]?.trim()
+	if (!v) return undefined
+	return v.split(',').map((x) => {
+		const id = x.trim().toLowerCase()
+		if (!/^0x[0-9a-f]{64}$/.test(id)) throw new Error(`${key}: "${x.trim()}" is not 0x + 64 hex characters`)
+		return id
+	})
+}
+
+function onOff(env: Env, key: string): 'on' | 'off' | undefined {
+	const v = env[key]?.trim()
+	if (!v) return undefined
+	if (v !== 'on' && v !== 'off') throw new Error(`${key} must be on or off`)
+	return v
+}
+
 function yesNo(env: Env, key: string): boolean {
 	const v = str(env, key, 'no')
 	if (v !== 'yes' && v !== 'no') throw new Error(`${key} must be yes or no`)
@@ -67,6 +85,8 @@ function proxyHops(env: Env): number {
  * a raw seed anyone can guess (P4A-10).
  */
 export function seedProblem(seed: string): string | undefined {
+	// All zeros is a "seed" anyone can guess (re-check RCD-10).
+	if (/^0x0{64}$/.test(seed)) return 'must not be all zeros'
 	if (isDevSeed(seed) || /^0x[0-9a-fA-F]{64}$/.test(seed)) return undefined
 	const slash = seed.indexOf('/')
 	const words = (slash === -1 ? seed : seed.slice(0, slash)).trim().split(/\s+/)
@@ -83,14 +103,19 @@ function seed(env: Env, key: string): string {
 
 /**
  * What this process runs (M-19): `api` the voucher API and its sweeper (holds ISSUER_SEED only),
- * `keeper` the keeper (holds KEEPER_SEED only), `both` everything in one process (the default,
- * as before). Run `api` and `keeper` as two processes so a flood of HTTP requests cannot slow
- * the keeper and a compromise of the public API does not expose the keeper's key.
+ * `keeper` the keeper (holds KEEPER_SEED only), `both` everything in one process. Run `api` and
+ * `keeper` as two processes so a flood of HTTP requests cannot slow the keeper and a compromise
+ * of the public API does not expose the keeper's key. With NODE_ENV=production (the image) MODE
+ * has no default: one container must not end up holding both seeds by omission (re-check
+ * RCD-11). Elsewhere it defaults to `both`.
  */
 export type Mode = 'api' | 'keeper' | 'both'
 const MODES: Mode[] = ['api', 'keeper', 'both']
 
 function mode(env: Env): Mode {
+	if (!env.MODE?.trim() && env.NODE_ENV?.trim() === 'production') {
+		throw new Error('MODE is required in production: api (ISSUER_SEED only), keeper (KEEPER_SEED only) or both')
+	}
 	const v = str(env, 'MODE', 'both')
 	if (!MODES.includes(v as Mode)) throw new Error(`MODE must be one of ${MODES.join(', ')}, got "${v}"`)
 	return v as Mode
@@ -119,17 +144,30 @@ export function loadConfig(env: Env) {
 		// launchpad message until it is spent or expires, so its size and lifetime are the only
 		// levers (M-20).
 		launchGas: BigInt(num(env, 'LAUNCH_GAS', '120000000000', 1e9, 750e9)),
+		// Gas sponsorship: `off` refuses every voucher (503 SPONSORSHIP_OFF). Unset, it is off in
+		// production and on on a dev chain (main.ts decides): the owners chose to launch mainnet
+		// without sponsorship and turn it on once demand shows (OD-11, re-check RCD-08).
+		sponsorship: onOff(env, 'SPONSORSHIP'),
 		// Short lifetime: a voucher is for launching now, not a gas budget to keep (~3 s blocks;
-		// 100 ≈ 5 minutes). The chain refuses to revoke a voucher before it expires, so this is
-		// also how long a voucher can be used for anything else.
-		durationBlocks: num(env, 'VOUCHER_DURATION_BLOCKS', '100', 20, 1200),
+		// 20 ≈ 1 minute, the chain's minimum). The chain refuses to revoke a voucher before it
+		// expires, so this is also how long a voucher can be used for any other launchpad call
+		// (re-check RCD-08).
+		durationBlocks: num(env, 'VOUCHER_DURATION_BLOCKS', '20', 20, 1200),
 		windowMs: num(env, 'RATE_LIMIT_HOURS', '24', 1, 8760, false) * 3600_000,
-		perIpPerHour: num(env, 'PER_IP_PER_HOUR', '3', 1, 1000),
+		// One voucher per client network per hour: a float walked through fresh wallets gets one
+		// (re-check RCD-08). Kept in the state file, so a restart does not reset it (RCD-09).
+		perIpPerHour: num(env, 'PER_IP_PER_HOUR', '1', 1, 1000),
 		globalPerHour: num(env, 'GLOBAL_PER_HOUR', '30', 1, 100_000),
 		// Every POST /voucher per client network, counted before the body is read (M-19).
 		requestsPerIpPerMinute: num(env, 'REQUESTS_PER_IP_PER_MINUTE', '10', 1, 10_000),
-		// Signature checks per second for all clients together; beyond it requests get 503.
-		signatureChecksPerSecond: num(env, 'SIGNATURE_CHECKS_PER_SECOND', '50', 1, 10_000),
+		// Signature checks per minute per client network (IPv4 /24, IPv6 /56) and per block around
+		// it (IPv4 /16, IPv6 /48), taken before the global budget, so forged requests spread over
+		// many addresses cannot use up the global one (re-check RCD-01).
+		signatureChecksPerNetworkPerMinute: num(env, 'SIGNATURE_CHECKS_PER_NETWORK_PER_MINUTE', '5', 1, 10_000),
+		signatureChecksPerBlockPerMinute: num(env, 'SIGNATURE_CHECKS_PER_BLOCK_PER_MINUTE', '60', 1, 100_000),
+		// Signature checks per second for all clients together; beyond it requests get 503. One
+		// check costs 33-79 µs: 200 a second is under 2 % of a core.
+		signatureChecksPerSecond: num(env, 'SIGNATURE_CHECKS_PER_SECOND', '200', 1, 10_000),
 		// Stop issuing below this issuer balance, so a drained wallet is noticed before it is empty.
 		issuerFloorPlanck: vara(env, 'ISSUER_FLOOR_VARA', '200', 0, 1e9),
 		// The most one voucher may be worth and the most all vouchers of one UTC day may be worth.
@@ -154,9 +192,28 @@ export function loadConfig(env: Env) {
 		// launch up to the maximum, so a griefer's 1-planck tip cannot order it behind (H-01).
 		keeperTipPlanck: vara(env, 'KEEPER_TIP_VARA', '0.01', 0, 100),
 		keeperMaxTipPlanck: vara(env, 'KEEPER_MAX_TIP_VARA', '1', 0, 1000),
+		// The tip ceiling of a launch rises with what is at stake: up to this many basis points of
+		// its pool VARA per message (10 = 0.1 %), never below KEEPER_MAX_TIP_VARA, and never more
+		// than the launch's own budget has left (owner decision OD-7, re-check RCD-04).
+		keeperTipCeilingBps: num(env, 'KEEPER_TIP_CEILING_BPS', '10', 0, 10_000),
 		// Own failures retried in the next block before exponential backoff starts.
 		keeperFastRetries: num(env, 'KEEPER_FAST_RETRIES', '3', 0, 20),
 		keeperDailyBudgetPlanck: vara(env, 'KEEPER_DAILY_BUDGET_VARA', '2000', 0.001, 1e9),
+		// What the keeper may spend on one launch per UTC day; unset, a tenth of the daily budget.
+		// A launch that spends its share is held (ALERT, /health red) while the others go on
+		// (owner decision OD-7, re-check RCD-04).
+		keeperLaunchBudgetPlanck: env.KEEPER_LAUNCH_BUDGET_VARA?.trim()
+			? vara(env, 'KEEPER_LAUNCH_BUDGET_VARA', '200', 0.001, 1e9)
+			: undefined,
+		// Launches the keeper reads per pass among those it drives; the ones with something to do
+		// come first, the rest in rotation (re-check RCD-02).
+		keeperHotPerTick: num(env, 'KEEPER_HOT_PER_TICK', '100', 1, 10_000),
+		// A launch the keeper keeps sending for without any change of state or step for this many
+		// blocks turns /health red (re-check RCD-04).
+		keeperStallBlocks: num(env, 'KEEPER_STALL_BLOCKS', '100', 10, 1_000_000),
+		// Code ids a RivrDEX pair may run for the keeper to approve and deposit into it; unset, the
+		// reviewed mainnet pair on mainnet and no check elsewhere (C-02, plan 4.5).
+		pairCodeIds: codeIds(env, 'PAIR_CODE_IDS'),
 		// wVARA whose pause state and roles are watched; by default the launchpad's configured one (H-04).
 		wvaraAddress: optionalHex(env, 'WVARA_ADDRESS'),
 		// Who should hold wVARA's admin, minter, burner and pauser roles; roles it does not name are
