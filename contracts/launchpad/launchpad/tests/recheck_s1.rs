@@ -428,8 +428,12 @@ async fn recheck_g_mainnet_limits_allow_parked_dust() {
 /// paying the rebuild. The table is ordered now and every entry is created before the await, so:
 /// - the sell that adds an entry has no step: none costs more than 4 Ggas above the median of
 ///   the 200 before it (a hash-table rebuild cost 4.4 to 150 Ggas more), and the median grows by
-///   at most 4 Ggas (6.1 Ggas at first; 7.8 Ggas at 3 600 entries, 8.9 with the mainnet
-///   binaries; 8.3 Ggas at 30 000);
+///   at most 5 Ggas. Stream S1 alone measured 6.1 Ggas at first, 7.8 Ggas at 3 600 entries (8.9
+///   with the mainnet binaries) and 8.3 Ggas at 30 000. With S2's graduation code merged (G2,
+///   2026-12-05) the median starts at 6.3 Ggas, is 10.4 Ggas at 3 600 entries (9.8 with the
+///   mainnet binaries) and stays between 10.0 and 10.7 Ggas from 4 000 to 30 000 entries: the
+///   growth levels off (it follows how the heap's pages are touched, not the table's size), so
+///   the bound is 5 Ggas, not S1's 4;
 /// - at 599 and at 1 792 entries a starved ordinary sell is reconciled for the same gas;
 /// - four first-time sellers on four tokens in one block, at 447, 895, 1 791 and 3 583 entries,
 ///   each with the frontend's limit (the smallest limit that completes a sell, plus 10 %), are
@@ -535,7 +539,7 @@ async fn recheck_g_payout_table_doubling_and_trap() {
         }
     }
     println!("RECHECK g dust (S1): {}", trace.report("sells that add an entry"));
-    trace.assert_flat(4, 4);
+    trace.assert_flat(4, 5);
     let reply = bounced_payout_reply_gas(&h).await;
     println!("RECHECK g dust (S1): at {entries} entries the reply handler re-credited a bounced payout with {} Ggas", g(reply));
     assert!(reply * 3 / 2 <= MIN_REPLY_DEPOSIT, "the reply deposit floor keeps less than 1.5 times {}", g(reply));
