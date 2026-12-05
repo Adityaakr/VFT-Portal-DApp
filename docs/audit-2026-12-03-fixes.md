@@ -448,12 +448,12 @@ their own branches and their rows change here when they land.
 | RCE-11 | Info | **Not fixed** | 7.5 | S5 | no (not on this branch) | no | no |
 | RCE-12 | Info | **Not fixed** | 5.4 | S5 | no (not on this branch) | no | no |
 | RCF-01 | Medium | **Not fixed** | 5.1 | S2 (contract), S4 (keeper), S6 (page, documents) | page and documents: e615c64, c984a3d; contract (S2) and keeper (S4): no | page: `frontend/test/statements.test.ts` "re-check RCF-01"; contract and keeper: no | no |
-| RCF-02 | Low | **Not fixed** | 7.6 | S6 | fdcbc5b | `frontend/test/csp.test.ts` "re-check RCF-02"; `next start` header probe | no |
+| RCF-02 | Low | **Not fixed** | 7.6 | S6 | fdcbc5b | `frontend/test/csp.test.ts` "re-check RCF-02"; `next start` probe: one policy with `script-src` and `connect-src` on `/images/nope`, `/favicon.icoX`, `/robots.txt`, `/_next/imageX` | no |
 | RCF-03 | Low | **Not fixed** | 7.6 (4.1) | S6 (page), S1/S2 (interface batch) | page side: 91bb651; `Launch(max_launch_fee, terms_version)` waits for the S1/S2 interface batch | `frontend/test/launch-fee.test.ts` "re-check RCF-03" | no |
 | RCF-04 | Low | **Not fixed** | 7.6 (4.1) | S6 (page), S1/S2 (interface batch) | page side: 8e808d6 (the zero-token claim); `PayoutsOf` waits for the S1/S2 interface batch | `frontend/test/claims.test.ts` "re-check RCF-04" | no |
 | RCF-05 | Low | **Not fixed** | 7.6 | S6 | 4435d3c | `frontend/test/sanitize.test.ts` "re-check RCF-05" | no |
 | RCF-06 | Info | **Not fixed** | 7.6 | S6 | 86f39e5 | `frontend/test/telegram-guard.test.ts` | no |
-| RCF-07 | Low | **Not fixed** | 7.6 | S6 | 731b7fa (id check before any fetch; the per-id `revalidate` cache is not done) | `frontend/test/token-pages.test.ts` "re-check RCF-07" | no |
+| RCF-07 | Low | **Not fixed** | 7.6 | S6 | 731b7fa, b6fa8a0 (id check before any fetch, and a 404 status; the per-id `revalidate` cache is not done) | `frontend/test/token-pages.test.ts` "re-check RCF-07" (both blocks); `next start` probe: 404 for `/tokens/<script>` | no |
 | RCF-08 | Low | **Not fixed** | 7.6 | S6 | 011e063 | `frontend/test/classic-powers.test.ts` "re-check RCF-08" | no |
 | RCF-09 | Low | **Not fixed** | 7.6 | S6 | e615c64, 8e808d6, a26e4b9 | `frontend/test/statements.test.ts` "re-check RCF-09", `disclosures.test.ts`, `admin-timelock.test.ts` | no |
 | RCF-10 | Low | **Not fixed** | 7.6 (4.5) | S6, S7 | c984a3d (drafts, not approved for sending) | review only | no |
