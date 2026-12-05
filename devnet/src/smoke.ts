@@ -36,7 +36,9 @@ async function main() {
 		tokenomics: null,
 	}
 	const termsHash = Array.from({ length: 32 }, () => 7)
-	const launched: any = await send(Launchpad.functions.Launch(meta, termsHash, 0n), creator, fee + 10n * UNITS)
+	// RCF-03: the launch names the fee it accepts and the terms version it was shown.
+	const termsVersion = Number(await Launchpad.queries.TermsVersion().call())
+	const launched: any = await send(Launchpad.functions.Launch(meta, termsHash, 0n, fee, termsVersion), creator, fee + 10n * UNITS)
 	assert(launched.ok, `launch failed: ${JSON.stringify(launched)}`)
 	const token = launched.ok as HexString
 	console.log('launched', token, 'launch fee', fmtVara(fee))

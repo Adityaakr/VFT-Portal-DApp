@@ -46,6 +46,14 @@ service Vft {
   RevokeMinterRole : (from: actor_id) -> null;
   Transfer : (to: actor_id, value: u256) -> bool;
   TransferFrom : (from: actor_id, to: actor_id, value: u256) -> bool;
+  /// `TransferFrom` for an admin (the launchpad) that records `seq` as `LastAdminSeq` when it
+  /// moves tokens. With `whole_balance` it moves nothing, and returns `false`, unless `value` is
+  /// all `from` holds: the launchpad uses it for a sell whose proceeds are below the existential
+  /// deposit, which it accepts only as a full exit (RCB-02, owners' decision OD-1).
+  TransferFromSeq : (from: actor_id, to: actor_id, value: u256, seq: u64, whole_balance: bool) -> bool;
+  /// `Transfer` for an admin (the launchpad) that records `seq` as `LastAdminSeq` when it moves
+  /// tokens. `seq` must be above the last one recorded (RCC-13).
+  TransferSeq : (to: actor_id, value: u256, seq: u64) -> bool;
   TransferToUsers : (to: vec actor_id, value: u256) -> bool;
   /// Opens transfers for everyone, for good. Admin only; a no-op once unlocked.
   UnlockTransfers : () -> null;
@@ -56,6 +64,9 @@ service Vft {
   query Decimals : () -> u8;
   query Description : () -> str;
   query ExternalLinks : () -> ExternalLinks;
+  /// Sequence number of the last `TransferSeq` / `TransferFromSeq` that moved tokens (0 before
+  /// the first).
+  query LastAdminSeq : () -> u64;
   query MaxSupply : () -> u256;
   query Minters : () -> vec actor_id;
   query Name : () -> str;

@@ -274,6 +274,9 @@ export const useLaunchpad = () => {
 			if (ruleError) throw new ContractError(CONTRACT_ERRORS[ruleError])
 			// The terms on the confirm screen must still be the launchpad's: a config change since
 			// then (fees, graduation fee, launch fee, supply) would freeze terms the creator never saw.
+			// The launch names the terms version read before them and their fee, so a change applied
+			// after this check is refused on chain (RCF-03).
+			const termsVersion = Number(await program.launchpad.termsVersion().withAddress(ZERO_ADDRESS).call())
 			const now = parseLaunchpadConfig(await program.launchpad.config().withAddress(ZERO_ADDRESS).call())
 			if (reviewed && termsKey(now) !== termsKey(reviewed)) {
 				queryClient.invalidateQueries({ queryKey: ['launchpad-config'] })
@@ -283,7 +286,7 @@ export const useLaunchpad = () => {
 			const { value } = launchPayment(now, firstBuy)
 			const hash = await termsHash()
 			const send = (voucher?: HexString) =>
-				run(program.launchpad.launch(meta, hash, minTokensOut), account, { value, voucher })
+				run(program.launchpad.launch(meta, hash, minTokensOut, now.launchFeeVara, termsVersion), account, { value, voucher })
 
 			// Sponsorship is a courtesy: whatever goes wrong with it, the launch goes ahead unsponsored.
 			let voucher: HexString | undefined

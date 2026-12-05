@@ -85,6 +85,12 @@ type LaunchpadError = enum {
   NotUnwindable,
   NothingToClaim,
   BelowExistentialDeposit,
+  /// A sell whose proceeds are below the existential deposit is taken only as a full exit.
+  /// `min_amount` is the fewest tokens whose sale reaches it now (`U256::MAX` if none does);
+  /// sell at least that, or everything held (owners' decision OD-1, RCB-02).
+  SellBelowExistentialDeposit: struct {
+    min_amount: u256
+  },
 };
 
 type GradStep = enum {
@@ -251,6 +257,11 @@ type LaunchState = enum {
   /// timeout `Unwind` takes back whatever RivrDEX returned and opens the exit (audit 2026-12-03,
   /// H-02).
   Stuck,
+  /// The token's spawn is in flight: the record holds the launch's slot in the tables while
+  /// `Launch` waits for the reply, so a second launch in flight never has to grow them after
+  /// its own spawn (re-check of 2026-12-04, RCB-09, RCC-11). It becomes `Trading`, or is
+  /// removed if the spawn fails. Nothing can trade it.
+  Spawning,
 };
 
 /// A trade whose VFT transfer is in flight. The curve state has already been moved; the
@@ -315,6 +326,10 @@ service Launchpad {
   Buy : (token: actor_id, min_tokens_out: u256, deadline_block: u32) -> result (TradeReceipt, LaunchpadError);
   /// Drops a queued change before it is applied. Admin only.
   CancelChange : (id: u64) -> null;
+  /// Pays out everything parked for the caller under every launch, in the reply, once the sum
+  /// reaches the existential deposit: amounts too small to claim one by one add up here
+  /// (re-check of 2026-12-04, RCB-02, OD-1). Emits `PayoutClaimed` per launch.
+  ClaimAllPayouts : () -> result (u128, LaunchpadError);
   /// Pays the creator in the reply itself, which reaches a program caller too.
   ClaimCreatorFees : (token: actor_id) -> result (u128, LaunchpadError);
   /// Pays out what is pending for the caller (deferred sell proceeds, bounced sends) in the
@@ -333,7 +348,12 @@ service Launchpad {
   /// Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
   /// curve. The attached value pays the launch fee (`Config::launch_fee_vara`, M-05); anything
   /// above it is the creator's first buy (the voucher only covers gas).
-  Launch : (meta: TokenMeta, terms_hash: [u8, 32], first_buy_min_tokens_out: u256) -> result (actor_id, LaunchpadError);
+  /// 
+  /// `max_launch_fee` and `terms_version` bind the terms the creator was shown: the launch is
+  /// refused (`LaunchTermsChanged`, value returned) if the fee is above `max_launch_fee` or a
+  /// config change was applied since `TermsVersion` returned `terms_version` (re-check of
+  /// 2026-12-04, RCF-03).
+  Launch : (meta: TokenMeta, terms_hash: [u8, 32], first_buy_min_tokens_out: u256, max_launch_fee: u128, terms_version: u32) -> result (actor_id, LaunchpadError);
   /// Puts an admin change in the timelock: it can be applied `ADMIN_DELAY_BLOCKS` (24 hours)
   /// from now, by the admin, and lapses `ADMIN_GRACE_BLOCKS` after that. Every queued change is
   /// public (`ChangeQueued`, `QueuedChanges`), so users see a fee, gas, limit or admin change a
@@ -341,8 +361,10 @@ service Launchpad {
   /// A change that would not validate against the current configuration is refused here;
   /// `ApplyChange` validates again against the configuration it then meets.
   QueueChange : (change: AdminChange) -> u64;
-  /// Resolves a trade whose transfer reply timed out by reading the VFT balance the launchpad
-  /// actually holds. Anyone may call it.
+  /// Resolves a trade whose transfer reply timed out from the token's `LastAdminSeq`: the
+  /// trade's transfer records its sequence number exactly when it moves tokens, so tokens sent
+  /// to the launchpad cannot change the outcome (re-check of 2026-12-04, RCC-13). Anyone may
+  /// call it.
   Reconcile : (token: actor_id) -> result (bool, LaunchpadError);
   Sell : (token: actor_id, amount: u256, min_vara_out: u128, deadline_block: u32) -> result (TradeReceipt, LaunchpadError);
   /// Pauses or resumes buys (and first buys at launch). Not timelocked: an emergency pause, and
@@ -357,6 +379,7 @@ service Launchpad {
   query Config : () -> Config;
   query FreeBalance : () -> u128;
   query LaunchCount : () -> u32;
+  /// A launch whose token is still spawning is not shown.
   query LaunchInfo : (token: actor_id) -> opt Launch;
   /// Every launch, oldest first. Grows with the program; prefer `LaunchesPage`.
   query Launches : () -> vec actor_id;
@@ -364,6 +387,9 @@ service Launchpad {
   query LaunchesPage : (offset: u32, limit: u32) -> vec actor_id;
   query NameTaken : (name: str) -> bool;
   query PausedBuys : () -> bool;
+  /// Every launch under which something is parked for `who`, with the amount (zero is the
+  /// launch of refunds for launches that failed to spawn). `ClaimAllPayouts` pays the sum.
+  query PayoutsOf : (who: actor_id) -> vec struct { actor_id, u128 };
   query PendingAdmin : () -> opt actor_id;
   query PendingPayout : (token: actor_id, who: actor_id) -> u128;
   /// Changes waiting out the timelock, oldest first (lapsed ones included until the next
@@ -373,6 +399,9 @@ service Launchpad {
   query QuoteSell : (token: actor_id, tokens_in: u256) -> Quote;
   /// Whether `symbol` (up to look-alikes) is taken or reserved.
   query SymbolTaken : (symbol: str) -> bool;
+  /// Version of the launch terms: it changes with every applied config change. `Launch`
+  /// refuses a version that is no longer current (RCF-03).
+  query TermsVersion : () -> u32;
   query TotalLiabilities : () -> u128;
 
   events {

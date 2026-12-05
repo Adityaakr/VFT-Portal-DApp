@@ -106,6 +106,8 @@ export const STATUS_LABEL: Record<CurveStatus | 'Stuck', string> = {
 	Failed: 'Graduation paused',
 	Aborted: 'Redeem only',
 	Stuck: 'Graduation stuck',
+	// Never shown by `LaunchInfo` or the listings; here for the type (RCB-09).
+	Spawning: 'Launching',
 }
 
 /** Label of a launch state; a state this build does not know yet gets a neutral label, not a crash. */

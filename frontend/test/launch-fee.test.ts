@@ -47,7 +47,9 @@ describe('M-05: every launch pays the launch fee, and the UI says so', () => {
 		expect(launchPayment({ launchFeeVara: VARA }, BigInt(5) * VARA).value).toBe(BigInt(6) * VARA)
 		const hook = src('lib/sails/use-launchpad.ts')
 		expect(hook).toMatch(/const \{ value \} = launchPayment\(now, firstBuy\)/)
-		expect(hook).toMatch(/run\(program\.launchpad\.launch\(meta, hash, minTokensOut\), account, \{ value, voucher \}\)/)
+		// RCF-03: the launch also names the fee it accepts and the terms version, read before the config.
+		expect(hook).toMatch(/run\(program\.launchpad\.launch\(meta, hash, minTokensOut, now\.launchFeeVara, termsVersion\), account, \{ value, voucher \}\)/)
+		expect(hook).toMatch(/const termsVersion = Number\(await program\.launchpad\.termsVersion\(\)[^\n]*\n\t*const now = parseLaunchpadConfig/)
 		expect(hook).not.toMatch(/value: firstBuy/)
 	})
 
