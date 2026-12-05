@@ -7,8 +7,8 @@ import { UNITS, alice, connect, ensureFunded, fmtVara, hexOf, loadSails, readDep
  * 1. a fresh wallet holding only the launch fee (0 VARA when the fee is 0) signs a sponsorship
  *    request, gets a voucher and launches a token (gas paid by the voucher, fee by the wallet:
  *    a voucher cannot carry value, M-05);
- * 2. an unsigned request is 400, the same signed request again is 409 (replay), a new signed
- *    request from the same wallet is 429 (one voucher per wallet);
+ * 2. an unsigned request is 400; the same signed request again and a new signed request from the
+ *    same wallet are refused (409 and 429, or both 429 once this address used its hourly voucher);
  * 3. a separate funded wallet sells out the curve and the keeper graduates it unattended.
  * The buyer is a new wallet, never //Bob or //Charlie, which the voucher-server may be using as
  * its issuer or keeper (their nonces would collide).
@@ -55,10 +55,19 @@ async function main() {
 	assert(first.status === 200, `voucher issued (got ${first.status}: ${await first.clone().text()})`)
 	const { voucherId } = (await first.json()) as { voucherId: HexString }
 	console.log('voucher', voucherId)
+	// The address's hourly cap (PER_IP_PER_HOUR, 1 by default since the re-check's RCD-01) is
+	// checked before the replay and the wallet rules: from the one address of this script, the
+	// replay and the wallet's second request are refused by that cap (429). From an address under
+	// its cap they are 409 and 429 (voucher-server's tests cover both).
+	const capped = (status: number, text: string) => status === 429 && /from this network/.test(text)
 	const replay = await post(body)
-	assert(replay.status === 409, `replayed request refused (got ${replay.status})`)
+	const replayText = await replay.text()
+	assert(replay.status === 409 || capped(replay.status, replayText), `replayed request refused (got ${replay.status}: ${replayText})`)
+	console.log(`replay refused: ${replay.status} ${replayText}`)
 	const second = await post(signedRequest(fresh, genesis, d.launchpad, Date.now() + 1))
-	assert(second.status === 429, `second voucher for the same wallet refused (got ${second.status})`)
+	const secondText = await second.text()
+	assert(second.status === 429, `second voucher for the same wallet refused (got ${second.status}: ${secondText})`)
+	console.log(`second request refused: ${second.status} ${secondText}`)
 
 	const meta = {
 		name: `Gasless ${Date.now().toString(36)}`,
