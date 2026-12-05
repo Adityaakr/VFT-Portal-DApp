@@ -318,6 +318,13 @@ Deploy only the release assets or `contracts/launchpad/target/deploy/` (the scri
 `deploy-mainnet.ts` refuses any other bytes. A plain `cargo build` in the checkout gives working
 wasm with other bytes, because the build path is part of them.
 
+**Why the build path is fixed (re-check M-13).** The bytes depend on the absolute path the
+workspace is built in. The re-check fix plan proposed `--remap-path-prefix` to remove that; tried
+on 2026-12-05 it does not (the gear wasm builder drops `RUSTFLAGS`, and a per-target remap left
+the bytes unchanged at two paths that still differ), so `wasm-hashes.sh` keeps building in
+`/tmp/tokenator-wasm-build`. On that path, on macOS arm64 with rustc 1.91.0 and binaryen 132, the
+committed `wasm-hashes.txt` reproduced exactly on 2026-12-05.
+
 **The first CI run.** The committed hashes were made on macOS arm64. Whether a Linux runner gives
 the same bytes is not yet known. If the first run disagrees, its artifact holds the Linux
 hashes; the owners then choose the canonical build host and commit its hashes.

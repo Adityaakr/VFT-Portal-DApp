@@ -24,6 +24,12 @@
 #   change the order of code and data in the wasm. The same commit built in two directories gives
 #   different bytes. So the workspace is copied to BUILD_DIR, the same absolute path on every
 #   host, and built there. CARGO_HOME and the checkout's own path do not matter.
+#   `--remap-path-prefix` does not remove this (re-check M-13, tried on 2026-12-05 with rustc
+#   1.91.0 and binaryen 132): the gear wasm builder drops RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS
+#   before it builds the wasm, and the same remap passed as CARGO_TARGET_WASM32V1_NONE_RUSTFLAGS
+#   left the bytes unchanged in both /tmp/tokenator-wasm-build and another directory, which
+#   still differed from each other. The path enters through cargo's crate metadata hash, which no
+#   stable flag trims. Keep BUILD_DIR fixed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 BINARYEN_VERSION=132

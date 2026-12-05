@@ -116,7 +116,7 @@ cargo clippy --release --all-targets    # expect no warnings
 cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 109 pass
 cd ../indexer && npm ci && npm test                                      # 99 pass
 cd ../pinata-proxy && npm ci && npm run build && npm test                # 74 pass
-cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 198 pass
+cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 199 pass
 ```
 
 In `frontend`, `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
