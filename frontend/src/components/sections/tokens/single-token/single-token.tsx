@@ -25,9 +25,10 @@ import { useAuth } from '@/lib/hooks/use-auth'
 import { Mint } from '@/components/common/token-mint'
 import { CurveTokenSkeleton, CurveTokenView } from '@/components/sections/tokens/curve/curve-token-view'
 import { useLaunchInfo } from '@/lib/sails/use-launchpad'
-import { CURVE_ENABLED } from '@/lib/consts'
+import { CLASSIC, CURVE_ENABLED } from '@/lib/consts'
 import { CLASSIC_POWERS_NOTICE, classicPowers } from '@/lib/classic/powers'
-import { useClassicRoles } from '@/lib/sails/use-classic-roles'
+import { useClassicRoles, useProgramCodeId } from '@/lib/sails/use-classic-roles'
+import { noRoleHolderStatement } from '@/lib/classic/code-ids'
 import { useClassicOrigin } from '@/lib/sails/use-classic-origin'
 import { LEGACY_CLASSIC_NOTICE, UNKNOWN_CLASSIC_ORIGIN_NOTICE, type ClassicOrigin } from '@/lib/classic/legacy'
 
@@ -61,11 +62,14 @@ type Props = {
 function CreatorPowers({
 	roles,
 	failed,
+	codeId,
 	me,
 	creator,
 }: {
 	roles: ReturnType<typeof useClassicRoles>['data']
 	failed: boolean
+	/** The token program's code id from the chain: undefined while loading, null if unreadable. */
+	codeId: string | null | undefined
 	me?: string
 	creator?: string
 }) {
@@ -81,7 +85,8 @@ function CreatorPowers({
 			{!roles ? (
 				<p>{failed ? CLASSIC_POWERS_NOTICE : 'Reading the token’s roles from the chain…'}</p>
 			) : powers.length === 0 ? (
-				<p>No account holds a mint, burn or admin role on this token: its supply and details can no longer be changed.</p>
+				// Only for code this site vouches for: other code can report anything (re-check RCF-08).
+				<p>{noRoleHolderStatement(codeId, CLASSIC.TOKEN_CODE_IDS)}</p>
 			) : (
 				<ul className="flex list-disc flex-col gap-1 pl-4">
 					{powers.map((p) => (
@@ -136,6 +141,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 	const { data: launch, isLoading: launchLoading } = useLaunchInfo(id, CURVE_ENABLED)
 	const isCurve = !!launch
 	const { data: roles, isError: rolesError } = useClassicRoles(id, !launchLoading && !isCurve)
+	const codeId = useProgramCodeId(id, !launchLoading && !isCurve)
 	const origin = useClassicOrigin(id, !launchLoading && !isCurve)
 
 	const onCopyLink = async () => {
@@ -285,7 +291,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 						)}
 					</div>
 				</div>
-				<CreatorPowers roles={roles} failed={rolesError} me={walletAccount?.decodedAddress} creator={token.createdBy} />
+				<CreatorPowers roles={roles} failed={rolesError} codeId={codeId} me={walletAccount?.decodedAddress} creator={token.createdBy} />
 				<LegacyFactoryNotice origin={origin} />
 				<dl className="grid w-full max-w-[520px] grid-cols-2 gap-x-6 gap-y-2 rounded-xl border border-[#2E3B55] bg-[#0F1B34]/50 p-4 text-[12px] sm:grid-cols-4 lg:w-auto">
 					{stats.map(([k, v]) => (

@@ -109,6 +109,13 @@ export function checkPublicEnv(vars) {
 			)
 		}
 	}
+	for (const id of csv(vars.NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS)) {
+		if (!PROGRAM_ID.test(id)) {
+			throw new Error(
+				`NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS must list code ids, 0x followed by 64 hex digits, separated by commas (got ${JSON.stringify(id.slice(0, 80))})`
+			)
+		}
+	}
 	if (deployEnv(vars) === 'staging') {
 		const problems = stagingProblems(vars)
 		if (problems.length) throw new Error(`NEXT_PUBLIC_DEPLOY_ENV is staging, but:\n- ${problems.join('\n- ')}`)
