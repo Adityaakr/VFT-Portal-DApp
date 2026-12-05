@@ -1,0 +1,33 @@
+# The fix record's summary is generated from its tables (re-check fix plan, section 12): this job
+# fails when docs/audit-2026-12-03-fixes.md and its counts disagree, or when a status is not in
+# the record's vocabulary. Fix with scripts/record-counts.sh --write.
+name: record
+
+on:
+  pull_request:
+    paths:
+      - "docs/audit-2026-12-03-fixes.md"
+      - "scripts/record-counts.sh"
+      - ".github/workflows/record.yml"
+  push:
+    branches: [main, staging]
+    paths:
+      - "docs/audit-2026-12-03-fixes.md"
+      - "scripts/record-counts.sh"
+      - ".github/workflows/record.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  counts:
+    name: record counts match the tables
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: scripts/record-counts.sh --check
