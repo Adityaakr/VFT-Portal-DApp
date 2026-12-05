@@ -26,8 +26,10 @@ is Classic only.
   unit tests pass. On 2026-12-04 the full local run below passed on a Gear **2.1.1** dev node (the
   mainnet runtime): `deploy:local`, `smoke`, `gasless` with the voucher server and keeper, and a
   graduation resumed after 60 underfunded calls. The gtests also pass against the mainnet
-  RivrDEX and wVARA binaries (`TOKENATOR_MAINNET_WASM=1`, M-14). **Not** run on a node: the
-  browser flows and the indexer. The Docker images were not built.
+  RivrDEX and wVARA binaries (`TOKENATOR_MAINNET_WASM=1`, M-14). On 2026-12-05 the branch with
+  the re-check fixes merged (gate G2) passed the same run on 2.1.1, plus the indexer against the
+  node and the re-check's live attack scripts. **Not** run on a node: the browser flows. The
+  Docker images were not built.
 - **One external audit, of the code before its fixes.** An external audit reviewed commit
   `d00963e` on 2026-12-03. `docs/audit-2026-12-03-fixes.md` lists every finding, its fix, the
   owners' decision of 2026-12-04 where there was one, and the test for it. A re-check of the fix
@@ -72,16 +74,24 @@ is Classic only.
    step: `WrapVara → FindOrCreatePair → ApproveToken → ApproveWvara → AddLiquidity → BurnLp →
    UnlockTransfers → RevokeMinter → RevokeBurner → RevokeAdmin → Settle → Done`.
 4. **AddLiquidity** deposits only into an empty pair, at exactly `pool_vara / pool_tokens`.
-   **BurnLp** that fails because RivrDEX paused the LP token sets `lp_burn_deferred` and goes on;
-   anyone calls `BurnDeferredLp` once the LP token is resumed.
+   A pair error, timeout or unreadable reply at AddLiquidity is retried by the next `Graduate`
+   (the deposit is settled from the pair's balances) and starts no unwind clock. **BurnLp** that
+   fails for any reason but the caller's (a third party's call keeping the pair busy, RivrDEX
+   pausing the LP token) sets `lp_burn_deferred` and goes on; anyone calls `BurnDeferredLp` once
+   the cause is gone.
 5. **Settle** splits what the pool did not take (the graduation fee, less the 1 VARA pair fee)
    between the creator and the treasury.
-6. A graduation that keeps failing before the deposit, or a launch whose pair kept the pool
-   (`Stuck`), can be **unwound** `graduation_timeout_blocks` after its first failure; the pool
-   VARA comes back and holders redeem the escrow pro-rata, without a fee. A launch waiting in
-   Ready is never unwound by time, and a Graduate that only ran out of gas is not a failure.
+6. A graduation that keeps failing before the deposit can be **unwound**
+   `graduation_timeout_blocks` after its first failure, and any launch whose pool is not
+   deposited (Ready included) `listing_deadline_blocks` after it became Ready, whatever delayed
+   it; from then on `Graduate` refuses the steps before the deposit (`ListingDeadlinePassed`).
+   The pool VARA comes back and holders redeem the escrow pro-rata, without a fee. A launch whose
+   pair kept the pool (`Stuck`) waits `stuck_timeout_blocks`, or none once `Reclaim` has booked
+   all of its pool; VARA reclaimed after an unwind is claimed with `ClaimReclaimed`. A Graduate
+   that only ran out of gas is not a failure. Each launch keeps the graduation terms it was
+   created with.
 7. **Admin changes** (fees, gas, limits, treasury, raise, launch policy, launch fee, anti-snipe
-   terms, admin handover) go through `QueueChange` and wait 28,800 blocks (24 h) before
+   terms, graduation terms, admin handover) go through `QueueChange` and wait 28,800 blocks (24 h) before
    `ApplyChange`; they lapse 14 days later and can be cancelled. Only `SetPausedBuys` and
    `ClearAdminNomination` act at once. No admin function pays VARA out.
 
@@ -104,7 +114,8 @@ Invariants that must always hold:
 # with --manifest-path, or the wasm link fails with undefined gr_* symbols.
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
-cargo test --release                    # expect 139 passed, 0 failed, 7 ignored (slow scale runs)
+cargo test --release                    # expect 245 passed, 0 failed, 9 ignored (slow scale runs,
+                                        # the fuzz's stall map, and one open finding's repro)
 # Same suite against the code that runs on Vara mainnet (RivrDEX factory and pair, wVARA).
 # Read-only fetch, no key: writes tests-wasm/mainnet_*.wasm after checking the code ids.
 pnpm -C ../../devnet install && pnpm -C ../../devnet fetch:mainnet-wasm
@@ -113,10 +124,10 @@ cargo clippy --release --all-targets    # expect no warnings
 ./scripts/wasm-hashes.sh --check        # needs binaryen 132, python3, rsync; builds in /tmp/tokenator-wasm-build;
                                         # the wasm lands in target/deploy/ and matches wasm-hashes.txt
 
-cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 109 pass
-cd ../indexer && npm ci && npm test                                      # 99 pass
-cd ../pinata-proxy && npm ci && npm run build && npm test                # 74 pass
-cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 199 pass
+cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 130 pass
+cd ../indexer && npm ci && npm test                                      # 125 pass
+cd ../pinata-proxy && npm ci && npm run build && npm test                # 92 + 8 pass
+cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 209 pass, 1 skipped
 ```
 
 In `frontend`, `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
@@ -165,8 +176,10 @@ cd frontend && pnpm dev   # http://localhost:3000, connect a wallet that holds /
 
 The indexer (`indexer/`, see its README and `.env.example`) needs Postgres, `RPC_ENDPOINT`
 set to the local node and `LAUNCHPAD_PROGRAM` set to the launchpad id **before** its first
-run: it records that id and refuses to start with a different one. Running it against a
-`--dev` node has not been tried on this branch.
+run: it records that id and refuses to start with a different one. It has run against a `--dev`
+node (2026-12-05). `sqd` is the Subsquid CLI (`@subsquid/cli`, installed globally in the image);
+without it, apply the migrations with `./node_modules/.bin/squid-typeorm-migration apply`, and
+never with `npx sqd`, which fetches an unrelated npm package of that name.
 
 Known gaps in the local tooling, so you do not lose time on them:
 
@@ -195,7 +208,7 @@ Known gaps in the local tooling, so you do not lose time on them:
 | `Graduate` with too little gas at each step, then with enough | Launch stays resumable, lock is released, ends Graduated |
 | After graduation | Reserves equal `pool_vara` / `pool_tokens`; LP at the dead address; `Admins`, `Minters`, `Burners` empty; transfers open |
 | `ClaimCreatorFees` after graduation | Pays trade fees plus the creator's half of the graduation fee |
-| `POST /voucher` without a signature, with a stale timestamp, replayed, twice for one wallet | 400, 400, 409, 429 (Turnstile off); with `TURNSTILE_SECRET` set, no token is 403 `TURNSTILE_REQUIRED` |
+| `POST /voucher` without a signature, with a stale timestamp, replayed, twice for one wallet | 400, 400, 409, 429 (Turnstile off); from an address that already got its voucher this hour (`PER_IP_PER_HOUR`, 1 by default) the replay is 429 too; with `TURNSTILE_SECRET` set, no token is 403 `TURNSTILE_REQUIRED` |
 | Sponsored launch from a wallet holding only the launch fee plus the existential deposit | Launch succeeds; the expired voucher is revoked by the sweeper later |
 | `POST /voucher` for a wallet holding less than the launch fee plus the existential deposit | 402 `LAUNCH_FEE_UNFUNDED` |
 | `Launch` with a NUL byte in the description or a non-https link | Rejected (`BadDescription` / `BadLink`) |
@@ -209,8 +222,10 @@ audit), `docs/audit/audit-2026-12.md`, and `contracts/launchpad/launchpad/tests/
 harder:
 
 - **Message ordering and timeouts.** Every cross-program call can time out and its reply can
-  arrive later; `handle_reply` books wVARA mints and burns. Two guards have no reproducing
-  test: the re-wrap after a half-finished unwind and the wait for a pending wVARA reply.
+  arrive later; `handle_reply` books wVARA mints and burns. There is no program-wide wVARA lock:
+  wVARA in motion is booked pessimistically (`wvara_pending`, `wvara_in_flight`), an outflow when
+  it is sent and an inflow when its reply arrives, and only the launch whose own wrap or unwrap
+  reply is still due waits for it (`GraduationInProgress`).
 - **The shared wVARA balance** (`wvara_expected`) across several launches graduating and
   unwinding at once.
 - **The RivrDEX pair** (`vendor/vara-amm` after the build script): a pair that errors but
@@ -263,10 +278,13 @@ wrong; each row's status is the record's (`docs/audit-2026-12-03-fixes.md`, sect
   `AccessControl` and no `Test` service; use `Harness::set_wvara_paused` and
   `Harness::force_wvara_balance`.
 - Never panic after an `await` in the launchpad: state changes before the await are kept and a
-  trap leaves locks set. Return an error instead; `on_trap` hooks only release locks. The code
-  does not follow this everywhere yet: `wire.rs` panics with `ReplyDepositFailed` and
-  `ReplyWaitFailed` after a send that can follow awaits, and `.expect("event")` is reachable
-  after awaits (re-check RCA-06, RCB-08; the fix is in progress). Do not add new cases.
+  trap leaves locks set. Return an error instead; `on_trap` hooks only release locks and restore
+  what their entry point recorded before its awaits. The code does not follow this everywhere
+  yet: `wire::call_tracked` (the wVARA mint and burn) and `wire::send_value` (VARA paid out) trap
+  on purpose when their reply deposit fails, so the queued message is discarded with them, and
+  the hooks restore the launch (RCA-06), though a sell left stuck this way emits no `TradeStuck`
+  until someone calls `Reconcile`; `Launch` panics with `ReplyDepositFailed` and `ReplyWaitFailed` after sending the spawn; and
+  `.expect("event")` is reachable after awaits (RCB-08). Do not add new cases.
 - Keep the launchpad address in environment variables, never in code. Never commit seeds,
   `deployed*.json`, `.env` files or wasm.
 - Do not deploy, push to `main` or `staging`, or touch production services without the owners
