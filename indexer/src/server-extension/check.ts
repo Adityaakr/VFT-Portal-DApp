@@ -16,6 +16,7 @@ import {
   isInterfaceType,
   parse,
   valueFromASTUntyped,
+  visit,
 } from "graphql";
 
 /**
@@ -41,7 +42,37 @@ export const LIMITS = {
   /** Nesting and number of fields of the input values (where, orderBy, ...). */
   maxInputDepth: 8,
   maxInputFields: 200,
+  /**
+   * Bytes of one alias, and of all aliases after expanding fragments. An alias is the key of
+   * every object it appears in, so a long one multiplies the response by the number of rows:
+   * one 60 000-character alias made the server build 97 to 458 MiB for a 60 kB request
+   * (re-check 2026-12-04, RCE-01). The frontend's longest alias is 12 characters.
+   */
+  maxAliasBytes: 32,
+  maxAliasBytesTotal: 1024,
+  /** Bytes of a field name (the key when there is no alias); the schema's longest is 30. */
+  maxNameBytes: 64,
+  /**
+   * Values an aliased scalar adds to the answer: each aliased scalar times the rows of the list
+   * it is in (re-check 2026-12-04, RCE-01). The server's size estimate prices a scalar once
+   * however many aliases select it, so 16 aliases of a field repeated its value 16 times per
+   * row unpriced. The frontend aliases lists only, never a scalar.
+   */
+  maxAliasedCells: 1000,
 };
+
+/** Rows assumed for a list field whose limit is not a number the check can read. */
+const UNKNOWN_LIST_ROWS = 1000;
+
+/**
+ * Whether introspection (`__schema`, `__type`) is served. Off in production (re-check
+ * 2026-12-04, RCE-12): the frontend never introspects, and an introspection answer is the
+ * largest one a query can get without rows. serve.ts sets NODE_ENV=production for the server
+ * process when DEPLOY_ENV=production, which also turns off Apollo's own introspection.
+ */
+export function introspectionAllowed(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.NODE_ENV !== "production";
+}
 
 /** Substring operators: a leading-wildcard LIKE/ILIKE that no b-tree index serves. */
 const PATTERN_OPS = [
@@ -82,6 +113,10 @@ export class QueryRefused extends Error {}
 interface Cost {
   selections: number;
   aliases: number;
+  /** Bytes of the aliases: priced like the rest, so a fragment spread N times counts N times. */
+  aliasBytes: number;
+  /** Aliased scalars times the rows they appear in (see LIMITS.maxAliasedCells). */
+  aliasedCells: number;
   /** Deepest data field, and deepest field inside __schema/__type. */
   depth: number;
   introspectionDepth: number;
@@ -98,8 +133,10 @@ export function checkOperation(
   schema: GraphQLSchema,
   operation: OperationDefinitionNode,
   fragments: Map<string, FragmentDefinitionNode>,
-  variables: Record<string, unknown> | undefined
+  variables: Record<string, unknown> | undefined,
+  options: { introspection?: boolean } = {}
 ): Cost {
+  const introspectionServed = options.introspection ?? true;
   if (operation.operation !== "query") {
     throw new QueryRefused(`only queries are served, not ${operation.operation}s`);
   }
@@ -119,6 +156,8 @@ export function checkOperation(
     const total: Cost = {
       selections: 0,
       aliases: 0,
+      aliasBytes: 0,
+      aliasedCells: 0,
       depth: 0,
       introspectionDepth: 0,
       introspection: 0,
@@ -168,10 +207,17 @@ export function checkOperation(
     introspection: boolean
   ): Cost => {
     const name = field.name.value;
+    checkName(name, "field name", LIMITS.maxNameBytes);
+    const aliasBytes = field.alias ? checkName(field.alias.value, "alias", LIMITS.maxAliasBytes) : 0;
     const isIntrospection = introspection || name === "__schema" || name === "__type";
+    if (!introspectionServed && (name === "__schema" || name === "__type")) {
+      throw new QueryRefused("introspection is not served by this API");
+    }
     const own: Cost = {
       selections: 1,
       aliases: field.alias ? 1 : 0,
+      aliasBytes,
+      aliasedCells: field.alias && !field.selectionSet ? 1 : 0,
       depth: isIntrospection ? 0 : depth,
       introspectionDepth: isIntrospection ? depth : 0,
       introspection: !introspection && isIntrospection ? 1 : 0,
@@ -196,7 +242,12 @@ export function checkOperation(
     }
     if (field.selectionSet) {
       const type = def ? getNamedType(def.type) : undefined;
-      add(own, visitSet(field.selectionSet, type, depth, isIntrospection));
+      const inner = visitSet(field.selectionSet, type, depth, isIntrospection);
+      // What is inside a list appears once per row.
+      if (def && isListType(isNonNullType(def.type) ? def.type.ofType : def.type)) {
+        inner.aliasedCells *= listRows(field, values);
+      }
+      add(own, inner);
     }
     return own;
   };
@@ -216,6 +267,17 @@ export function checkOperation(
   }
   if (cost.aliases > LIMITS.maxAliases) {
     throw new QueryRefused(`query uses ${cost.aliases} aliases; the limit is ${LIMITS.maxAliases}`);
+  }
+  if (cost.aliasedCells > LIMITS.maxAliasedCells) {
+    throw new QueryRefused(
+      `aliased fields repeat ${cost.aliasedCells} values; the limit is ${LIMITS.maxAliasedCells}: ` +
+        "alias lists, not scalars, or ask for fewer rows"
+    );
+  }
+  if (cost.aliasBytes > LIMITS.maxAliasBytesTotal) {
+    throw new QueryRefused(
+      `aliases take ${cost.aliasBytes} bytes; the limit is ${LIMITS.maxAliasBytesTotal}`
+    );
   }
   if (cost.selections > LIMITS.maxSelections) {
     throw new QueryRefused(
@@ -244,9 +306,30 @@ function withDefaults(
   return values;
 }
 
+/** The rows a list field returns at most: its `limit` (or `first`) when it is a number. */
+function listRows(field: FieldNode, values: Record<string, unknown>): number {
+  for (const arg of field.arguments ?? []) {
+    if (arg.name.value !== "limit" && arg.name.value !== "first") continue;
+    const value = valueFromASTUntyped(arg.value, values);
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  }
+  return UNKNOWN_LIST_ROWS;
+}
+
+/** The UTF-8 length of a name, refused above `max` bytes. */
+function checkName(name: string, what: string, max: number): number {
+  const bytes = Buffer.byteLength(name, "utf8");
+  if (bytes > max) throw new QueryRefused(`${what} longer than ${max} bytes`);
+  return bytes;
+}
+
 function add(total: Cost, c: Cost) {
   total.selections += c.selections;
   total.aliases += c.aliases;
+  total.aliasBytes += c.aliasBytes;
+  total.aliasedCells += c.aliasedCells;
+  if (!Number.isFinite(total.aliasedCells) || total.aliasedCells > 1e12) total.aliasedCells = Infinity;
+  if (!Number.isFinite(total.aliasBytes) || total.aliasBytes > 1e9) total.aliasBytes = Infinity;
   total.introspection += c.introspection;
   total.inputFields += c.inputFields;
   if (!Number.isFinite(total.inputFields) || total.inputFields > 1e9) total.inputFields = Infinity;
@@ -314,6 +397,38 @@ function checkOrder(value: string) {
   }
 }
 
+/**
+ * The gateway's check of a request's query text, before the server sees it (re-check
+ * 2026-12-04, RCE-01): it parses, and every alias and field name is within LIMITS, counted in
+ * the document as written (the server's check above also multiplies by fragment spreads).
+ * Returns a refusal, or undefined when the text may be forwarded.
+ */
+export function precheckQueryText(query: string): { code: string; message: string } | undefined {
+  let document;
+  try {
+    // The text is at most the gateway's request cap (64 KiB): parsing it is linear and cheap.
+    document = parse(query, { noLocation: true });
+  } catch (e) {
+    return { code: "GRAPHQL_PARSE_FAILED", message: (e as Error).message.slice(0, 200) };
+  }
+  let aliasBytes = 0;
+  let refusal: string | undefined;
+  visit(document, {
+    Field(node) {
+      try {
+        checkName(node.name.value, "field name", LIMITS.maxNameBytes);
+        if (node.alias) aliasBytes += checkName(node.alias.value, "alias", LIMITS.maxAliasBytes);
+      } catch (e) {
+        refusal ??= (e as Error).message;
+      }
+    },
+  });
+  if (!refusal && aliasBytes > LIMITS.maxAliasBytesTotal) {
+    refusal = `aliases take ${aliasBytes} bytes; the limit is ${LIMITS.maxAliasBytesTotal}`;
+  }
+  return refusal ? { code: "QUERY_REFUSED", message: `query refused: ${refusal}` } : undefined;
+}
+
 /** Fragments of the request's document; the operation's source holds the whole document. */
 function documentFragments(operation: OperationDefinitionNode): Map<string, FragmentDefinitionNode> {
   const fragments = new Map<string, FragmentDefinitionNode>();
@@ -336,7 +451,8 @@ export async function requestCheck(req: {
       req.schema,
       req.operation,
       documentFragments(req.operation),
-      req.request.variables
+      req.request.variables,
+      { introspection: introspectionAllowed() }
     );
     return true;
   } catch (e) {

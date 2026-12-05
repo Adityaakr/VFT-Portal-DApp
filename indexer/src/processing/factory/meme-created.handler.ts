@@ -44,6 +44,8 @@ export class MemeCreatedHandler implements IFactoryEventHandler {
     const coin = new Coin({
       id: address,
       memeId,
+      // MemeRemoved is matched on the emitting factory and memeId (RCE-05).
+      factoryProgram: eventInfo.source,
       name: sanitizeName(name),
       symbol: sanitizeSymbol(symbol),
       decimals,
@@ -62,6 +64,7 @@ export class MemeCreatedHandler implements IFactoryEventHandler {
       holders: 1,
       distributed: 0n,
       admins: [admin],
+      adminCount: 1,
       screenshots: [],
       maxSupply,
       createdBy: admin || eventInfo.destination,

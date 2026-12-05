@@ -17,9 +17,18 @@ export class RecordedOnlyHandler implements ICoinEventHandler {
 }
 
 /**
- * RoleGranted / RoleRevoked (curve token, P3-14). Admin changes keep Coin.admins current (a
- * curve token's launchpad gives up the role at RevokeAdmin, before Graduated does the same).
- * Minter and burner changes are not modelled on Coin: the event log records them, with the token.
+ * Admins kept on a Coin row (re-check 2026-12-04, RCE-07): the creator of a Classic token of the
+ * new factory may grant the role without limit, and the row (with every transfer that reads it)
+ * grew by one address per grant. The earliest granted are kept; `adminCount` counts them all.
+ */
+export const MAX_STORED_ADMINS = 16;
+
+/**
+ * RoleGranted / RoleRevoked (curve token, P3-14; the new factory's Classic token too). Admin
+ * changes keep Coin.admins and Coin.adminCount current (a curve token's launchpad gives up the
+ * role at RevokeAdmin, before Graduated does the same). The token emits them only when the role
+ * set changed, so the count is exact. Minter and burner changes are not modelled on Coin: the
+ * event log records them, with the token.
  */
 export class RoleChangedHandler implements ICoinEventHandler {
   async handle(event: RoleChangedEvent, { source }: EventInfo, storage: EntitiesService) {
@@ -30,7 +39,13 @@ export class RoleChangedHandler implements ICoinEventHandler {
       return;
     }
     const admins = coin.admins.filter((a) => a !== event.account);
-    if (event.type === CoinEventType.RoleGranted) admins.push(event.account);
-    await storage.setCoin(new Coin({ ...coin, admins }));
+    let adminCount = coin.adminCount ?? coin.admins.length;
+    if (event.type === CoinEventType.RoleGranted) {
+      adminCount += 1;
+      if (admins.length < MAX_STORED_ADMINS) admins.push(event.account);
+    } else {
+      adminCount = Math.max(admins.length, adminCount - 1);
+    }
+    await storage.setCoin(new Coin({ ...coin, admins, adminCount }));
   }
 }

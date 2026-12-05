@@ -116,8 +116,11 @@ describe('inspectImage refuses polyglots and lies (P4B-10)', () => {
       'image too large (30000 x 30000 pixels)',
     );
     expect(reason(png(MAX_IMAGE_SIDE + 1, 1))).toMatch(/too large/);
-    expect(reason(png(8000, 8000))).toMatch(/too large/); // 64 MP > 40 MP
-    expect(reason(png(MAX_IMAGE_SIDE, 4000))).toBe('ok');
+    expect(reason(png(8000, 8000))).toMatch(/too large/); // 64 MP > 16 MP
+    // RCE-10: 16 megapixels at most (was 40).
+    expect(reason(png(MAX_IMAGE_SIDE, 4000))).toMatch(/too large/);
+    expect(reason(png(MAX_IMAGE_SIDE, 1953))).toBe('ok');
+    expect(reason(png(4000, 4000))).toBe('ok');
     expect(reason(png(0, 5))).toBe('image without a size');
     expect(reason(webpLossless(10000, 10000))).toMatch(/too large/);
   });

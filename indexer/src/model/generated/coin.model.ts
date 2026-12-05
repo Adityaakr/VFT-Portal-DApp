@@ -22,6 +22,13 @@ export class Coin {
     memeId!: string
 
     /**
+     * Program whose MemeCreated (or Launched) created the coin: MemeRemoved is matched on it and memeId, since every factory counts memeId from 1 (re-check 2026-12-04, RCE-05)
+     */
+    @Index_()
+    @StringColumn_({nullable: true})
+    factoryProgram!: string | undefined | null
+
+    /**
      * At most 64 characters
      */
     @StringColumn_({nullable: false})
@@ -73,10 +80,16 @@ export class Coin {
     screenshots!: (string)[]
 
     /**
-     * Admin at creation (and none once a Curve token renounced its roles); role grants and revocations emit no event
+     * At most 16 current admins, the earliest granted (none once a Curve token renounced its roles); adminCount counts them all (re-check 2026-12-04, RCE-07)
      */
     @StringColumn_({array: true, nullable: false})
     admins!: (string)[]
+
+    /**
+     * Current admins: the creator plus RoleGranted(Admin) less RoleRevoked(Admin)
+     */
+    @IntColumn_({nullable: false})
+    adminCount!: number
 
     @BigIntColumn_({nullable: false})
     distributed!: bigint

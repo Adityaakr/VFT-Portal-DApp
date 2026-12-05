@@ -28,8 +28,32 @@ export function intEnv(
   return Number(raw);
 }
 
+/**
+ * Where the service runs. DEPLOY_ENV must say so (`production` or `development`), or the service
+ * does not start: its safeguards (Turnstile, the Origin check, the proxy hop count) are on only in
+ * production, and they hung on NODE_ENV alone, so a start without it ran with all three off
+ * (re-check 2026-12-04, RCE-12; the Docker image sets DEPLOY_ENV=production). Production if
+ * either DEPLOY_ENV or NODE_ENV says so.
+ */
+export type DeployEnv = 'production' | 'development';
+
+export function deployEnv(env: Env): DeployEnv {
+  const raw = env.DEPLOY_ENV?.trim();
+  if (raw !== 'production' && raw !== 'development') {
+    throw new ConfigError(
+      `DEPLOY_ENV must be "production" or "development", got ${raw ? `"${raw}"` : 'nothing'} ` +
+        "(the Docker image sets production; set development only on a developer's machine)",
+    );
+  }
+  return env.NODE_ENV?.trim() === 'production' ? 'production' : raw;
+}
+
+/** Production if DEPLOY_ENV or NODE_ENV says so (never throws; `deployEnv` checks at startup). */
 export function isProduction(env: Env): boolean {
-  return env.NODE_ENV === 'production';
+  return (
+    env.DEPLOY_ENV?.trim() === 'production' ||
+    env.NODE_ENV?.trim() === 'production'
+  );
 }
 
 // No deployment has more proxies than this in front of it; a larger number is a typo.
@@ -45,7 +69,7 @@ export function trustProxyHops(env: Env): number {
   if (raw === undefined || raw === '') {
     if (isProduction(env)) {
       throw new ConfigError(
-        'TRUST_PROXY_HOPS must be set when NODE_ENV=production: the number of reverse proxies in ' +
+        'TRUST_PROXY_HOPS must be set in production: the number of reverse proxies in ' +
           'front of this service (0 if clients connect directly). Without it the per-IP upload limit ' +
           'cannot identify clients.',
       );
@@ -97,12 +121,6 @@ export function requireOrigin(env: Env): boolean {
 }
 
 /**
- * The Cloudflare Turnstile secret, or undefined when uploads run without the check. Production
- * refuses to start without it: the per-IP limits alone let anyone with a few dozen addresses use
- * up the daily budget, so running unprotected must be an explicit choice
- * (`ALLOW_UPLOADS_WITHOUT_TURNSTILE=true`).
- */
-/**
  * Cloudflare's test secrets (always pass, always fail, token already spent) answer hostname
  * example.com for every site: the hostname is not checked with them, and production refuses
  * them, since the always-pass one checks nothing. Same rule as voucher-server/src/turnstile.ts
@@ -112,6 +130,12 @@ export function isTestSecret(secret: string): boolean {
   return /^[123]x0{31}AA$/.test(secret);
 }
 
+/**
+ * The Cloudflare Turnstile secret, or undefined when uploads run without the check (outside
+ * production only). Production refuses to start without it: the per-IP limits alone let anyone
+ * with a few dozen addresses use up the daily budget. ALLOW_UPLOADS_WITHOUT_TURNSTILE is refused
+ * in production (re-check 2026-12-04, RCE-06: with it the budgets cost nothing to use up).
+ */
 export function turnstileSecret(env: Env): string | undefined {
   const secret = env.TURNSTILE_SECRET?.trim() || undefined;
   if (secret && isTestSecret(secret) && isProduction(env)) {
@@ -120,13 +144,18 @@ export function turnstileSecret(env: Env): string | undefined {
     );
   }
   if (
-    !secret &&
     isProduction(env) &&
-    !boolEnv(env, 'ALLOW_UPLOADS_WITHOUT_TURNSTILE', false)
+    boolEnv(env, 'ALLOW_UPLOADS_WITHOUT_TURNSTILE', false)
   ) {
     throw new ConfigError(
-      'TURNSTILE_SECRET must be set when NODE_ENV=production (and NEXT_PUBLIC_TURNSTILE_SITE_KEY ' +
-        'in the frontend). To run without the check anyway, set ALLOW_UPLOADS_WITHOUT_TURNSTILE=true.',
+      'ALLOW_UPLOADS_WITHOUT_TURNSTILE is not accepted in production: without Turnstile the ' +
+        'daily upload budget costs nothing to use up. Set TURNSTILE_SECRET instead.',
+    );
+  }
+  if (!secret && isProduction(env)) {
+    throw new ConfigError(
+      'TURNSTILE_SECRET must be set in production (DEPLOY_ENV or NODE_ENV=production), with ' +
+        'NEXT_PUBLIC_TURNSTILE_SITE_KEY in the frontend.',
     );
   }
   return secret;

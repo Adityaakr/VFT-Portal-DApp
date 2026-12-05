@@ -26,6 +26,13 @@ export enum LaunchpadEventType {
   Reconciled = "Reconciled",
   GraduationStep = "GraduationStep",
   GraduationFailed = "GraduationFailed",
+  /**
+   * Re-check 2026-12-04, RCA-11 (stream S2 adds them to the program and the IDL; until the
+   * IDL names them they are never decoded): a graduation step was answered `Retry` (nothing
+   * left the launchpad), and the launch's state changed without another event saying so.
+   */
+  GraduationRetry = "GraduationRetry",
+  GraduationStateChanged = "GraduationStateChanged",
   Graduated = "Graduated",
   LpBurnDeferred = "LpBurnDeferred",
   LpBurned = "LpBurned",
@@ -88,6 +95,14 @@ export type GraduationFailedEvent = {
   reason: string;
   retryable: boolean;
 };
+export type GraduationRetryEvent = { type: LaunchpadEventType.GraduationRetry; token: string; step: string };
+/** `state` is the program's LaunchState variant name (Trading, Ready, Graduating, ...). */
+export type GraduationStateChangedEvent = {
+  type: LaunchpadEventType.GraduationStateChanged;
+  token: string;
+  state: string;
+  step: string | null;
+};
 export type GraduatedEvent = {
   type: LaunchpadEventType.Graduated;
   token: string;
@@ -145,6 +160,8 @@ export type LaunchpadTokenEvent =
   | ReconciledEvent
   | GraduationStepEvent
   | GraduationFailedEvent
+  | GraduationRetryEvent
+  | GraduationStateChangedEvent
   | GraduatedEvent
   | LpBurnDeferredEvent
   | LpBurnedEvent
@@ -221,6 +238,117 @@ export function scaleJson(
   );
 }
 
+/** SCALE compact integer at `offset`: its value and the offset after it. */
+function readCompact(bytes: Buffer, offset: number): [number, number] {
+  if (offset >= bytes.length) throw new Error(`the payload ends at byte ${offset}, inside a length`);
+  const mode = bytes[offset] & 3;
+  if (mode === 0) return [bytes[offset] >> 2, offset + 1];
+  if (mode === 1) {
+    if (offset + 2 > bytes.length) throw new Error("the payload ends inside a length");
+    return [bytes.readUInt16LE(offset) >> 2, offset + 2];
+  }
+  if (mode === 2) {
+    if (offset + 4 > bytes.length) throw new Error("the payload ends inside a length");
+    return [bytes.readUInt32LE(offset) >>> 2, offset + 4];
+  }
+  // A length of 2^30 or more: no event of ours is that large.
+  throw new Error(`a length at byte ${offset} is larger than any event`);
+}
+
+const FIXED_INT = /^[ui](8|16|32|64|128|256)$/i;
+const BYTE_ARRAY = /^\[u8;(\d+)\]$/;
+
+/**
+ * The offset after one value of type `def` that starts at `offset` in `bytes`, read from the
+ * bytes themselves (lengths, option and enum tags), never from a decoded and re-encoded value
+ * (RCE-08). Throws when the payload ends first or holds a tag the type does not have.
+ */
+export function scaleSpan(
+  bytes: Buffer,
+  offset: number,
+  def: ScaleDef,
+  types: Record<string, ScaleDef>,
+  depth = 0
+): number {
+  if (depth > MAX_SCALE_DEPTH * 2) throw new Error("type nesting deeper than expected");
+  const need = (n: number) => {
+    if (offset + n > bytes.length) throw new Error(`the payload ends at byte ${bytes.length}, inside a value`);
+    return offset + n;
+  };
+  if (typeof def === "string") {
+    const t = def.replace(/\s/g, "");
+    const int = FIXED_INT.exec(t);
+    if (int) return need(Number(int[1]) / 8);
+    if (t === "bool") {
+      need(1);
+      if (bytes[offset] > 1) throw new Error(`byte ${offset} is not a bool`);
+      return offset + 1;
+    }
+    if (t === "Null" || t === "()") return offset;
+    if (t === "String" || t === "Text" || t === "str" || t === "Bytes") {
+      const [len, at] = readCompact(bytes, offset);
+      offset = at;
+      return need(len);
+    }
+    const array = BYTE_ARRAY.exec(t);
+    if (array) return need(Number(array[1]));
+    const option = /^Option<(.+)>$/.exec(t);
+    if (option) {
+      need(1);
+      const tag = bytes[offset];
+      if (tag === 0) return offset + 1;
+      if (tag !== 1) throw new Error(`byte ${offset} is not an option tag`);
+      return scaleSpan(bytes, offset + 1, option[1], types, depth + 1);
+    }
+    const vec = /^Vec<(.+)>$/.exec(t);
+    if (vec) {
+      const [len, at] = readCompact(bytes, offset);
+      offset = at;
+      for (let i = 0; i < len; i++) offset = scaleSpan(bytes, offset, vec[1], types, depth + 1);
+      return offset;
+    }
+    const tuple = /^\((.*)\)$/.exec(t);
+    if (tuple) {
+      for (const item of splitTypes(tuple[1])) offset = scaleSpan(bytes, offset, item, types, depth + 1);
+      return offset;
+    }
+    if (t in types) return scaleSpan(bytes, offset, types[t], types, depth + 1);
+    throw new Error(`type ${t} is not known to the indexer`);
+  }
+  if ("_enum" in def) {
+    need(1);
+    const tag = bytes[offset];
+    const variants = Array.isArray(def._enum)
+      ? def._enum.map(() => null)
+      : Object.values(def._enum as Record<string, ScaleDef | null>);
+    if (tag >= variants.length) throw new Error(`byte ${offset} is not a variant of the enum`);
+    const inner = variants[tag];
+    return inner == null ? offset + 1 : scaleSpan(bytes, offset + 1, inner, types, depth + 1);
+  }
+  for (const field of Object.values(def as Record<string, ScaleDef>)) {
+    offset = scaleSpan(bytes, offset, field, types, depth + 1);
+  }
+  return offset;
+}
+
+/** The comma-separated types of a tuple, at the top level only. */
+function splitTypes(list: string): string[] {
+  const out: string[] = [];
+  let level = 0;
+  let start = 0;
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i];
+    if (c === "<" || c === "(" || c === "[") level++;
+    else if (c === ">" || c === ")" || c === "]") level--;
+    else if (c === "," && level === 0) {
+      out.push(list.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (list.slice(start).trim()) out.push(list.slice(start));
+  return out;
+}
+
 /** Decoding error of an event the IDL names: the IDL and the program have drifted. */
 export class LaunchpadEventDrift extends Error {}
 
@@ -237,8 +365,8 @@ export async function getLaunchpadEventsParser(): Promise<LaunchpadEventsParser>
 export class LaunchpadEventsParser {
   private sails?: Sails;
 
-  async init() {
-    const idl = readFileSync("./assets/launchpad.idl", "utf-8");
+  /** `idl`: the IDL text; the indexer's copy of the launchpad's IDL unless a test gives one. */
+  async init(idl: string = readFileSync("./assets/launchpad.idl", "utf-8")) {
     const parser = await SailsIdlParser.new();
     this.sails = new Sails(parser);
     this.sails.parseIdl(idl);
@@ -248,20 +376,32 @@ export class LaunchpadEventsParser {
    * Decodes a known event and checks that the IDL type spans the whole payload: polkadot fills
    * a short payload with zeros and ignores trailing bytes, so a program whose event has more or
    * fewer fields than the IDL would otherwise decode into wrong values without an error.
+   *
+   * The span is read from the payload's own bytes (`scaleSpan`), never from re-encoding what
+   * polkadot decoded: its text decoder drops a leading U+FEFF, so a well-formed event whose text
+   * starts with one re-encoded 3 bytes short and stopped the processor as drift (re-check
+   * 2026-12-04, RCE-08).
    */
   private decode(serviceName: string, fnName: string, payload: HexString) {
     const sails = this.sails!;
     const t = sails.services[serviceName].events[fnName].type as ScaleDef;
+    const bytes = Buffer.from(payload.slice(2), "hex");
+    const types = sails.scaleCodecTypes as Record<string, ScaleDef>;
+    let span: number;
+    try {
+      span = scaleSpan(bytes, scaleSpan(bytes, scaleSpan(bytes, 0, "String", types), "String", types), t, types);
+    } catch (e) {
+      throw new LaunchpadEventDrift(`${serviceName}.${fnName}: ${(e as Error).message}`);
+    }
+    if (span !== bytes.length) {
+      throw new LaunchpadEventDrift(
+        `${serviceName}.${fnName}: the IDL type spans ${span} bytes, the payload has ${bytes.length}`
+      );
+    }
     const codec = sails.registry.createType(
       `(String, String, ${typeof t === "string" ? t : JSON.stringify(t)})`,
       payload
-    ) as unknown as { encodedLength: number; [index: number]: { toJSON(): unknown } };
-    const size = (payload.length - 2) / 2;
-    if (codec.encodedLength !== size) {
-      throw new LaunchpadEventDrift(
-        `${serviceName}.${fnName}: the IDL type spans ${codec.encodedLength} bytes, the payload has ${size}`
-      );
-    }
+    ) as unknown as { [index: number]: { toJSON(): unknown } };
     return { e: codec[2].toJSON() as Record<string, unknown>, type: t };
   }
 
@@ -384,6 +524,16 @@ export class LaunchpadEventsParser {
           step: variant(e.step),
           reason: sanitizeReason(e.reason),
           retryable: Boolean(e.retryable),
+        };
+      case LaunchpadEventType.GraduationRetry:
+        return { type: LaunchpadEventType.GraduationRetry, token, step: variant(e.step) };
+      case LaunchpadEventType.GraduationStateChanged:
+        return {
+          type: LaunchpadEventType.GraduationStateChanged,
+          token,
+          // The plan names the field `state`; `to` is read too, in case the IDL batch names it so.
+          state: variant(e.state ?? e.to),
+          step: e.step == null ? null : variant(e.step),
         };
       case LaunchpadEventType.Graduated:
         return {

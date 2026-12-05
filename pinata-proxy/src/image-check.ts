@@ -9,9 +9,10 @@ import * as zlib from 'zlib';
  */
 
 // Larger than any token logo needs; also refuses decompression bombs such as a 109 kB PNG that
-// claims 30 000 x 30 000 pixels.
+// claims 30 000 x 30 000 pixels. 16 megapixels (re-check 2026-12-04, RCE-10: 40 were allowed,
+// i.e. 160 MB of pixels for a 4.9 kB PNG); every accepted image is decoded to re-encode it.
 export const MAX_IMAGE_SIDE = 8192;
-export const MAX_IMAGE_PIXELS = 40_000_000;
+export const MAX_IMAGE_PIXELS = 16_000_000;
 
 export type ImageType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
 export type ImageInfo = { type: ImageType; width: number; height: number };
@@ -167,6 +168,15 @@ function checkGif(b: Buffer): ImageInfo {
       p = skipGifSubBlocks(b, p + 1);
     } else if (block === 0x2c) {
       need(b, p + 9, 'GIF image descriptor');
+      // Every frame must lie inside the logical screen: the size was read from the screen alone,
+      // so a 30 000 x 30 000 frame passed as 1 x 1 (RCE-10).
+      const left = b.readUInt16LE(p);
+      const top = b.readUInt16LE(p + 2);
+      const fw = b.readUInt16LE(p + 4);
+      const fh = b.readUInt16LE(p + 6);
+      if (!fw || !fh) fail('GIF frame without a size');
+      if (left + fw > width || top + fh > height)
+        fail(`GIF frame (${fw} x ${fh} at ${left},${top}) outside the image`);
       const local = b[p + 8];
       p += 9;
       if (local & 0x80) p += 3 * (1 << ((local & 7) + 1));

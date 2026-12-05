@@ -21,6 +21,8 @@ export class GatewayConfigError extends Error {}
 
 export interface ServeConfig {
   publicPort: number;
+  /** DEPLOY_ENV: "production" or "development" (RCE-12). */
+  deployEnv: DeployEnv;
   gateway: GatewayOptions;
   /** Requests with `x-api-key: <token>` skip the per-client limits (the frontend's server). */
   trustedClientToken?: string;
@@ -35,12 +37,32 @@ function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number
   return Number(raw);
 }
 
+export type DeployEnv = "production" | "development";
+
+/**
+ * DEPLOY_ENV, which must be set (re-check 2026-12-04, RCE-12): the production safeguards must
+ * not hang on a variable that a deployment can simply leave out. The images set
+ * DEPLOY_ENV=production. NODE_ENV=production also means production, whatever DEPLOY_ENV says,
+ * so the two can only add safeguards, never remove them.
+ */
+export function deployEnv(env: NodeJS.ProcessEnv): DeployEnv {
+  const raw = env.DEPLOY_ENV?.trim().toLowerCase();
+  if (raw !== "production" && raw !== "development") {
+    throw new GatewayConfigError(
+      `DEPLOY_ENV must be "production" or "development", got ${raw ? `"${raw}"` : "nothing"} ` +
+        "(the images set production; set development only on a developer's machine)"
+    );
+  }
+  return env.NODE_ENV?.trim() === "production" ? "production" : raw;
+}
+
 /**
  * The environment of `serve:prod`. GQL_TRUST_PROXY_HOPS has no default: with the wrong value
  * either every client shares the proxy's address (one rate limit for the whole site) or any
  * client picks its own address with X-Forwarded-For (no rate limit at all).
  */
 export function loadServeConfig(env: NodeJS.ProcessEnv): ServeConfig {
+  const deploy = deployEnv(env);
   const publicPort = int(env, "GQL_PORT", int(env, "GRAPHQL_SERVER_PORT", 4000, 1, 65535), 1, 65535);
   const hops = env.GQL_TRUST_PROXY_HOPS?.trim();
   if (!hops) {
@@ -55,8 +77,13 @@ export function loadServeConfig(env: NodeJS.ProcessEnv): ServeConfig {
     throw new GatewayConfigError("GQL_TRUSTED_CLIENT_TOKEN must be at least 32 characters");
   }
   const d = GATEWAY_DEFAULTS;
+  const exposeErrorDetails = env.GQL_EXPOSE_ERROR_DETAILS?.trim().toLowerCase() === "yes";
+  if (exposeErrorDetails && deploy === "production") {
+    throw new GatewayConfigError("GQL_EXPOSE_ERROR_DETAILS=yes is for development only");
+  }
   return {
     publicPort,
+    deployEnv: deploy,
     trustedClientToken: token,
     gateway: {
       upstreamHost: d.upstreamHost,
@@ -69,7 +96,12 @@ export function loadServeConfig(env: NodeJS.ProcessEnv): ServeConfig {
       maxConcurrentPerClient: int(env, "GQL_MAX_CONCURRENT_PER_CLIENT", d.maxConcurrentPerClient, 1, 1000),
       maxConcurrent: int(env, "GQL_MAX_CONCURRENT", d.maxConcurrent, 1, 10_000),
       requestTimeoutMs: int(env, "GQL_REQUEST_TIMEOUT_MS", d.requestTimeoutMs, 1000, 120_000),
-      exposeErrorDetails: env.GQL_EXPOSE_ERROR_DETAILS?.trim().toLowerCase() === "yes",
+      bodyTimeoutMs: int(env, "GQL_BODY_TIMEOUT_MS", d.bodyTimeoutMs, 500, 60_000),
+      maxReadingPerClient: int(env, "GQL_MAX_READING_PER_CLIENT", d.maxReadingPerClient, 1, 1000),
+      maxReading: int(env, "GQL_MAX_READING", d.maxReading, 1, 100_000),
+      trustedReservedSlots: int(env, "GQL_TRUSTED_RESERVED_SLOTS", d.trustedReservedSlots, 0, 10_000),
+      production: deploy === "production",
+      exposeErrorDetails,
       trustedClientToken: token,
       logClientAddress: env.GQL_LOG_CLIENT_ADDRESS?.trim().toLowerCase() === "yes",
     },
@@ -92,6 +124,9 @@ export function upstreamProcess(
       ...env,
       GQL_PORT: String(c.gateway.upstreamPort),
       GQL_UPSTREAM_HOST: c.gateway.upstreamHost,
+      // Apollo's production mode: no introspection, no stack traces in errors (RCE-04, RCE-12);
+      // check.ts refuses introspection on the same condition.
+      ...(c.deployEnv === "production" ? { NODE_ENV: "production" } : {}),
     },
   };
 }
@@ -103,10 +138,10 @@ export function describeServeConfig(c: ServeConfig): string {
       ? "the socket address (X-Forwarded-For ignored)"
       : `X-Forwarded-For entry ${g.trustProxyHops} from the right`;
   return (
-    `[gateway] public port ${c.publicPort} -> ${g.upstreamHost}:${g.upstreamPort}; client = ${via}; ` +
+    `[gateway] ${c.deployEnv}; public port ${c.publicPort} -> ${g.upstreamHost}:${g.upstreamPort}; client = ${via}; ` +
     `${g.requestsPerMinute}/min (burst ${g.burst}), ${g.maxConcurrentPerClient} in flight per ` +
     `client, ${g.maxConcurrent} in total; request <= ${g.maxRequestBytes} B, response <= ` +
-    `${g.maxResponseBytes} B; error details ${g.exposeErrorDetails ? "EXPOSED" : "hidden"}; ` +
+    `${g.maxResponseBytes} B; body within ${g.bodyTimeoutMs} ms; error details ${g.exposeErrorDetails ? "EXPOSED" : "hidden"}; ` +
     `trusted client token ${c.trustedClientToken ? "set" : "not set"}`
   );
 }

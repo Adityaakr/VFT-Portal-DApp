@@ -89,11 +89,13 @@ export class LocalStorage implements IStorage {
     return this.store.findOne(Coin, { where: { id: address } });
   }
 
-  async getByMemeId(memeId: string): Promise<Coin | undefined> {
+  async getByMemeId(memeId: string, factoryProgram: string): Promise<Coin | undefined> {
     // A coin created earlier in this batch is not stored yet.
-    const pending = Object.values(this.coins).find((c) => c.memeId === memeId);
+    const pending = Object.values(this.coins).find(
+      (c) => c.memeId === memeId && c.factoryProgram === factoryProgram
+    );
     if (pending) return pending;
-    const stored = await this.store.findOne(Coin, { where: { memeId } });
+    const stored = await this.store.findOne(Coin, { where: { memeId, factoryProgram } });
     return stored && !this.removedCoins.has(stored.id) ? stored : undefined;
   }
 

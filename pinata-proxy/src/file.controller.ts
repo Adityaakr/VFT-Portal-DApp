@@ -13,6 +13,7 @@ import {
   PayloadTooLargeException,
   Post,
   Req,
+  Res,
   UploadedFiles,
   UseGuards,
   UseInterceptors,
@@ -23,6 +24,7 @@ import { Observable, throwError } from 'rxjs';
 import { catchError, finalize } from 'rxjs/operators';
 import { clientKey } from './client-key';
 import { inspectImage } from './image-check';
+import { reencodeImage, ReencodeError } from './image-reencode';
 import { OriginPolicy } from './origin';
 import { contentName, PinataService } from './pinata.service';
 import { TurnstileService, TURNSTILE_TOKEN_MAX } from './turnstile';
@@ -42,6 +44,12 @@ export const MAX_FIELDS = 2;
 export const MAX_FIELD_BYTES = 4096;
 export const MAX_FIELD_NAME_BYTES = 100;
 export const MAX_HEADER_PAIRS = 20;
+// Largest body a well-formed upload can have: the file, the token field and multipart framing.
+export const MAX_BODY_BYTES = MAX_FILE_BYTES + MAX_FIELD_BYTES + 16 * 1024;
+// Attempts charged for an upload whose Turnstile token is missing or refused (re-check 2026-12-04,
+// RCE-09): with the default 120 attempts an hour a client without solved tokens gets about ten
+// tries an hour, not 120.
+export const TURNSTILE_FAIL_PENALTY = 10;
 
 /** Every rejection added by the limits carries a stable `code` next to Nest's usual fields. */
 export function reject(
@@ -91,6 +99,7 @@ export class UploadRateGuard implements CanActivate {
     const req = ctx
       .switchToHttp()
       .getRequest<{ ip?: string; headers?: Record<string, any> }>();
+    const now = Date.now();
     if (!this.origins.allows(req.headers)) {
       throw reject(
         HttpStatus.FORBIDDEN,
@@ -109,7 +118,12 @@ export class UploadRateGuard implements CanActivate {
         'too many uploads, try again later',
       );
     }
-    dailyRefusal(this.limits.daily.check(key));
+    // A returning client's cookie lets it use the reserve of the daily budget (RCE-06).
+    const returning = this.limits.returning.returningId(
+      req.headers?.cookie,
+      now,
+    );
+    dailyRefusal(this.limits.daily.check(key, now, returning));
     return true;
   }
 }
@@ -168,10 +182,23 @@ export function armBodyDeadline(
   return disarm;
 }
 
+/** The declared body length, or undefined when absent or malformed. */
+function declaredLength(
+  headers: Record<string, any> | undefined,
+): number | undefined {
+  const raw = headers?.['content-length'];
+  if (typeof raw !== 'string' || !/^\d{1,12}$/.test(raw)) return undefined;
+  return Number(raw);
+}
+
 /**
- * Caps the uploads in flight, per client bucket and in total, and bounds how long a body may take.
- * Listed before the multer interceptor, so the slots are taken before any body is buffered and are
- * released when the request ends, however it ends.
+ * The reading phase: caps the bodies being received, per client bucket and in total, and bounds
+ * how long each may take (`UploadLimits.bodyDeadline`: 3 s plus 256 KiB/s of its declared length).
+ * Listed before the multer interceptor, so the reading slots are taken before any body is buffered;
+ * they are released as soon as the body has arrived, or when the request ends however it ends.
+ * The upload slots proper are taken after the body, by `UploadProcessingInterceptor` (re-check
+ * 2026-12-04, RCE-09: bodies that ended just under one 20 s deadline held every upload slot). A
+ * body without Content-Length (chunked) is refused: browsers always send it for a form upload.
  */
 @Injectable()
 export class UploadGateInterceptor implements NestInterceptor {
@@ -181,7 +208,78 @@ export class UploadGateInterceptor implements NestInterceptor {
 
   intercept(ctx: ExecutionContext, next: CallHandler): Observable<any> {
     const http = ctx.switchToHttp();
-    const req = http.getRequest<Partial<BodyRequest> & { ip?: string }>();
+    const req = http.getRequest<
+      Partial<BodyRequest> & { ip?: string; headers?: Record<string, any> }
+    >();
+    const key = clientKey(req?.ip);
+    const length = declaredLength(req?.headers);
+    if (length === undefined) {
+      throw reject(
+        HttpStatus.LENGTH_REQUIRED,
+        'LENGTH_REQUIRED',
+        'the upload must declare its Content-Length',
+      );
+    }
+    if (length > MAX_BODY_BYTES) {
+      throw new PayloadTooLargeException('File too large');
+    }
+    const releaseClient = this.limits.perClientReadingGate.tryEnter(key);
+    if (!releaseClient) {
+      throw reject(
+        HttpStatus.TOO_MANY_REQUESTS,
+        'PARALLEL_LIMIT',
+        'too many uploads from your network at the same time, try again shortly',
+      );
+    }
+    const releaseGlobal = this.limits.readingGate.tryEnter();
+    if (!releaseGlobal) {
+      releaseClient();
+      throw reject(
+        HttpStatus.SERVICE_UNAVAILABLE,
+        'BUSY',
+        'too many uploads in progress, try again shortly',
+      );
+    }
+    let disarm: () => void = () => undefined;
+    const release = () => {
+      disarm();
+      releaseGlobal();
+      releaseClient();
+    };
+    if (typeof req?.once === 'function' && typeof req.destroy === 'function') {
+      const ms = this.limits.bodyDeadline(length);
+      disarm = armBodyDeadline(req as BodyRequest, ms, () => {
+        this.limits.attempts.penalize(key, SLOW_BODY_PENALTY);
+        this.logger.warn(
+          `upload body from ${key} (${length} bytes declared) not complete after ${ms} ms, dropped`,
+        );
+        release();
+      });
+      // The body has arrived: the reading slots are free for the next client.
+      req.once('end', release);
+    }
+    // A client that disconnects mid-body may never complete the stream below.
+    http
+      .getResponse<{ once?: (e: string, cb: () => void) => void }>()
+      ?.once?.('close', release);
+    return next.handle().pipe(
+      catchError((error) => throwError(() => multerToHttp(error))),
+      finalize(release),
+    );
+  }
+}
+
+/**
+ * The processing phase, listed after the multer interceptor: the whole body is in memory before
+ * an upload slot (per client bucket and in total) is taken for the Turnstile check, the image
+ * check and re-encode and the pin (RCE-09). Released when the request ends.
+ */
+@Injectable()
+export class UploadProcessingInterceptor implements NestInterceptor {
+  constructor(private readonly limits: UploadLimits) {}
+
+  intercept(ctx: ExecutionContext, next: CallHandler): Observable<any> {
+    const req = ctx.switchToHttp().getRequest<{ ip?: string }>();
     const key = clientKey(req?.ip);
     const releaseClient = this.limits.perClientGate.tryEnter(key);
     if (!releaseClient) {
@@ -200,32 +298,11 @@ export class UploadGateInterceptor implements NestInterceptor {
         'too many uploads in progress, try again shortly',
       );
     }
-    let disarm: () => void = () => undefined;
-    const release = () => {
-      disarm();
-      releaseGlobal();
-      releaseClient();
-    };
-    if (typeof req?.once === 'function' && typeof req.destroy === 'function') {
-      disarm = armBodyDeadline(
-        req as BodyRequest,
-        this.limits.bodyTimeoutMs,
-        () => {
-          this.limits.attempts.penalize(key, SLOW_BODY_PENALTY);
-          this.logger.warn(
-            `upload body from ${key} not complete after ${this.limits.bodyTimeoutMs} ms, dropped`,
-          );
-          release();
-        },
-      );
-    }
-    // A client that disconnects mid-body may never complete the stream below.
-    http
-      .getResponse<{ once?: (e: string, cb: () => void) => void }>()
-      ?.once?.('close', release);
     return next.handle().pipe(
-      catchError((error) => throwError(() => multerToHttp(error))),
-      finalize(release),
+      finalize(() => {
+        releaseGlobal();
+        releaseClient();
+      }),
     );
   }
 }
@@ -268,14 +345,23 @@ export class FileController {
               false,
             ),
     }),
+    UploadProcessingInterceptor,
   )
   async upload(
     @UploadedFiles() files: Express.Multer.File[],
     @Body() body: { turnstileToken?: unknown },
-    @Req() req: { ip?: string },
+    @Req() req: { ip?: string; headers?: Record<string, any> },
+    @Res({ passthrough: true })
+    res?: { setHeader?: (name: string, value: string) => unknown },
   ): Promise<Result[]> {
     const ip = req.ip || 'unknown';
     const key = clientKey(req.ip);
+    const cookie = this.limits.returning.read(req.headers?.cookie);
+    // A missing or refused token costs extra attempts (RCE-09).
+    const turnstileFailed = (e: HttpException) => {
+      this.limits.attempts.penalize(key, TURNSTILE_FAIL_PENALTY);
+      return e;
+    };
     // The token comes in the multipart body (frontend/src/lib/utils.ts), so it can be read only
     // after multer; the attempt is already charged in UploadRateGuard, before the body. A request
     // without a good token stops here, before the whole image is decoded and checked
@@ -287,10 +373,12 @@ export class FileController {
         !token ||
         token.length > TURNSTILE_TOKEN_MAX
       ) {
-        throw reject(
-          HttpStatus.FORBIDDEN,
-          'TURNSTILE_REQUIRED',
-          'verification required: turnstileToken is missing',
+        throw turnstileFailed(
+          reject(
+            HttpStatus.FORBIDDEN,
+            'TURNSTILE_REQUIRED',
+            'verification required: turnstileToken is missing',
+          ),
         );
       }
       const outcome = await this.turnstile.verify(token, req.ip);
@@ -302,10 +390,12 @@ export class FileController {
         );
       }
       if (outcome !== 'ok') {
-        throw reject(
-          HttpStatus.FORBIDDEN,
-          'TURNSTILE_INVALID',
-          'verification failed, reload the page and try again',
+        throw turnstileFailed(
+          reject(
+            HttpStatus.FORBIDDEN,
+            'TURNSTILE_INVALID',
+            'verification failed, reload the page and try again',
+          ),
         );
       }
     }
@@ -313,6 +403,7 @@ export class FileController {
       throw new BadRequestException('no file');
     }
     const types: string[] = [];
+    const images: Buffer[] = [];
     for (const file of files) {
       if (!file.size || !file.buffer?.length)
         throw new BadRequestException('empty file');
@@ -323,12 +414,30 @@ export class FileController {
           `only jpeg, png, webp or gif images (${check.reason})`,
         );
       }
-      types.push(`${check.type} ${check.width}x${check.height}`);
+      // What is pinned is a fresh encode of the pixels, never the uploaded bytes (RCE-10).
+      let image;
+      try {
+        image = await reencodeImage(file.buffer, check.type);
+      } catch (e) {
+        if (e instanceof ReencodeError)
+          throw new BadRequestException(
+            `only jpeg, png, webp or gif images (${e.message})`,
+          );
+        throw e;
+      }
+      images.push(image.buffer);
+      types.push(
+        `${check.type} ${check.width}x${check.height} -> ${image.type} ${image.width}x${image.height}`,
+      );
     }
     // The upload is now accepted, and only now does it count. No await between the three steps,
     // so concurrent requests cannot pass the same free slot.
-    const bytes = files.reduce((sum, f) => sum + f.buffer.length, 0);
+    const bytes = images.reduce((sum, b) => sum + b.length, 0);
     const reservedAt = Date.now();
+    const returning = this.limits.returning.returningId(
+      req.headers?.cookie,
+      reservedAt,
+    );
     if (!this.limits.accepted.hasRoom(key, reservedAt)) {
       throw reject(
         HttpStatus.TOO_MANY_REQUESTS,
@@ -336,20 +445,28 @@ export class FileController {
         'too many uploads, try again later',
       );
     }
-    dailyRefusal(this.limits.daily.tryReserve(key, bytes, reservedAt));
+    dailyRefusal(
+      this.limits.daily.tryReserve(key, bytes, reservedAt, returning),
+    );
     this.limits.accepted.tryRecord(key, reservedAt);
     // The pin name is the content hash: the client's file name is neither logged nor forwarded.
-    const names = files.map((file) => contentName(file.buffer));
+    const names = images.map((image) => contentName(image));
     // Every upload is logged with its source so a takedown request can be traced.
     this.logger.log(
-      `upload from ${ip} (${key}): ${files
-        .map((f, i) => `${names[i]} ${types[i]} ${f.buffer.length}B`)
+      `upload from ${ip} (${key}${returning ? ', returning' : ''}): ${images
+        .map((b, i) => `${names[i]} ${types[i]} ${b.length}B`)
         .join(', ')}`,
     );
     try {
       const results = await Promise.all(
-        files.map((file) => this.pinataService.uploadFile(file.buffer)),
+        images.map((image) => this.pinataService.uploadFile(image)),
       );
+      // A client without a valid cookie gets one: from tomorrow it is a returning client (RCE-06).
+      if (!cookie)
+        res?.setHeader?.(
+          'Set-Cookie',
+          this.limits.returning.setCookie(this.limits.returning.issue()),
+        );
       return results.map((response, index) => {
         return {
           fileName: names[index],
@@ -358,7 +475,7 @@ export class FileController {
       });
     } catch (error) {
       // Nothing was stored, so the daily budget gets the reservation back (the per-IP count stays).
-      this.limits.daily.refund(key, bytes, reservedAt);
+      this.limits.daily.refund(key, bytes, reservedAt, Date.now(), returning);
       // Message only: the SDK's error object can carry the API keys in `config.headers`.
       this.logger.error(
         `failed to upload ${names.join(', ')}: ${error?.message}`,

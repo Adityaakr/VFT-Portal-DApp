@@ -16,6 +16,8 @@ import {
   ChangeResolvedEvent,
   GraduatedEvent,
   GraduationFailedEvent,
+  GraduationRetryEvent,
+  GraduationStateChangedEvent,
   GraduationStepEvent,
   LaunchedEvent,
   LaunchpadEvent,
@@ -33,6 +35,17 @@ import {
   sanitizeUrl,
   toRawJson,
 } from "../../sanitize";
+
+/** The program's LaunchState variants and the status each is indexed as (RCA-11). */
+export const LAUNCH_STATE_STATUS: Record<string, CurveStatus> = {
+  Trading: CurveStatus.TRADING,
+  Ready: CurveStatus.READY,
+  Graduating: CurveStatus.GRADUATING,
+  Graduated: CurveStatus.GRADUATED,
+  Failed: CurveStatus.FAILED,
+  Aborted: CurveStatus.ABORTED,
+  Stuck: CurveStatus.POOL_STUCK,
+};
 
 /** Candle bucket sizes in seconds. */
 export const CANDLE_INTERVALS = [60, 300, 3600, 86400];
@@ -143,6 +156,10 @@ export class LaunchpadHandler {
         return this.onStep(event, info, store);
       case LaunchpadEventType.GraduationFailed:
         return this.onFailed(event, info, store);
+      case LaunchpadEventType.GraduationRetry:
+        return this.onRetry(event, info, store);
+      case LaunchpadEventType.GraduationStateChanged:
+        return this.onStateChanged(event, info, store);
       case LaunchpadEventType.Graduated:
         return this.onGraduated(event, info, store);
       case LaunchpadEventType.LpBurnDeferred:
@@ -181,6 +198,7 @@ export class LaunchpadHandler {
     const coin = new Coin({
       id: event.token,
       memeId: `curve-${event.token}`,
+      factoryProgram: this.launchpadAddress,
       name: sanitizeName(event.name),
       symbol: sanitizeSymbol(event.symbol),
       decimals: event.decimals,
@@ -194,6 +212,7 @@ export class LaunchpadHandler {
       holders: 0,
       distributed: 0n,
       admins: [this.launchpadAddress],
+      adminCount: 1,
       screenshots: [],
       createdBy: event.creator,
       timestamp: info.timestamp,
@@ -318,6 +337,43 @@ export class LaunchpadHandler {
     store.setCurveLaunch(launch);
   }
 
+  /**
+   * RCA-11: the step was answered Retry: nothing left the launchpad and the launch is still
+   * graduating. No failure is recorded and the unwind clock does not start, so a failure shown
+   * before is cleared.
+   */
+  private async onRetry(event: GraduationRetryEvent, info: EventInfo, store: EntitiesService) {
+    const launch = await store.getCurveLaunch(event.token);
+    if (!launch) return;
+    if (launch.status === CurveStatus.GRADUATED || launch.status === CurveStatus.ABORTED) return;
+    launch.status = CurveStatus.GRADUATING;
+    launch.gradStep = event.step;
+    launch.failReason = null;
+    launch.updatedAt = info.timestamp;
+    store.setCurveLaunch(launch);
+  }
+
+  /** RCA-11: the program's state for the launch, as it stands after this message. */
+  private async onStateChanged(
+    event: GraduationStateChangedEvent,
+    info: EventInfo,
+    store: EntitiesService
+  ) {
+    const launch = await store.getCurveLaunch(event.token);
+    if (!launch) return;
+    const status = LAUNCH_STATE_STATUS[event.state];
+    if (status === undefined) {
+      console.warn(`[launchpad] ${event.token}: GraduationStateChanged to unknown state ${event.state}`);
+      return;
+    }
+    // STUCK is Trading with a trade in flight; the program's state does not say so.
+    if (!(status === CurveStatus.TRADING && launch.status === CurveStatus.STUCK)) launch.status = status;
+    if (event.step !== null) launch.gradStep = event.step;
+    if (status !== CurveStatus.FAILED && status !== CurveStatus.POOL_STUCK) launch.failReason = null;
+    launch.updatedAt = info.timestamp;
+    store.setCurveLaunch(launch);
+  }
+
   private async onGraduated(event: GraduatedEvent, info: EventInfo, store: EntitiesService) {
     const launch = await store.getCurveLaunch(event.token);
     if (!launch) return;
@@ -345,6 +401,7 @@ export class LaunchpadHandler {
         coin.excludedHolders = [...coin.excludedHolders, event.pair];
       }
       coin.admins = event.rolesRenounced ? [] : coin.admins;
+      coin.adminCount = event.rolesRenounced ? 0 : coin.adminCount;
       await store.setCoin(new Coin({ ...coin }));
     }
   }
