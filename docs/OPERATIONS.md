@@ -7,6 +7,10 @@ here follow the owners' decisions of 2026-12-04 on the 2026-12-03 audit
 Nothing here has been done on mainnet yet. Practise every procedure on a local dev node first
 (`AGENTS.md`, "Full local run").
 
+The re-check of 2026-12-04 found that parts of this document failed as written (RCD-07, RCF-11)
+and that `Stuck` launches had no procedure (RCF-01); this version corrects them. Where a step
+depends on a contract or keeper change of the re-check fix plan that has not landed yet, it says so.
+
 ## 1. Keys and who holds them
 
 | Key | Holds | Kind | Notes |
@@ -36,19 +40,33 @@ approve each call.
    anything else.
 3. Record the address (SS58 prefix 137) and the three signatories in the team's password manager
    and in `deployed-mainnet.json` (which is never committed).
-4. Fund the multisig with a few VARA. Each `asMulti` call pays a deposit and gas from it.
-5. Rehearse on a dev node:
+4. **Fund the first approver, not only the multisig.** The first `asMulti` of an operation
+   reserves a deposit from the **approving signatory's own account**, not from the multisig:
+   `depositBase + threshold × depositFactor`, which is **1,390.5 VARA** for a 2-of-3 at runtime
+   20101 (re-check RCD-07: with 50 VARA the first approval failed with
+   `balances.InsufficientBalance`). Read the two constants from the chain
+   (`api.consts.multisig.depositBase`, `.depositFactor`) before relying on the figure. The deposit
+   comes back when the operation executes or is cancelled. Every signatory who may approve first
+   must hold it, plus fees. The multisig itself pays only what the wrapped call spends (gas and
+   any value), so keep a few VARA in it as well.
+5. Rehearse on a dev node, with three dev accounts:
    - build a 2-of-3 multisig of three throwaway accounts;
-   - send a program message from it: `multisig.asMulti(threshold 2, other signatories, null,
-     gear.sendMessage(destination, payload, gasLimit, value, keepAlive), maxWeight)` from the
-     first signatory, then the same call from the second;
-   - check the message arrived.
+   - send a program message from it. The first signatory calls
+     `multisig.asMulti(2, [other signatories], null, call, maxWeight)` with
+     `call = gear.sendMessage(destination, payload, gasLimit, value, keepAlive)`;
+   - read the **timepoint** of that first approval, `{ height, index }`: the block number and
+     the extrinsic's index in it (`api.query.multisig.multisigs(multisig, callHash)` returns
+     it as `when`);
+   - the second signatory sends the same call with that timepoint in place of `null`. With
+     `null` it fails with `multisig.NoTimepoint` (re-check RCD-07);
+   - check the message arrived and that the first signatory's deposit came back.
 
 **Calling the launchpad from the multisig.** Build the payload with sails-js, without sending it:
 `LaunchpadService.functions.AcceptAdmin()` or `.QueueChange(...)`, then read
 `tx.extrinsic.method.args` (destination, payload, gas). Calculate the gas from the multisig's
 address. Then wrap the `gear.sendMessage` call in `multisig.asMulti` as above. Two signatories
-must approve the same call data.
+must approve the same call data: the first with timepoint `null`, the second with the first
+approval's timepoint.
 
 ## 3. Deploying the launchpad and handing it to the multisig (M-22, H-03)
 
@@ -79,8 +97,12 @@ needs two signatures.
 - `QueueChange(change)` returns an id and emits `ChangeQueued { id, change, eta }`. The change can
   be applied from block `eta` = now + 28,800 (24 h at 3 s blocks).
 - `ApplyChange(id)` (admin, from `eta` until `eta` + 14 days) validates the change again. Config
-  changes emit `ConfigUpdated` and reach only launches created afterwards; every launch keeps the
-  terms it was created with. An admin change nominates the new admin, who must `AcceptAdmin`.
+  changes emit `ConfigUpdated`. Fees, raise target, treasury, launch policy, launch fee and
+  anti-snipe terms reach only launches created afterwards: every launch keeps the terms it was
+  created with. `Gas` and `Limits` (minimum trade, reserve, cooldown) apply to every launch at
+  once, live ones included; only the graduation timeout in `Limits` is frozen per launch. An
+  admin change nominates the new admin, who must `AcceptAdmin`. A ready change can be applied at
+  any moment of its 14-day window, so watch the whole queue, not only new entries.
 - `CancelChange(id)` (admin) drops a queued change. `AcceptAdmin` by a new admin drops everything
   the previous admin had queued.
 - At most 16 changes wait at once. A lapsed change is pruned by the next `QueueChange`.
@@ -104,11 +126,28 @@ needs two signatures.
     graduation, unwinds and claims keep working.
   - `ClearAdminNomination()`, which only takes power away.
 
-**If the keeper reports a queued change nobody on the team queued**, treat one multisig signer as
-compromised:
+**If the keeper reports a queued change nobody on the team queued**, the quorum is compromised,
+not one signer. `QueueChange` needs two approvals of the 2-of-3 multisig, so a change nobody
+queued proves that two signatories' keys (or two approvals obtained from them) are in someone
+else's hands (re-check RCD-07, RCF-11). The one honest signer cannot cancel it alone, and the
+attacker can cancel or re-queue at will. What the 24 hours buy is time for users, not for a fix:
 
-1. Cancel the change with `CancelChange(id)`; two other signers must sign.
-2. Move the admin role to a new multisig with fresh keys through the timelock, and announce it.
+1. **Within the hour:** announce on every channel the site and the team use, with the decoded
+   change, its id and its `eta` block. Say what it does to live launches: `Gas` and `Limits`
+   reach them; fee, raise, treasury, launch-fee and anti-snipe changes reach only new launches;
+   an `Admin` change hands over the launchpad (pausing buys, queueing anything).
+2. **Ask users to act before `eta`:** do not launch; sellers and holders decide whether to exit
+   while the current terms hold. Graduation, unwinds, sells and claims keep working; the admin
+   has no function that pays VARA out (§4).
+3. **Turn the site to read-only** for launches (stop showing the launch screen) and point the
+   voucher server's issuer off (`MODE=keeper`), so the operator does not sponsor launches under
+   terms about to change.
+4. **If two honest signatories remain** (the attacker had only approvals, not keys), cancel the
+   change with `CancelChange(id)` from them, then rotate: create a new multisig with fresh keys,
+   queue `Admin(new multisig)`, and have it `AcceptAdmin` after the 24 hours. `AcceptAdmin`
+   drops everything the previous admin queued. If only one honest signatory remains, nothing on
+   chain can stop the change: steps 1 to 3 are the whole response.
+5. Write up what happened and how the keys were taken before anything is relaunched.
 
 ## 5. Classic factory (M-12, P3-10, P3-11, L1-05)
 
@@ -135,7 +174,12 @@ Deploying it, on a dev node first:
    `FACTORY_PROGRAM=<new factory>,0x729fa6dda815fd49bb4cae215a9904edd3c4d941ed51448eeca94ef2f69fd6a3`,
    new first, and keep `MIN_BLOCK_NUMBER` at the old factory's start.
 4. Token pages of the old factory's tokens disclose the `TransferToUsers` bug
-   (`NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES`). Creators of old and new Classic tokens keep
+   (`NEXT_PUBLIC_CLASSIC_LEGACY_FACTORIES`). A Classic page says "no account holds a role: its
+   supply and details can no longer be changed" only for a token whose program code id, read
+   from the chain, is listed in `NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS` (comma-separated `0x` + 64
+   hex; empty by default, and the build refuses a malformed list). Set it to the code ids of the
+   Classic token code whose role functions you have reviewed, after checking them as in §11;
+   otherwise the page says the program's answers cannot be relied on (re-check RCF-08). Creators of old and new Classic tokens keep
    mint-to-max, burn-any and `Kill`, and the token page shows those powers.
 
 **The live factory's admin (L1-05).** The live factory can add admins but has no way to remove
@@ -159,6 +203,29 @@ in `GET /health`. Ship its logs to an alerting channel and page on every `ALERT`
 | Admin change queued | `ALERT` with the decoded change and eta, `/health.timelock.pending` | Confirm a teammate queued it, or cancel it (§4). |
 | LP burn deferred (RivrDEX paused a pair's LP token) | `ALERT` once, `/health.keeper.lpBurnDeferred` | The keeper retries `BurnDeferredLp` hourly. Ask RivrDEX why the LP token is paused. |
 | Keeper balance low or `canSend: false` | `/health.keeper` | Top up the keeper. |
+| A launch is `Stuck` (the RivrDEX pair kept the pool without issuing LP) | keeper `ALERT … Ask RivrDEX to return it`; the token page's banner | Follow "Stuck launches" below. Do not unwind it. |
+| A pair error at `AddLiquidity` (the pair is busy with someone else's operation, RCA-01) | keeper `ALERT` on the first error of a launch and hourly while it lasts (keeper change of the re-check fix plan, stream S4) | The launch retries; nothing is lost. Check whether a third party keeps the pair busy; if it lasts, tell RivrDEX (`docs/rivrdex-asks.md`, message 2) and note the listing deadline (OD-3). |
+
+**Stuck launches (RCF-01, RCA-04; owners' decision OD-4 (b)).** A `Stuck` launch is one whose
+RivrDEX pair took the pool VARA (about five sixths of the raise with the default terms) and
+issued no LP. Holders cannot trade; the pool comes back only if RivrDEX's admin returns it.
+
+1. **Do not unwind.** An unwind writes the pool off for the time being: holders then redeem only
+   what the launch still holds, about a sixth of the raise. The keeper must not unwind a `Stuck`
+   launch on its own (OD-4 (b); the keeper change is in stream S4 of the re-check fix plan; until
+   it lands, run the keeper with Stuck unwinds disabled or watch it). The contract allows an
+   unwind only after `stuck_timeout_blocks` (7 days by default, a timelocked setting; contract
+   change in stream S2).
+2. **Same day:** write to RivrDEX with the pair id, the launch's token id, the amount kept
+   (`pool_vara`) and the block of the failed deposit, and ask them to return it to the
+   launchpad. Use message 2 of `docs/rivrdex-asks.md` for the background.
+3. Tell holders on the token page's channel what happened and that the team has asked RivrDEX.
+4. **If RivrDEX returns the pool before the timeout**, call `Reclaim(token)` (anyone can; stream
+   S2) to book it back to the launch, then `Graduate` or `Unwind` as the launch's state allows.
+5. **If the timeout passes without an answer**, the owners decide whether to unwind (anyone can
+   from then on). If the pool comes back after the unwind, `Reclaim(token)` books it to the
+   launch and every holder, including those who already redeemed, claims a pro-rata share
+   (`ClaimReclaimed`).
 
 The indexer stores wVARA's pause, resume, exit and role events as `BridgeEvent` rows with an
 `ALERT` log line when `WVARA_PROGRAM` is set.
@@ -179,8 +246,17 @@ The indexer stores wVARA's pause, resume, exit and role events as `BridgeEvent` 
 
 A staging frontend build sets `NEXT_PUBLIC_DEPLOY_ENV=staging`. It then refuses to build or start
 unless the explorer, upload proxy, voucher API, launchpad and Classic factory are its own, set,
-and not production hosts or programs. Production sets `NEXT_PUBLIC_DEPLOY_ENV=production`. See
-`docs/staging.md`.
+and not production hosts or programs. The production project sets
+`NEXT_PUBLIC_DEPLOY_ENV=production` for its Production environment only; its Preview
+deployments set `development`, so a branch preview is never built as production (re-check
+RCF-11). See `docs/staging.md`.
+
+**Content-Security-Policy.** Every response carries a policy (re-check RCF-02): documents the
+proxy handles get the nonce policy from `src/lib/csp.ts`; everything else, including a 404
+document under `/images/` or `/_next/`, gets the static policy of `next.config.mjs`
+(`script-src 'self'`, the same `connect-src` and `img-src`). Both read their origins from
+`src/lib/csp-sources.mjs`. A new service the browser must reach goes there. The Varan Telegram
+wallet is no longer bundled (RCF-06): it could never connect under the policy.
 
 ## 9. Code review, signing and branch protection (L0-06)
 
