@@ -38,8 +38,10 @@ pub enum CallError {
     TokenShortfall,
     /// The factory's pair for this token is not a pair of wVARA and the token.
     PairMismatch,
-    /// The factory registered another pair for this token; the launch switched to it.
-    PairChanged,
+    /// The message was queued but its reply deposit could not be paid (the caller's message ran
+    /// short of gas): its outcome is unknown and no reply will wake this message. Like `Send`, a
+    /// fault of the caller's own message, never of the launch (re-check RCA-06).
+    Unwaited,
 }
 
 impl CallError {
@@ -57,15 +59,16 @@ impl CallError {
             CallError::PoolStuck => "the pair kept the pool's wVARA without minting liquidity",
             CallError::TokenShortfall => "the launchpad holds fewer tokens than the pool needs",
             CallError::PairMismatch => "the factory's pair is not a pair of wVARA and this token",
-            CallError::PairChanged => "the factory registered another pair for this token; switched to it",
+            CallError::Unwaited => "sent without a reply deposit (too little gas); the outcome is settled later",
         }
     }
 
     /// Failures a caller causes with its own message, which say nothing about the launch's
-    /// dependencies: the step's messages could not be sent (too little gas) or the lock was lost.
-    /// They neither mark the launch failed nor start the unwind clock (audit 2026-12-03, H-01).
+    /// dependencies: the step's messages could not be sent or waited for (too little gas) or the
+    /// lock was lost. They neither mark the launch failed nor start the unwind clock (audit
+    /// 2026-12-03, H-01).
     pub fn is_caller_side(&self) -> bool {
-        matches!(self, CallError::Send | CallError::LockLost)
+        matches!(self, CallError::Send | CallError::LockLost | CallError::Unwaited)
     }
 }
 
@@ -110,8 +113,12 @@ pub const LOCK_MARGIN_BLOCKS: u32 = 10;
 
 /// gstd's `*_for_reply` helpers queue the message first and only then charge the reply deposit,
 /// so their `Err` cannot tell "not sent" from "sent, deposit failed". The message is sent with
-/// no deposit here, so `CallError::Send` always means nothing was queued; any failure after
-/// that traps, which discards the queued message together with this execution.
+/// no deposit here, so `CallError::Send` always means nothing was queued.
+///
+/// A deposit that then fails (the caller's message is short of gas) no longer traps (re-check
+/// RCA-06): the call answers `Unwaited`, a caller-side outcome, and the step settles the unknown
+/// outcome the way it settles a timeout. A message cannot check its gas before sending instead:
+/// `gr_gas_available` is forbidden while the node estimates gas, so wallets could not send.
 pub async fn call(
     dest: ActorId,
     payload: Vec<u8>,
@@ -120,12 +127,22 @@ pub async fn call(
     reply_deposit: u64,
     timeout: u32,
 ) -> Result<Vec<u8>, CallError> {
-    call_tracked(dest, payload, gas, value, reply_deposit, timeout, |_| ()).await
+    let future = msg::send_bytes_with_gas_for_reply(dest, payload, gas, value, 0)
+        .map_err(|_| CallError::Send)?;
+    if reply_deposit != 0 && exec::reply_deposit(future.waiting_reply_to, reply_deposit).is_err() {
+        return Err(CallError::Unwaited);
+    }
+    wait(future, timeout).await
 }
 
-/// `call` that hands the queued message's id to `on_sent` before awaiting. What `on_sent`
-/// records is committed with the send, so `handle_reply` can book the outcome even if the
-/// continuation never runs.
+/// `call` for a wVARA mint or burn: hands the queued message's id to `on_sent` before awaiting.
+/// What `on_sent` records is committed with the send, so `handle_reply` books the outcome even
+/// if the continuation never runs.
+///
+/// Here a failed reply deposit still traps, on purpose: the trap discards the queued message with
+/// this execution, so no mint or burn is ever left without the reply that books it (its value or
+/// its wVARA would otherwise be unaccounted for). The entry points' trap hooks restore the
+/// launch (RCA-06); the mint is the first call of its message, so there nothing is kept at all.
 pub async fn call_tracked(
     dest: ActorId,
     payload: Vec<u8>,
@@ -142,14 +159,18 @@ pub async fn call_tracked(
             .unwrap_or_else(|_| panic!("ReplyDepositFailed"));
     }
     on_sent(future.waiting_reply_to);
-    future
-        .up_to(Some(timeout))
-        .unwrap_or_else(|_| panic!("ReplyWaitFailed"))
-        .await
-        .map_err(|e| match e {
-            GstdError::Timeout(..) => CallError::Timeout,
-            _ => CallError::Reply,
-        })
+    wait(future, timeout).await
+}
+
+async fn wait(future: msg::MessageFuture, timeout: u32) -> Result<Vec<u8>, CallError> {
+    // `up_to` refuses only a zero timeout, which `validate_config` excludes.
+    let Ok(future) = future.up_to(Some(timeout)) else {
+        return Err(CallError::Unwaited);
+    };
+    future.await.map_err(|e| match e {
+        GstdError::Timeout(..) => CallError::Timeout,
+        _ => CallError::Reply,
+    })
 }
 
 async fn call_typed<T: Decode>(
@@ -270,11 +291,6 @@ pub async fn vft_revoke_role(token: ActorId, method: &str, from: ActorId, g: &Ga
     call_null(token, "Vft", method, (from,), g.gas_for_token_ops, 0, g).await
 }
 
-/// Whether a RivrDEX pair's LP token ("Vft" service of the pair) is paused (P3-04).
-pub async fn vft_is_paused(token: ActorId, g: &GasConfig) -> Result<bool, CallError> {
-    call_typed(token, "Vft", "IsPaused", (), g.gas_for_token_ops, 0, g).await
-}
-
 pub async fn vft_transfers_locked(token: ActorId, g: &GasConfig) -> Result<bool, CallError> {
     call_typed(token, "Vft", "TransfersLocked", (), g.gas_for_token_ops, 0, g).await
 }
@@ -337,6 +353,12 @@ pub async fn pair_add_liquidity(
 }
 
 // ---------------------------------------------------------------- wVARA ("VftNativeExchange")
+
+/// Whether wVARA is paused (`VftAdmin.IsPaused`, in the awesome-sails build and on mainnet). A
+/// pause is an outside event, not a failure of the launch (re-check RCD-06).
+pub async fn wvara_is_paused(wvara: ActorId, g: &GasConfig) -> Result<bool, CallError> {
+    call_typed(wvara, "VftAdmin", "IsPaused", (), g.gas_for_token_ops, 0, g).await
+}
 
 pub async fn wvara_mint(
     wvara: ActorId,

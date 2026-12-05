@@ -14,7 +14,7 @@
 
 use launchpad_app::wire::{decode_reply, encode_call};
 use launchpad_client::{
-    launchpad::Launchpad as LaunchpadService, AdminChange, Addrs, Config, GasConfig, Launchpad as _,
+    launchpad::Launchpad as LaunchpadService, AdminChange, Addrs, Config, GasConfig, GraduationTerms, Launchpad as _,
     LaunchpadCtors as _, LaunchpadProgram, TokenMeta,
 };
 use sails_rs::{
@@ -236,6 +236,23 @@ pub fn config(vft_code: CodeId, factory: ActorId, wvara: ActorId) -> Config {
         snipe_max_buy_bps: 10_000,
         creator_max_bps: 10_000,
         gas: gas_config(),
+        graduation: graduation_terms(),
+    }
+}
+
+/// Listing deadline after `Ready` (OD-3): 7 days, as on mainnet, so the older tests that wait
+/// out an admin delay with a launch in `Ready` still list it.
+pub const LISTING_DEADLINE: u32 = 7 * launchpad_app::service::DAY_BLOCKS;
+/// Wait of a `Stuck` launch before it may be unwound in the tests (OD-4; 7 days on mainnet).
+pub const STUCK_TIMEOUT: u32 = 3_000;
+/// The test pair's settle wait: three awaits of its 100-block reply timeout, plus the margin.
+pub const PAIR_SETTLE: u32 = 3 * (100 + 1) + 10;
+
+pub fn graduation_terms() -> GraduationTerms {
+    GraduationTerms {
+        listing_deadline_blocks: LISTING_DEADLINE,
+        stuck_timeout_blocks: STUCK_TIMEOUT,
+        pair_settle_blocks: PAIR_SETTLE,
     }
 }
 
@@ -433,6 +450,17 @@ impl Harness {
     pub fn set_lp_paused(&self, pair: ActorId, paused: bool) {
         let method = if paused { "Pause" } else { "Resume" };
         call_raw(self.system(), pair, ADMIN, encode_call("Vft", method, ()), 0);
+    }
+
+    /// RivrDEX's admin gives back wVARA a pair kept from a failed deposit, the way it can on
+    /// mainnet: it records that the pair owes the launchpad an `AddLiquidity` refund of `amount`
+    /// (`SetLock(Paused(AddLiqRefund))`) and runs it (`RecoverPaused`), which frees the pair.
+    pub fn rivrdex_refund_pool(&self, pair: ActorId, amount: u128) {
+        // `LockState::Paused` and `LockCtx::AddLiqRefund` are both variant 2.
+        let mut set_lock = encode_call("Pair", "SetLock", (2u8, 2u8));
+        set_lock.extend((self.launchpad_id, self.wvara, U256::from(amount)).encode());
+        call_raw(self.system(), pair, ADMIN, set_lock, 0);
+        call_raw(self.system(), pair, ADMIN, encode_call("Pair", "RecoverPaused", ()), 0);
     }
 
     pub fn set_wvara_paused(&self, paused: bool) {

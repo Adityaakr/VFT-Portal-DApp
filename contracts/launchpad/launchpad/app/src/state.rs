@@ -1,5 +1,5 @@
 use sails_rs::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     prelude::*,
 };
 
@@ -75,6 +75,28 @@ pub struct Config {
     /// supply (M-09). Frozen per launch. Other wallets of the creator are not covered.
     pub creator_max_bps: u16,
     pub gas: GasConfig,
+    /// Graduation deadlines and the wait for a RivrDEX pair to settle (re-check of 2026-12-04,
+    /// RCA-01, RCA-03, RCA-04; owners' decisions OD-3 and OD-4).
+    pub graduation: GraduationTerms,
+}
+
+/// How long a graduation may take before its holders get their exit, and how long a deposit
+/// the pair has not settled is waited for.
+#[derive(Debug, Clone, Encode, Decode, TypeInfo)]
+pub struct GraduationTerms {
+    /// Blocks after `Ready` from which a launch whose pool is not deposited yet may be unwound,
+    /// whatever is delaying it: a third party making the pair refuse every deposit, a starved
+    /// `Graduate` repeated each block, a dependency down (OD-3; 7 days on mainnet). Frozen per
+    /// launch.
+    pub listing_deadline_blocks: u32,
+    /// Blocks a `Stuck` launch (the pair kept its pool) waits before anyone may unwind it, so
+    /// RivrDEX has time to return the pool first (OD-4; 7 days on mainnet). Longer than the
+    /// graduation timeout. Frozen per launch.
+    pub stuck_timeout_blocks: u32,
+    /// Blocks after our `AddLiquidity` was sent before wVARA that left without minting liquidity
+    /// counts as kept by the pair: the pair's handler makes up to three awaited calls, each
+    /// bounded by the pair's own reply timeout (`3 * (timeout + 1) + margin`).
+    pub pair_settle_blocks: u32,
 }
 
 /// An admin change waiting out the timelock (audit 2026-12-03, H-03, M-06; owners' decision of
@@ -97,6 +119,9 @@ pub enum AdminChange {
     AntiSnipe { snipe_window_blocks: u32, snipe_max_buy_bps: u16, creator_max_bps: u16 },
     /// Nominates the next admin; it takes over when it calls `AcceptAdmin`.
     Admin(ActorId),
+    /// Listing deadline, `Stuck` timeout and pair settle wait of launches created after the
+    /// change (the settle wait applies to every launch: it describes RivrDEX, not the launch).
+    Graduation(GraduationTerms),
 }
 
 #[derive(Debug, Clone, Encode, Decode, TypeInfo)]
@@ -118,9 +143,10 @@ pub enum LaunchState {
     Failed,
     Aborted,
     /// The pair took the pool's wVARA without minting liquidity and kept it (a pair handler that
-    /// timed out mid-deposit). The pool is no longer counted as held; after the graduation
-    /// timeout `Unwind` takes back whatever RivrDEX returned and opens the exit (audit 2026-12-03,
-    /// H-02).
+    /// timed out mid-deposit). The pool is no longer counted as held (`pool_written_off`). After
+    /// `stuck_timeout_blocks` anyone may `Unwind` it (at once, if `Reclaim` already booked the
+    /// whole pool): the exit opens with the escrow that is left, and `Reclaim` books the pool for
+    /// the holders whenever RivrDEX returns it (audit 2026-12-03, H-02; re-check RCA-04, OD-4).
     Stuck,
     /// The token's spawn is in flight: the record holds the launch's slot in the tables while
     /// `Launch` waits for the reply, so a second launch in flight never has to grow them after
@@ -256,7 +282,10 @@ pub struct Launch {
     /// continuation that resumes after its lock expired and was taken over cannot undo the new
     /// holder's work (audit 2026-12-03, M-01).
     pub lock_owner: Option<MessageId>,
+    /// The pair pinned at `FindOrCreatePair`; no later step asks the factory again (plan 4.5).
     pub pair: ActorId,
+    /// This launch's escrow paid the pair fee for a `CreatePair`. It pays it once: a retry after
+    /// a timeout sends the fee out of the operating reserve (re-check RCA-10).
     pub pair_created_by_us: bool,
     pub wvara_is_token0: bool,
     pub wrapped: bool,
@@ -297,9 +326,24 @@ pub struct Launch {
     /// are locked until graduation, so this is its whole balance; an approved spender can only
     /// lower it, which makes the cap stricter, never looser.
     pub creator_bought: U256,
-    /// The pair's LP token was paused at `BurnLp`, so graduation went on without the burn and the
-    /// LP sits in the launchpad until anyone calls `BurnDeferredLp` (audit 2026-12-03, P3-04).
+    /// The LP transfer to the dead address failed at `BurnLp` (the pair pauses its LP token during
+    /// any liquidity call, anyone's, and RivrDEX's admin can pause it too), so graduation went on
+    /// without the burn and the LP sits in the launchpad until anyone calls `BurnDeferredLp`
+    /// (audit 2026-12-03, P3-04; re-check RCA-01, RCA-05).
     pub lp_burn_deferred: bool,
+    /// Frozen `GraduationTerms::listing_deadline_blocks` (OD-3).
+    pub listing_deadline_blocks: u32,
+    /// Frozen `GraduationTerms::stuck_timeout_blocks` (OD-4).
+    pub stuck_timeout_blocks: u32,
+    /// wVARA of the pool the pair kept (`Stuck`) and that has not been reclaimed. It is off the
+    /// books; `Reclaim` books it for the holders once RivrDEX returns it (RCA-04).
+    pub pool_written_off: u128,
+    /// Curve tokens sold when the launch was unwound: the holders' shares of anything reclaimed
+    /// later are per token of this.
+    pub sold_at_abort: U256,
+    /// VARA reclaimed after the unwind, in total. Each holder's share is
+    /// `reclaimed * redeemed / sold_at_abort` (`ClaimReclaimed`), whenever it redeemed.
+    pub reclaimed: u128,
 }
 
 impl Launch {
@@ -307,6 +351,46 @@ impl Launch {
     /// is waiting to be resolved.
     pub fn is_unwindable(&self) -> bool {
         self.step.is_before_deposit() && !self.liquidity_added && self.pre_add_balances.is_none()
+    }
+
+    /// Whether `Unwind` may run now. A graduation that failed for real waits
+    /// `graduation_timeout_blocks` from its first failure. Whatever delays it, a launch whose pool
+    /// is not deposited may be unwound `listing_deadline_blocks` after it became `Ready` (OD-3),
+    /// so nobody can keep its holders locked for longer by paying for the delay. A `Stuck` launch
+    /// waits `stuck_timeout_blocks` for RivrDEX to return its pool, or none once `Reclaim` has
+    /// booked all of it (OD-4).
+    pub fn unwind_allowed(&self, now: u32) -> bool {
+        let since_failure = |wait: u32| self.failed_since.is_some_and(|at| now >= at.saturating_add(wait));
+        match self.state {
+            LaunchState::Ready | LaunchState::Graduating | LaunchState::Failed => {
+                let failed_for_good = self.state == LaunchState::Failed && since_failure(self.graduation_timeout_blocks);
+                self.is_unwindable() && (failed_for_good || self.listing_deadline_passed(now))
+            }
+            LaunchState::Stuck => self.pool_written_off == 0 || since_failure(self.stuck_timeout_blocks),
+            _ => false,
+        }
+    }
+
+    /// Whether `listing_deadline_blocks` have passed since the launch became `Ready` (OD-3).
+    /// From then on a pool that is not in the pair goes back to the holders: `Graduate` no longer
+    /// runs a step before the deposit, and `Unwind` is open. A deposit already sent is still
+    /// settled, and a pool already deposited still lists.
+    pub fn listing_deadline_passed(&self, now: u32) -> bool {
+        now >= self.ready_at.saturating_add(self.listing_deadline_blocks)
+    }
+
+    /// Whether VARA reclaimed later could still be owed to a holder who redeems now: the launch
+    /// was unwound with its pool written off, and the pool may yet come back.
+    pub fn reclaim_open(&self) -> bool {
+        self.state == LaunchState::Aborted && (self.pool_written_off > 0 || self.reclaimed > 0)
+    }
+
+    /// The reclaimed VARA `redeemed` curve tokens are owed in all (rounded down).
+    pub fn reclaimed_share(&self, redeemed: U256) -> u128 {
+        if self.sold_at_abort.is_zero() {
+            return 0;
+        }
+        (U256::from(self.reclaimed) * redeemed / self.sold_at_abort).low_u128()
     }
 
     pub fn lock_held(&self, now: u32) -> bool {
@@ -391,27 +475,38 @@ pub struct State {
     /// Everything the program owes: escrows + accrued fees + pending payouts.
     pub total_liabilities: u128,
     /// wVARA the program holds for launches that wrapped but have not added liquidity yet.
+    ///
+    /// Pessimistic books (re-check of 2026-12-04, RCA-02, RCA-03; OD-2 (A)): wVARA leaving the
+    /// program (an unwrap burn, a pool deposit) is taken off when its message is sent, and wVARA
+    /// arriving (a wrap mint) is added only when its reply confirms it; a failed outflow is
+    /// added back only on evidence that the wVARA is still ours. So the program always holds at
+    /// least this much, whatever interleaves, and no program-wide lock is needed: a launch never
+    /// waits for another launch's wVARA step.
     pub wvara_expected: u128,
+    /// wVARA in motion and off the books: mints and burns awaiting their reply and deposits not
+    /// settled yet. The program's wVARA balance can hold any part of it that belongs to another
+    /// launch, so a surplus is attributed to a launch only above it (`wvara_surplus_floor`).
+    pub wvara_pending: u128,
+    /// Running total (wrapping) of every amount booked into or out of `wvara_expected` and
+    /// `wvara_pending`. A message that reads the wVARA balance takes it before the read; what
+    /// it grew by meanwhile bounds how far the books moved while the read was in flight.
+    pub wvara_churn: u128,
     /// Value sends awaiting their reply: (launch, recipient, amount). A bounce (error reply,
     /// value returned) re-credits the amount as a pending payout.
     pub payouts_in_flight: BTreeMap<MessageId, (ActorId, ActorId, u128)>,
     /// wVARA mints and burns awaiting their reply: (launch, operation, amount). They are booked
     /// in `handle_reply`, which runs even when the sending continuation is starved of gas, so a
-    /// mint can never sit unbooked in the shared wVARA balance.
-    pub wvara_in_flight: HashMap<MessageId, (ActorId, WvaraOp, u128)>,
+    /// mint can never sit unbooked in the shared wVARA balance. A `BTreeMap`: no insert has to
+    /// rebuild a table.
+    pub wvara_in_flight: BTreeMap<MessageId, (ActorId, WvaraOp, u128)>,
+    /// Curve tokens each account redeemed from a launch whose pool was written off, and the
+    /// reclaimed VARA already paid to it: `(account, launch) -> Redemption` (RCA-04).
+    pub redemptions: BTreeMap<(ActorId, ActorId), Redemption>,
     /// Blocks of the launches accepted in the last `DAY_BLOCKS`, oldest first: a sliding
     /// window for `Config::max_launches_per_day`, so no boundary allows two quotas in a row
     /// (audit 2026-12-03, P2C-14). A launch is counted here once its token spawned; one still
     /// spawning is counted through `spawning` (RCB-03). Room is reserved like `launch_order`'s.
     pub recent_launches: VecDeque<u32>,
-    /// Launch whose message holds the program-wide wVARA lock (valid while that launch's own lock
-    /// is held). Wrapping, depositing and unwrapping are serialised, so every read of the shared
-    /// wVARA balance is exact: nobody else's mint, burn or deposit can be half done meanwhile
-    /// (audit 2026-12-03, C-01, H-02, M-02).
-    pub wvara_owner: Option<ActorId>,
-    /// Launch with an `AddLiquidity` whose outcome is not settled yet. Its pool is already off
-    /// `wvara_expected`; no other wVARA step may start until it is settled.
-    pub deposit_outstanding: Option<ActorId>,
     /// Nominated by an applied `AdminChange::Admin` (or by the constructor); becomes the admin
     /// once it calls `accept_admin`.
     pub pending_admin: Option<ActorId>,
@@ -426,6 +521,25 @@ pub enum WvaraOp {
     Wrap,
     /// Pool VARA unwrapped back into escrow by `Unwind`.
     Unwrap,
+    /// A written-off pool that RivrDEX returned, unwrapped for the launch's holders by `Reclaim`.
+    Reclaim,
+}
+
+/// What one account redeemed from a launch whose pool was written off (RCA-04).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode, TypeInfo)]
+pub struct Redemption {
+    /// Curve tokens it redeemed after the unwind.
+    pub tokens: U256,
+    /// Reclaimed VARA already paid to it for them.
+    pub paid: u128,
+}
+
+/// A wVARA balance read and what the books said around it: `churn_before` is
+/// `State::wvara_churn` taken before the read was sent.
+#[derive(Debug, Clone, Copy)]
+pub struct WvaraReading {
+    pub held: U256,
+    pub churn_before: u128,
 }
 
 impl State {
@@ -444,46 +558,93 @@ impl State {
             payouts: BTreeMap::new(),
             total_liabilities: 0,
             wvara_expected: 0,
+            wvara_pending: 0,
+            wvara_churn: 0,
             payouts_in_flight: BTreeMap::new(),
-            wvara_in_flight: HashMap::new(),
+            wvara_in_flight: BTreeMap::new(),
+            redemptions: BTreeMap::new(),
             recent_launches: VecDeque::new(),
             pending_admin: None,
-            wvara_owner: None,
-            deposit_outstanding: None,
             queued_changes: Vec::new(),
             next_change_id: 1,
         }
     }
 
-    /// Whether `token` may start a step that moves or reads the shared wVARA balance now: no
-    /// other launch holds the wVARA lock, no mint or burn awaits its reply and no other launch
-    /// has a deposit outstanding.
-    pub fn wvara_free_for(&self, token: &ActorId, now: u32) -> bool {
-        let held_elsewhere = self
-            .wvara_owner
-            .is_some_and(|t| t != *token && self.launches.get(&t).is_some_and(|l| l.lock_held(now)));
-        let deposit_elsewhere = self.deposit_outstanding.is_some_and(|t| t != *token);
-        !held_elsewhere && !deposit_elsewhere && self.wvara_in_flight.is_empty()
+    /// Releases `token`'s lock if message `owner` holds it.
+    pub fn release_launch_lock(&mut self, token: ActorId, owner: MessageId) {
+        self.launch_mut(&token).release_lock(owner);
     }
 
-    /// Releases `token`'s lock, and the wVARA lock with it, if message `owner` holds them.
-    pub fn release_launch_lock(&mut self, token: ActorId, owner: MessageId) {
-        let launch = self.launch_mut(&token);
-        if launch.lock_owner == Some(owner) {
-            launch.release_lock(owner);
-            if self.wvara_owner == Some(token) {
-                self.wvara_owner = None;
-            }
+    fn churn(&mut self, amount: u128) {
+        self.wvara_churn = self.wvara_churn.wrapping_add(amount);
+    }
+
+    /// wVARA confirmed ours again (a confirmed mint, a reverted outflow).
+    pub fn credit_wvara(&mut self, amount: u128) {
+        self.wvara_expected = self.wvara_expected.saturating_add(amount);
+        self.churn(amount);
+    }
+
+    /// wVARA that is leaving, or may have left (an outflow just sent, a pool the pair kept).
+    pub fn debit_wvara(&mut self, amount: u128) {
+        self.wvara_expected = self.wvara_expected.saturating_sub(amount);
+        self.churn(amount);
+    }
+
+    pub fn pend_wvara(&mut self, amount: u128) {
+        self.wvara_pending = self.wvara_pending.saturating_add(amount);
+        self.churn(amount);
+    }
+
+    pub fn unpend_wvara(&mut self, amount: u128) {
+        self.wvara_pending = self.wvara_pending.saturating_sub(amount);
+        self.churn(amount);
+    }
+
+    /// How far the books may have moved since `churn_before` was taken.
+    pub fn wvara_slack(&self, churn_before: u128) -> u128 {
+        self.wvara_churn.wrapping_sub(churn_before)
+    }
+
+    /// Whether a balance read shows less wVARA than the books say the program must hold: an
+    /// outside event (a wVARA admin burn), never a concurrent operation of the launchpad. The
+    /// read ran some time between `churn_before` and now; the books can have grown by at most
+    /// the churn since, so the check is against the books less that.
+    pub fn wvara_short(&self, r: WvaraReading) -> bool {
+        r.held.saturating_add(U256::from(self.wvara_slack(r.churn_before))) < U256::from(self.wvara_expected)
+    }
+
+    /// The least of a balance read that can belong to nobody on the books: the read, less the
+    /// books, less every amount in motion that another launch may own (`exclude` is the asking
+    /// launch's own pending amount), less how far the books moved during the read. Anything
+    /// above it is donated wVARA or wVARA returned to a launch whose pool is off the books
+    /// (C-01: one launch never takes another's wVARA, however the messages interleave).
+    pub fn wvara_surplus_floor(&self, r: WvaraReading, exclude: u128) -> u128 {
+        let others = self.wvara_pending.saturating_sub(exclude);
+        let owed = U256::from(self.wvara_expected)
+            .saturating_add(U256::from(others))
+            .saturating_add(U256::from(self.wvara_slack(r.churn_before)));
+        let surplus = r.held.saturating_sub(owed);
+        if surplus > U256::from(u128::MAX) {
+            u128::MAX
+        } else {
+            surplus.low_u128()
         }
     }
 
     /// Records a wVARA mint or burn that was just sent. A burn takes its amount off
     /// `wvara_expected` at once (pessimistic booking): the shared balance then never counts
-    /// wVARA that may already be gone. An error reply puts it back.
+    /// wVARA that may already be gone. An error reply puts it back. A reclaim burn spends wVARA
+    /// that was never on the books.
     pub fn track_wvara_sent(&mut self, id: MessageId, token: ActorId, op: WvaraOp, amount: u128) {
         if op == WvaraOp::Unwrap {
-            self.wvara_expected = self.wvara_expected.saturating_sub(amount);
+            self.debit_wvara(amount);
         }
+        if op == WvaraOp::Reclaim {
+            let l = self.launch_mut(&token);
+            l.pool_written_off = l.pool_written_off.saturating_sub(amount);
+        }
+        self.pend_wvara(amount);
         self.wvara_in_flight.insert(id, (token, op, amount));
     }
 
@@ -569,11 +730,21 @@ impl State {
             }
         }
         if let Some((token, op, amount)) = self.wvara_in_flight.remove(&reply_to) {
+            self.unpend_wvara(amount);
             if !is_error {
                 self.book_wvara_op(token, op, amount, value);
-            } else if op == WvaraOp::Unwrap {
-                // The burn was reverted: the wVARA is still ours.
-                self.wvara_expected += amount;
+            } else {
+                match op {
+                    // The mint was reverted and its value came back with the error reply.
+                    WvaraOp::Wrap => {}
+                    // The burn was reverted: the wVARA is still ours.
+                    WvaraOp::Unwrap => self.credit_wvara(amount),
+                    // Still ours, and still the written-off pool's: `Reclaim` may try again.
+                    WvaraOp::Reclaim => {
+                        let l = self.launch_mut(&token);
+                        l.pool_written_off = l.pool_written_off.saturating_add(amount);
+                    }
+                }
             }
         }
     }
@@ -585,7 +756,7 @@ impl State {
     fn book_wvara_op(&mut self, token: ActorId, op: WvaraOp, amount: u128, received: u128) {
         match op {
             WvaraOp::Wrap => {
-                self.wvara_expected += amount;
+                self.credit_wvara(amount);
                 let l = self.launch_mut(&token);
                 l.wrapped = true;
                 // `step_wrap` sends a mint only when the escrow covers it, and nothing else
@@ -605,8 +776,22 @@ impl State {
                 l.escrow += credited;
                 self.owe(credited);
             }
+            WvaraOp::Reclaim => {
+                // Returned pool VARA, never on the books. Before the unwind it is simply escrow
+                // again; after it, it is shared by every token sold at the unwind, those already
+                // redeemed included (`ClaimReclaimed`), so the order of exits changes nothing.
+                let credited = received.min(amount);
+                let l = self.launch_mut(&token);
+                if l.state == LaunchState::Aborted {
+                    l.reclaimed = l.reclaimed.saturating_add(credited);
+                } else {
+                    l.escrow = l.escrow.saturating_add(credited);
+                }
+                self.owe(credited);
+            }
         }
     }
+
 
     pub fn wvara_op_pending(&self, token: &ActorId) -> bool {
         self.wvara_in_flight.values().any(|(t, _, _)| t == token)
@@ -691,6 +876,9 @@ pub enum LaunchpadError {
     /// `min_amount` is the fewest tokens whose sale reaches it now (`U256::MAX` if none does);
     /// sell at least that, or everything held (owners' decision OD-1, RCB-02).
     SellBelowExistentialDeposit { min_amount: U256 },
+    /// `Reclaim` found nothing it can book for this launch: no pool written off, the pinned pair
+    /// still holds a stray deposit, or no unattributed wVARA covers it yet (RCA-04).
+    NotReclaimable,
 }
 
 #[cfg(test)]
@@ -889,6 +1077,142 @@ mod tests {
             vec![(ActorId::zero(), 4), (ActorId::from(1u64), 10), (ActorId::from(2u64), 20), (ActorId::from(3u64), 30)],
             "every launch with something parked, and nothing else"
         );
+    }
+
+    /// Re-check RCA-02/03 (plan 4.3, OD-2 A): wVARA in motion is never on the books. A deposit
+    /// is debited when sent; a balance read taken while it is out cannot show anyone a surplus
+    /// that is really the deposit, whoever asks, however the read and the booking interleave.
+    #[test]
+    fn rca02_pessimistic_books_never_count_wvara_in_motion() {
+        let mut st = State::new(zeroed(), ActorId::zero());
+        // Two launches wrapped: 600 (A) and 400 (B).
+        st.credit_wvara(1_000);
+        let read_early = st.wvara_churn;
+        // A's deposit is sent: off the books and in motion at once.
+        st.debit_wvara(600);
+        st.pend_wvara(600);
+        assert_eq!((st.wvara_expected, st.wvara_pending), (400, 600));
+        let read_late = st.wvara_churn;
+        let r = |held: u32, churn_before| WvaraReading { held: U256::from(held), churn_before };
+        // A read from before the send still shows 1000: nobody is short, nobody sees a surplus.
+        assert!(!st.wvara_short(r(1_000, read_early)));
+        assert_eq!(st.wvara_surplus_floor(r(1_000, read_early), 0), 0);
+        assert_eq!(st.wvara_surplus_floor(r(1_000, read_early), 600), 0, "the slack covers the move");
+        // A read after the send, deposit not landed yet: only A itself may see its own pool.
+        assert_eq!(st.wvara_surplus_floor(r(1_000, read_late), 0), 0, "B never sees A's pool");
+        assert_eq!(st.wvara_surplus_floor(r(1_000, read_late), 600), 600);
+        // The deposit landed (the pair took 600): exactly the books are left, nobody is short.
+        assert!(!st.wvara_short(r(400, read_late)));
+        assert!(st.wvara_short(r(399, read_late)), "an outside burn is seen");
+        // Settled as landed: the pending amount goes; the books stay.
+        st.unpend_wvara(600);
+        assert_eq!((st.wvara_expected, st.wvara_pending), (400, 0));
+        // Settled as not landed instead: credited back.
+        st.credit_wvara(600);
+        assert_eq!(st.wvara_expected, 1_000);
+        // A donation of 5 is a surplus to everyone, and only it is.
+        let now = st.wvara_churn;
+        assert_eq!(st.wvara_surplus_floor(r(1_005, now), 0), 5);
+    }
+
+    /// Re-check RCA-04 (plan 5.1, OD-4): a reclaim burn spends wVARA that was never on the books.
+    /// It takes its amount off the written-off pool when sent; an error reply puts it back; a
+    /// booked one goes to the escrow before the unwind and to the reclaimed pot after it, owed
+    /// either way, and only with the VARA that arrived.
+    #[test]
+    fn rca04_a_reclaim_is_booked_once_and_only_with_what_arrived() {
+        let token = ActorId::from(7u64);
+        let mut st = State::new(zeroed(), ActorId::zero());
+        let mut launch: Launch = zeroed();
+        launch.state = LaunchState::Stuck;
+        launch.escrow = 10;
+        launch.pool_written_off = 600;
+        st.launches.insert(token, launch);
+        st.owe(10);
+        let (a, b, c) = (MessageId::from(1u64), MessageId::from(2u64), MessageId::from(3u64));
+
+        st.track_wvara_sent(a, token, WvaraOp::Reclaim, 600);
+        assert_eq!((st.launch(&token).pool_written_off, st.wvara_expected, st.wvara_pending), (0, 0, 600));
+        assert!(st.wvara_op_pending(&token));
+        st.on_reply(a, true, 0);
+        assert_eq!((st.launch(&token).pool_written_off, st.wvara_pending), (600, 0), "a reverted burn books nothing");
+
+        // Before the unwind: back into the escrow.
+        st.track_wvara_sent(b, token, WvaraOp::Reclaim, 200);
+        st.on_reply(b, false, 200);
+        let l = st.launch(&token);
+        assert_eq!((l.escrow, l.reclaimed, l.pool_written_off, st.total_liabilities), (210, 0, 400, 210));
+        // After it: into the pot, and only what arrived.
+        st.launch_mut(&token).state = LaunchState::Aborted;
+        st.track_wvara_sent(c, token, WvaraOp::Reclaim, 400);
+        st.on_reply(c, false, 300);
+        let l = st.launch(&token);
+        assert_eq!((l.escrow, l.reclaimed, l.pool_written_off, st.total_liabilities), (210, 300, 0, 510));
+        assert_eq!(st.wvara_expected, 0, "a reclaim never touches the books");
+        st.on_reply(c, false, 300);
+        assert_eq!(st.total_liabilities, 510, "a reply is booked once");
+    }
+
+    /// OD-3 / OD-4: when `Unwind` may run.
+    #[test]
+    fn od3_od4_when_a_launch_may_be_unwound() {
+        let mut l: Launch = zeroed();
+        l.graduation_timeout_blocks = 100;
+        l.listing_deadline_blocks = 1_000;
+        l.stuck_timeout_blocks = 500;
+        l.ready_at = 50;
+        // Ready, no failure: only the listing deadline opens it, counted from `Ready`.
+        l.state = LaunchState::Ready;
+        assert!(!l.unwind_allowed(1_049));
+        assert!(l.unwind_allowed(1_050) && l.listing_deadline_passed(1_050));
+        // Failed for real: the graduation timeout from the first failure, or the deadline.
+        l.state = LaunchState::Failed;
+        l.step = GradStep::ApproveWvara;
+        l.failed_since = Some(200);
+        assert!(!l.unwind_allowed(299));
+        assert!(l.unwind_allowed(300));
+        // Graduating (retrying, no failure): only the deadline.
+        l.state = LaunchState::Graduating;
+        assert!(!l.unwind_allowed(1_049) && l.unwind_allowed(1_050));
+        // A deposit waiting to be settled is never unwound, deadline or not.
+        l.step = GradStep::AddLiquidity;
+        l.pre_add_balances = Some((U256::zero(), U256::zero()));
+        assert!(!l.unwind_allowed(10_000));
+        l.pre_add_balances = None;
+        l.liquidity_added = true;
+        assert!(!l.unwind_allowed(10_000), "a deposited pool lists");
+        // Stuck: the stuck timeout, or at once when its pool was reclaimed in full.
+        l.liquidity_added = false;
+        l.state = LaunchState::Stuck;
+        l.failed_since = Some(2_000);
+        l.pool_written_off = 600;
+        assert!(!l.unwind_allowed(2_499) && l.unwind_allowed(2_500));
+        l.pool_written_off = 0;
+        assert!(l.unwind_allowed(2_001));
+        for state in [LaunchState::Trading, LaunchState::Graduated, LaunchState::Aborted] {
+            l.state = state;
+            assert!(!l.unwind_allowed(u32::MAX), "{state:?}");
+        }
+    }
+
+    /// RCA-04: every token sold at the unwind shares the reclaimed pot, rounded down.
+    #[test]
+    fn rca04_the_reclaimed_pot_is_shared_pro_rata() {
+        let mut l: Launch = zeroed();
+        l.reclaimed = 1_000;
+        assert_eq!(l.reclaimed_share(U256::from(5u32)), 0, "nothing sold at the unwind, nothing shared");
+        l.sold_at_abort = U256::from(3u32);
+        assert_eq!(l.reclaimed_share(U256::from(1u32)), 333);
+        assert_eq!(l.reclaimed_share(U256::from(3u32)), 1_000);
+        // Redemptions are recorded while anything was or may still be reclaimed.
+        l.state = LaunchState::Aborted;
+        assert!(l.reclaim_open());
+        l.reclaimed = 0;
+        assert!(!l.reclaim_open(), "a pool never written off owes nobody anything later");
+        l.pool_written_off = 1;
+        assert!(l.reclaim_open());
+        l.state = LaunchState::Stuck;
+        assert!(!l.reclaim_open(), "before the unwind a reclaim goes to the escrow");
     }
 
     #[test]

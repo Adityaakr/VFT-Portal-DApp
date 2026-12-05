@@ -254,11 +254,14 @@ async fn r05_a_failed_or_starved_rewrap_keeps_the_unwind_clock_too() {
                 assert_eq!(i.step, failed_step, "{tag}: {what}: the failed step was forgotten");
             };
 
-            // A re-wrap that fails: wVARA is paused.
+            // A re-wrap refused because wVARA is paused: since the re-check (RCD-06) that is a
+            // retry, not a failure, and it keeps the failure and its clock all the same.
             h.set_wvara_paused(true);
-            assert!(grad(&h, token).await.is_err(), "{tag}");
+            assert_eq!(grad(&h, token).await, Ok(failed_step.clone()), "{tag}");
             h.set_wvara_paused(false);
-            kept(&h.info(token).await, "after a failed re-wrap");
+            let i = h.info(token).await;
+            kept(&i, "after a refused re-wrap");
+            assert_eq!((i.state, i.wrapped), (LaunchState::Failed, false), "{tag}");
 
             // Re-wraps sent with too little gas, at every level up to one that wraps.
             let system = h.system();
@@ -337,34 +340,38 @@ async fn stuck_launch(msgs: u32) -> Option<(Harness, ActorId, ActorId, U256)> {
     None
 }
 
-/// R-02: a `Stuck` launch whose pool RivrDEX gave back. The first `Unwind` books the pool again
-/// and sends the burn; if the burn fails (here wVARA is paused), the launch stays `Stuck` with
-/// the pool booked. The next `Unwind` used to book it a second time, find the balance short of
-/// that, write the pool off and end `Aborted` with the pool still wrapped: a state nothing can
-/// leave, the pool's wVARA stranded in the launchpad. It must reclaim the pool instead.
+/// R-02: a `Stuck` launch whose pool RivrDEX gave back. The first `Unwind` booked the pool again
+/// and sent the burn; if the burn failed (wVARA paused), the next `Unwind` booked it a second
+/// time, wrote the pool off and ended `Aborted` with the pool still wrapped. Since the re-check
+/// (RCA-04, OD-4) `Unwind` never books a written-off pool: `Reclaim` does, from evidence that it
+/// is this launch's. A `Reclaim` whose burn fails books nothing and leaves the pool written off,
+/// the next one books it once, and the launch can then be unwound at once.
 #[tokio::test]
 async fn r02_a_returned_stuck_pool_whose_burn_failed_is_still_reclaimed() {
     let mut exercised = false;
     for msgs in (60..=110).step_by(2) {
         let Some((h, token, by, by_pool)) = stuck_launch(msgs).await else { continue };
         exercised = true;
-        let system = h.system();
         let info = h.info(token).await;
         let pool = info.pool_vara;
-        // RivrDEX gives the pool's wVARA back to the launchpad (backed wVARA, as a refund is).
-        call_raw(system, h.wvara, BUYER2, encode_call("VftNativeExchange", "Mint", ()), pool);
-        call_raw(system, h.wvara, BUYER2, encode_call("Vft", "Transfer", (h.launchpad_id, U256::from(pool))), 0);
-        system.run_to_block(info.failed_since.unwrap() + 1_001);
+        assert_eq!(info.pool_written_off, pool, "msgs {msgs}");
         let escrow_before = info.escrow;
+        // RivrDEX's admin gives the pool back out of the pair.
+        h.rivrdex_refund_pool(info.pair, pool);
 
         h.set_wvara_paused(true);
-        let first = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
-        assert!(!matches!(first, Ok(Ok(()))), "msgs {msgs}: the burn cannot land while wVARA is paused");
+        let first = h.svc().reclaim(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+        assert!(!matches!(first, Ok(Ok(_))), "msgs {msgs}: the burn cannot land while wVARA is paused");
         h.set_wvara_paused(false);
-        assert_eq!(format!("{:?}", h.info(token).await.state), "Stuck", "msgs {msgs}");
+        let i = h.info(token).await;
+        assert_eq!((i.state, i.pool_written_off, i.escrow), (LaunchState::Stuck, pool, escrow_before), "msgs {msgs}: nothing booked");
 
-        let second = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
-        assert!(matches!(second, Ok(Ok(()))), "msgs {msgs}: {}", err_text(&second));
+        let second = h.svc().reclaim(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+        assert_eq!(second.as_ref().ok().and_then(|r| r.as_ref().ok()), Some(&pool), "msgs {msgs}: {}", err_text(&second));
+        let again = h.svc().reclaim(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+        assert!(err_text(&again).contains("NotReclaimable"), "msgs {msgs}: booked once: {}", err_text(&again));
+        // Reclaimed in full: no need to wait out the stuck timeout.
+        h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
         let after = h.info(token).await;
         assert_eq!(after.state, LaunchState::Aborted, "msgs {msgs}");
         assert!(!after.wrapped, "msgs {msgs}: Aborted with the pool still wrapped");
