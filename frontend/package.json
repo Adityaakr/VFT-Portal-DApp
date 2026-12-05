@@ -32,7 +32,6 @@
 		"@tanstack/react-query": "5.90.21",
 		"@tanstack/react-table": "8.21.3",
 		"@tanstack/table-core": "8.21.3",
-		"@varan-wallet/varan-connect": "1.1.0",
 		"clsx": "2.1.1",
 		"embla-carousel-react": "8.6.0",
 		"framer-motion": "12.34.5",

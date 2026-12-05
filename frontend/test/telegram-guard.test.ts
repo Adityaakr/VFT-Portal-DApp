@@ -1,29 +1,30 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
-import { guardInjection, isTelegramWebView } from '@/lib/wallet/telegram'
+import { injectVaranWallet } from '@/lib/wallet/varan-connect-stub'
 
-describe('P4C-07: a #tgWebApp… hash no longer swaps the browser wallets', () => {
-	it('detects Telegram only by its native bridge, not by the URL hash', () => {
-		const browser = { location: { hash: '#tgWebAppPlatform=x&tgWebAppVersion=1' } }
-		expect(isTelegramWebView(browser)).toBe(false)
-		expect(isTelegramWebView({ TelegramWebviewProxy: { postEvent() {} } })).toBe(true)
-		expect(isTelegramWebView({ TelegramWebviewProxy: null })).toBe(false)
-		expect(isTelegramWebView(undefined)).toBe(false)
+describe('P4C-07, re-check RCF-06: the Varan Telegram wallet is not shipped', () => {
+	it('the stub @gear-js/react-hooks gets never injects a wallet, whatever the page URL says', () => {
+		const w = globalThis as { injectedWeb3?: unknown; location?: unknown }
+		const before = w.injectedWeb3
+		expect(injectVaranWallet()).toBeUndefined()
+		expect(w.injectedWeb3).toBe(before)
 	})
 
-	it('runs the Varan injection only inside Telegram', () => {
-		const inject = vi.fn((arg: string) => `injected ${arg}`)
-		expect(guardInjection(inject, { location: { hash: '#tgWebAppPlatform=x&tgWebAppVersion=1' } })('arg')).toBeUndefined()
-		expect(inject).not.toHaveBeenCalled()
-		expect(guardInjection(inject, { TelegramWebviewProxy: {} })('arg')).toBe('injected arg')
-		expect(inject).toHaveBeenCalledWith('arg')
-	})
-
-	it('the build routes @gear-js/react-hooks to the guard, and the package is declared', () => {
+	it('the build routes @varan-wallet/varan-connect to the stub, and the package is not a dependency', () => {
 		const cfg = readFileSync(`${__dirname}/../next.config.mjs`, 'utf8')
-		expect(cfg).toMatch(/'@varan-wallet\/varan-connect\$'\]\s*=\s*fileURLToPath\(\s*new URL\('\.\/src\/lib\/wallet\/varan-connect-guard\.ts'/)
+		expect(cfg).toMatch(/'@varan-wallet\/varan-connect\$'\]\s*=\s*fileURLToPath\(\s*new URL\('\.\/src\/lib\/wallet\/varan-connect-stub\.ts'/)
+		expect(cfg).not.toMatch(/varan-connect-real|require\.resolve\('@varan-wallet/)
 		const pkg = JSON.parse(readFileSync(`${__dirname}/../package.json`, 'utf8')) as { dependencies: Record<string, string> }
-		expect(pkg.dependencies['@varan-wallet/varan-connect']).toBe('1.1.0')
+		expect(pkg.dependencies['@varan-wallet/varan-connect']).toBeUndefined()
+	})
+
+	it('the stub exports what @gear-js/react-hooks imports from the package, and nothing reaches connect.varan.app', () => {
+		const hooks = readFileSync(`${__dirname}/../node_modules/@gear-js/react-hooks/dist/index.js`, 'utf8')
+		const imported = [...hooks.matchAll(/import \{([^}]*)\} from "@varan-wallet\/varan-connect"/g)].flatMap((m) =>
+			m[1].split(',').map((x) => x.trim().split(/\s+as\s+/)[0])
+		)
+		expect(imported).toEqual(['injectVaranWallet'])
+		expect(readFileSync(`${__dirname}/../src/lib/wallet/varan-connect-stub.ts`, 'utf8')).not.toMatch(/import /)
 	})
 })

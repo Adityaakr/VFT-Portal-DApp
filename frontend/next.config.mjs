@@ -1,6 +1,5 @@
 import BundleAnalyzer from '@next/bundle-analyzer'
 
-import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 import { checkPublicEnv } from './env-check.mjs'
@@ -11,8 +10,6 @@ for (const warning of checkPublicEnv(process.env)) console.warn(`warning: ${warn
 const withBundleAnalyzer = BundleAnalyzer({
 	enabled: process.env.ANALYZE === 'true',
 })
-
-const require = createRequire(import.meta.url)
 
 // ---------------------------------------------------------------- security headers
 const env = (name, fallback) => (process.env[name] && process.env[name].trim() ? process.env[name].trim() : fallback)
@@ -65,12 +62,11 @@ const nextConfig = {
 		]
 	},
 	webpack: (config) => {
-		// The CommonJS build: the ESM one fails with "'import' and 'export' may appear only with
-		// 'sourceType: module'". @gear-js/react-hooks gets a guard instead, which injects the Varan
-		// wallet only inside a real Telegram WebView, not for any link with a #tgWebApp… hash (P4C-07).
-		config.resolve.alias['@varan-wallet/varan-connect-real$'] = require.resolve('@varan-wallet/varan-connect')
+		// The Varan Telegram wallet cannot connect under the enforced connect-src, and a link could
+		// once swap the browser wallets for it (P4C-07, re-check RCF-06): @gear-js/react-hooks gets
+		// a stub that never injects it, and none of the package is bundled.
 		config.resolve.alias['@varan-wallet/varan-connect$'] = fileURLToPath(
-			new URL('./src/lib/wallet/varan-connect-guard.ts', import.meta.url)
+			new URL('./src/lib/wallet/varan-connect-stub.ts', import.meta.url)
 		)
 
 		return config
