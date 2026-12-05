@@ -44,6 +44,9 @@ type Config = struct {
   /// supply (M-09). Frozen per launch. Other wallets of the creator are not covered.
   creator_max_bps: u16,
   gas: GasConfig,
+  /// Graduation deadlines and the wait for a RivrDEX pair to settle (re-check of 2026-12-04,
+  /// RCA-01, RCA-03, RCA-04; owners' decisions OD-3 and OD-4).
+  graduation: GraduationTerms,
 };
 
 type Addrs = struct {
@@ -69,6 +72,24 @@ type GasConfig = struct {
   gas_for_add_liquidity: u64,
 };
 
+/// How long a graduation may take before its holders get their exit, and how long a deposit
+/// the pair has not settled is waited for.
+type GraduationTerms = struct {
+  /// Blocks after `Ready` from which a launch whose pool is not deposited yet may be unwound,
+  /// whatever is delaying it: a third party making the pair refuse every deposit, a starved
+  /// `Graduate` repeated each block, a dependency down (OD-3; 7 days on mainnet). Frozen per
+  /// launch.
+  listing_deadline_blocks: u32,
+  /// Blocks a `Stuck` launch (the pair kept its pool) waits before anyone may unwind it, so
+  /// RivrDEX has time to return the pool first (OD-4; 7 days on mainnet). Longer than the
+  /// graduation timeout. Frozen per launch.
+  stuck_timeout_blocks: u32,
+  /// Blocks after our `AddLiquidity` was sent before wVARA that left without minting liquidity
+  /// counts as kept by the pair: the pair's handler makes up to three awaited calls, each
+  /// bounded by the pair's own reply timeout (`3 * (timeout + 1) + margin`).
+  pair_settle_blocks: u32,
+};
+
 type LaunchpadError = enum {
   SpawnFailed: str,
   TransferFailed,
@@ -91,6 +112,9 @@ type LaunchpadError = enum {
   SellBelowExistentialDeposit: struct {
     min_amount: u256
   },
+  /// `Reclaim` found nothing it can book for this launch: no pool written off, the pinned pair
+  /// still holds a stray deposit, or no unattributed wVARA covers it yet (RCA-04).
+  NotReclaimable,
 };
 
 type GradStep = enum {
@@ -165,6 +189,9 @@ type AdminChange = enum {
   },
   /// Nominates the next admin; it takes over when it calls `AcceptAdmin`.
   Admin: actor_id,
+  /// Listing deadline, `Stuck` timeout and pair settle wait of launches created after the
+  /// change (the settle wait applies to every launch: it describes RivrDEX, not the launch).
+  Graduation: GraduationTerms,
 };
 
 type Launch = struct {
@@ -199,7 +226,10 @@ type Launch = struct {
   /// continuation that resumes after its lock expired and was taken over cannot undo the new
   /// holder's work (audit 2026-12-03, M-01).
   lock_owner: opt message_id,
+  /// The pair pinned at `FindOrCreatePair`; no later step asks the factory again (plan 4.5).
   pair: actor_id,
+  /// This launch's escrow paid the pair fee for a `CreatePair`. It pays it once: a retry after
+  /// a timeout sends the fee out of the operating reserve (re-check RCA-10).
   pair_created_by_us: bool,
   wvara_is_token0: bool,
   wrapped: bool,
@@ -240,9 +270,24 @@ type Launch = struct {
   /// are locked until graduation, so this is its whole balance; an approved spender can only
   /// lower it, which makes the cap stricter, never looser.
   creator_bought: u256,
-  /// The pair's LP token was paused at `BurnLp`, so graduation went on without the burn and the
-  /// LP sits in the launchpad until anyone calls `BurnDeferredLp` (audit 2026-12-03, P3-04).
+  /// The LP transfer to the dead address failed at `BurnLp` (the pair pauses its LP token during
+  /// any liquidity call, anyone's, and RivrDEX's admin can pause it too), so graduation went on
+  /// without the burn and the LP sits in the launchpad until anyone calls `BurnDeferredLp`
+  /// (audit 2026-12-03, P3-04; re-check RCA-01, RCA-05).
   lp_burn_deferred: bool,
+  /// Frozen `GraduationTerms::listing_deadline_blocks` (OD-3).
+  listing_deadline_blocks: u32,
+  /// Frozen `GraduationTerms::stuck_timeout_blocks` (OD-4).
+  stuck_timeout_blocks: u32,
+  /// wVARA of the pool the pair kept (`Stuck`) and that has not been reclaimed. It is off the
+  /// books; `Reclaim` books it for the holders once RivrDEX returns it (RCA-04).
+  pool_written_off: u128,
+  /// Curve tokens sold when the launch was unwound: the holders' shares of anything reclaimed
+  /// later are per token of this.
+  sold_at_abort: u256,
+  /// VARA reclaimed after the unwind, in total. Each holder's share is
+  /// `reclaimed * redeemed / sold_at_abort` (`ClaimReclaimed`), whenever it redeemed.
+  reclaimed: u128,
 };
 
 type LaunchState = enum {
@@ -253,9 +298,10 @@ type LaunchState = enum {
   Failed,
   Aborted,
   /// The pair took the pool's wVARA without minting liquidity and kept it (a pair handler that
-  /// timed out mid-deposit). The pool is no longer counted as held; after the graduation
-  /// timeout `Unwind` takes back whatever RivrDEX returned and opens the exit (audit 2026-12-03,
-  /// H-02).
+  /// timed out mid-deposit). The pool is no longer counted as held (`pool_written_off`). After
+  /// `stuck_timeout_blocks` anyone may `Unwind` it (at once, if `Reclaim` already booked the
+  /// whole pool): the exit opens with the escrow that is left, and `Reclaim` books the pool for
+  /// the holders whenever RivrDEX returns it (audit 2026-12-03, H-02; re-check RCA-04, OD-4).
   Stuck,
   /// The token's spawn is in flight: the record holds the launch's slot in the tables while
   /// `Launch` waits for the reply, so a second launch in flight never has to grow them after
@@ -319,9 +365,9 @@ service Launchpad {
   /// validated again and announced with `ConfigUpdated`; an admin change nominates the new
   /// admin (`AdminNominated`), who takes over with `AcceptAdmin`.
   ApplyChange : (id: u64) -> null;
-  /// Finishes an LP burn that `BurnLp` deferred because the pair's LP token was paused
-  /// (P3-04): sends the launchpad's LP for this launch to RivrDEX's dead address. Anyone may
-  /// call it; it fails, changing nothing, while the LP token is still paused.
+  /// Finishes an LP burn that `BurnLp` deferred (P3-04, RCA-05): sends the launchpad's LP for
+  /// this launch to RivrDEX's dead address. Anyone may call it; it fails, changing nothing,
+  /// while the LP token is still paused.
   BurnDeferredLp : (token: actor_id) -> result (u256, LaunchpadError);
   Buy : (token: actor_id, min_tokens_out: u256, deadline_block: u32) -> result (TradeReceipt, LaunchpadError);
   /// Drops a queued change before it is applied. Admin only.
@@ -340,10 +386,19 @@ service Launchpad {
   /// itself they come in the reply (which works for a program treasury, e.g. a multisig);
   /// otherwise they are sent, and a send that bounces waits for the treasury's `ClaimPayout`.
   ClaimProtocolFees : (token: actor_id) -> result (u128, LaunchpadError);
+  /// Pays the caller its share of the VARA reclaimed for a launch it redeemed from after the
+  /// unwind (`Reclaim`), in the reply itself: `reclaimed * redeemed / sold_at_abort`, less what
+  /// it was already paid (RCA-04).
+  ClaimReclaimed : (token: actor_id) -> result (u128, LaunchpadError);
   /// Withdraws a pending admin nomination at once: it only takes power away, so it needs no
   /// timelock.
   ClearAdminNomination : () -> null;
   /// Runs exactly one graduation step. Permissionless; the keeper loops it until `Done`.
+  /// 
+  /// Only a real failure of a dependency marks the launch `Failed` and starts its unwind clock.
+  /// An attempt that made no progress (`GraduationRetry`), a message too starved to send or wait
+  /// for its calls, a lost lock and a trapped message all leave the launch exactly as they found
+  /// it (re-check RCA-01, RCA-06, RCA-11).
   Graduate : (token: actor_id) -> result (GradStep, LaunchpadError);
   /// Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
   /// curve. The attached value pays the launch fee (`Config::launch_fee_vara`, M-05); anything
@@ -361,6 +416,16 @@ service Launchpad {
   /// A change that would not validate against the current configuration is refused here;
   /// `ApplyChange` validates again against the configuration it then meets.
   QueueChange : (change: AdminChange) -> u64;
+  /// Books pool wVARA that RivrDEX returned after the launch's pool was written off (`Stuck`):
+  /// unwraps it into the escrow before the unwind, or after it into the pot every token sold at
+  /// the unwind shares, so holders who already redeemed get their part (`ClaimReclaimed`).
+  /// Anyone may call it, any number of times (re-check RCA-04, OD-4).
+  /// 
+  /// It books only wVARA it can attribute to this launch: the pinned pair no longer holds a
+  /// stray deposit of the pool's size, and the launchpad's wVARA exceeds its books by at least
+  /// that much once every other launch's wVARA in motion is counted (`wvara_surplus_floor`).
+  /// Otherwise `NotReclaimable`, changing nothing.
+  Reclaim : (token: actor_id) -> result (u128, LaunchpadError);
   /// Resolves a trade whose transfer reply timed out from the token's `LastAdminSeq`: the
   /// trade's transfer records its sequence number exactly when it moves tokens, so tokens sent
   /// to the launchpad cannot change the outcome (re-check of 2026-12-04, RCC-13). Anyone may
@@ -372,8 +437,14 @@ service Launchpad {
   SetPausedBuys : (paused: bool) -> null;
   /// Accepts value to top up the operating reserve that pays child-program deposits.
   TopUpReserve : () -> u128;
-  /// Pulls the pool VARA back out of wVARA after a failed graduation and reopens
-  /// sells at the frozen curve. Buys stay closed for good.
+  /// Opens the exit of a launch that will not list: pulls the pool VARA back out of wVARA and
+  /// reopens sells as a fee-free pro-rata redemption of the escrow. Buys stay closed for good.
+  /// Anyone may call it once `Launch::unwind_allowed` holds. A graduation that failed for real
+  /// before the deposit may be unwound `graduation_timeout_blocks` after its first failure. Any
+  /// launch whose pool is not deposited may be unwound `listing_deadline_blocks` after it
+  /// became `Ready`, whatever delays it (OD-3). A `Stuck` launch (the pair kept its pool) may be
+  /// unwound `stuck_timeout_blocks` after it became `Stuck`, or at once if its pool was
+  /// reclaimed in full (OD-4).
   Unwind : (token: actor_id) -> result (null, LaunchpadError);
   query Admin : () -> actor_id;
   query Config : () -> Config;
@@ -397,6 +468,8 @@ service Launchpad {
   query QueuedChanges : () -> vec QueuedChange;
   query QuoteBuy : (token: actor_id, vara_in: u128) -> Quote;
   query QuoteSell : (token: actor_id, tokens_in: u256) -> Quote;
+  /// Reclaimed VARA `who` can take now with `ClaimReclaimed` (RCA-04).
+  query ReclaimedOwed : (token: actor_id, who: actor_id) -> u128;
   /// Whether `symbol` (up to look-alikes) is taken or reserved.
   query SymbolTaken : (symbol: str) -> bool;
   /// Version of the launch terms: it changes with every applied config change. `Launch`
@@ -488,11 +561,13 @@ service Launchpad {
       tokens_in_pool: u256,
       lp_burned: u256,
       roles_renounced: bool,
-      /// The LP token was paused at `BurnLp`: the LP waits in the launchpad for
-      /// `BurnDeferredLp` (P3-04).
+      /// The LP transfer at `BurnLp` failed or its outcome was unknown (the pair pauses its LP
+      /// token during every liquidity call, anyone's): the LP waits in the launchpad for
+      /// `BurnDeferredLp` (P3-04, RCA-05).
       lp_burn_deferred: bool,
     };
-    /// `BurnLp` found the pair's LP token paused; graduation went on without the burn (P3-04).
+    /// `BurnLp` could not move the LP (its token paused, or the transfer's outcome unknown);
+    /// graduation went on without the burn (P3-04, RCA-05).
     LpBurnDeferred: struct {
       token: actor_id,
       pair: actor_id,
@@ -542,6 +617,32 @@ service Launchpad {
     };
     ChangeApplied: struct {
       id: u64
+    };
+    /// A graduation call made no progress and left nothing to settle except, at most, a deposit
+    /// outcome the next call resolves: the step runs again, and this is not a failure (no unwind
+    /// clock). Sent instead of silence, so a monitor sees every attempt (re-check RCA-11).
+    GraduationRetry: struct {
+      token: actor_id,
+      step: GradStep,
+    };
+    /// The launch's state after a `Graduate` or `Unwind` call, whenever the call changed it.
+    /// Authoritative for an indexer, whatever other events the call sent (RCA-11).
+    GraduationStateChanged: struct {
+      token: actor_id,
+      state: LaunchState,
+    };
+    /// Pool VARA that RivrDEX returned after the pool was written off (`Stuck`) was booked for the
+    /// launch's holders (RCA-04): back into the escrow before the unwind, after it into the
+    /// pot each redeemed token shares (`ClaimReclaimed`).
+    Reclaimed: struct {
+      token: actor_id,
+      amount: u128,
+    };
+    /// A holder's share of reclaimed VARA was paid (`ClaimReclaimed`).
+    ReclaimedPaid: struct {
+      token: actor_id,
+      to: actor_id,
+      amount: u128,
     };
   }
 };

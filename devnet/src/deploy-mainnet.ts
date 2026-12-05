@@ -66,6 +66,8 @@ const GAS = {
 }
 const DEPLOY_GAS = 400_000_000_000n
 const DAY_BLOCKS = 28_800 // 3 s blocks
+/** Graduation terms of new launches (re-check of 2026-12-04; OD-3, OD-4). */
+const GRADUATION = { listing_deadline_blocks: 7 * DAY_BLOCKS, stuck_timeout_blocks: 7 * DAY_BLOCKS, pair_settle_blocks: 3 * (100 + 1) + 10 }
 const HASHES_FILE = join(ROOT, '..', 'contracts', 'launchpad', 'wasm-hashes.txt')
 const OUT_FILE = join(ROOT, 'deployed-mainnet.json')
 const CONFIRMATION = 'DEPLOY TO VARA MAINNET'
@@ -257,6 +259,10 @@ async function main() {
 		snipe_max_buy_bps: snipeMaxBuyBps,
 		creator_max_bps: creatorMaxBps,
 		gas: GAS,
+		// Re-check of 2026-12-04 (S2): owners' decisions OD-3 (listing deadline 7 days from Ready)
+		// and OD-4 (a Stuck launch may be unwound after 7 days); RivrDEX's pair settles a deposit
+		// within 3 * (its reply timeout of 100 blocks + 1) + 10 blocks.
+		graduation: GRADUATION,
 	}
 	// FINAL_ADMIN is nominated by the constructor, so the handover needs no 24-hour wait.
 	const ctor = lpSails.ctors.New.fromCode(files['launchpad.opt.wasm'], config, finalAdmin)
@@ -285,6 +291,9 @@ async function main() {
 		mismatch('Config.snipe_window_blocks', onChain.snipe_window_blocks, snipeWindow),
 		mismatch('Config.snipe_max_buy_bps', onChain.snipe_max_buy_bps, snipeMaxBuyBps),
 		mismatch('Config.creator_max_bps', onChain.creator_max_bps, creatorMaxBps),
+		mismatch('Config.graduation.listing_deadline_blocks', onChain.graduation.listing_deadline_blocks, GRADUATION.listing_deadline_blocks),
+		mismatch('Config.graduation.stuck_timeout_blocks', onChain.graduation.stuck_timeout_blocks, GRADUATION.stuck_timeout_blocks),
+		mismatch('Config.graduation.pair_settle_blocks', onChain.graduation.pair_settle_blocks, GRADUATION.pair_settle_blocks),
 		mismatch('Admin', await L.queries.Admin().call(), hexOf(admin)),
 		mismatch('PendingAdmin', await L.queries.PendingAdmin().call(), finalAdmin),
 	].filter(Boolean)

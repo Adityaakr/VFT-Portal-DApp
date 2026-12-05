@@ -92,6 +92,15 @@ async function main() {
 		snipe_max_buy_bps: Number(envNumber('SNIPE_MAX_BUY_BPS', 1_000n)),
 		creator_max_bps: Number(envNumber('CREATOR_MAX_BPS', 1_000n)),
 		gas: GAS,
+		// Re-check of 2026-12-04 (S2; owners' decisions OD-3, OD-4), short on a dev chain: the
+		// listing deadline from Ready, the wait before a Stuck launch may be unwound (longer than
+		// graduation_timeout_blocks) and the wait for a RivrDEX pair to settle a deposit
+		// (3 * (pair reply timeout 100 + 1) + 10).
+		graduation: {
+			listing_deadline_blocks: Number(envNumber('LISTING_DEADLINE_BLOCKS', 2_000n)),
+			stuck_timeout_blocks: Number(envNumber('STUCK_TIMEOUT_BLOCKS', 3_000n)),
+			pair_settle_blocks: Number(envNumber('PAIR_SETTLE_BLOCKS', 313n)),
+		},
 	}
 	// No nominee: //Alice stays admin on a dev chain.
 	const launchpad = await deploy(lpSails.ctors.New.fromCode(wasm('launchpad.opt.wasm'), config, null), admin, DEPLOY_GAS)

@@ -78,6 +78,11 @@ export interface Config {
   */
   creator_max_bps: number;
   gas: GasConfig;
+  /**
+   * Graduation deadlines and the wait for a RivrDEX pair to settle (re-check of 2026-12-04,
+   * RCA-01, RCA-03, RCA-04; owners' decisions OD-3 and OD-4).
+  */
+  graduation: GraduationTerms;
 }
 
 export interface Addrs {
@@ -117,6 +122,32 @@ export interface GasConfig {
   gas_for_add_liquidity: number | string | bigint;
 }
 
+/**
+ * How long a graduation may take before its holders get their exit, and how long a deposit
+ * the pair has not settled is waited for.
+*/
+export interface GraduationTerms {
+  /**
+   * Blocks after `Ready` from which a launch whose pool is not deposited yet may be unwound,
+   * whatever is delaying it: a third party making the pair refuse every deposit, a starved
+   * `Graduate` repeated each block, a dependency down (OD-3; 7 days on mainnet). Frozen per
+   * launch.
+  */
+  listing_deadline_blocks: number;
+  /**
+   * Blocks a `Stuck` launch (the pair kept its pool) waits before anyone may unwind it, so
+   * RivrDEX has time to return the pool first (OD-4; 7 days on mainnet). Longer than the
+   * graduation timeout. Frozen per launch.
+  */
+  stuck_timeout_blocks: number;
+  /**
+   * Blocks after our `AddLiquidity` was sent before wVARA that left without minting liquidity
+   * counts as kept by the pair: the pair's handler makes up to three awaited calls, each
+   * bounded by the pair's own reply timeout (`3 * (timeout + 1) + margin`).
+  */
+  pair_settle_blocks: number;
+}
+
 export type LaunchpadError = 
   | { SpawnFailed: string }
   | { TransferFailed: null }
@@ -134,7 +165,12 @@ export type LaunchpadError =
    * `min_amount` is the fewest tokens whose sale reaches it now (`U256::MAX` if none does);
    * sell at least that, or everything held (owners' decision OD-1, RCB-02).
   */
-  | { SellBelowExistentialDeposit: { min_amount: number | string | bigint } };
+  | { SellBelowExistentialDeposit: { min_amount: number | string | bigint } }
+  /**
+   * `Reclaim` found nothing it can book for this launch: no pool written off, the pinned pair
+   * still holds a stray deposit, or no unattributed wVARA covers it yet (RCA-04).
+  */
+  | { NotReclaimable: null };
 
 export type GradStep = "WrapVara" | "FindOrCreatePair" | "ApproveToken" | "ApproveWvara" | "AddLiquidity" | "BurnLp" | "UnlockTransfers" | "RevokeMinter" | "RevokeBurner" | "RevokeAdmin" | "Settle" | "Done";
 
@@ -181,7 +217,12 @@ export type AdminChange =
   /**
    * Nominates the next admin; it takes over when it calls `AcceptAdmin`.
   */
-  | { Admin: ActorId };
+  | { Admin: ActorId }
+  /**
+   * Listing deadline, `Stuck` timeout and pair settle wait of launches created after the
+   * change (the settle wait applies to every launch: it describes RivrDEX, not the launch).
+  */
+  | { Graduation: GraduationTerms };
 
 export interface Launch {
   token: ActorId;
@@ -223,7 +264,14 @@ export interface Launch {
    * holder's work (audit 2026-12-03, M-01).
   */
   lock_owner: MessageId | null;
+  /**
+   * The pair pinned at `FindOrCreatePair`; no later step asks the factory again (plan 4.5).
+  */
   pair: ActorId;
+  /**
+   * This launch's escrow paid the pair fee for a `CreatePair`. It pays it once: a retry after
+   * a timeout sends the fee out of the operating reserve (re-check RCA-10).
+  */
   pair_created_by_us: boolean;
   wvara_is_token0: boolean;
   wrapped: boolean;
@@ -281,10 +329,35 @@ export interface Launch {
   */
   creator_bought: number | string | bigint;
   /**
-   * The pair's LP token was paused at `BurnLp`, so graduation went on without the burn and the
-   * LP sits in the launchpad until anyone calls `BurnDeferredLp` (audit 2026-12-03, P3-04).
+   * The LP transfer to the dead address failed at `BurnLp` (the pair pauses its LP token during
+   * any liquidity call, anyone's, and RivrDEX's admin can pause it too), so graduation went on
+   * without the burn and the LP sits in the launchpad until anyone calls `BurnDeferredLp`
+   * (audit 2026-12-03, P3-04; re-check RCA-01, RCA-05).
   */
   lp_burn_deferred: boolean;
+  /**
+   * Frozen `GraduationTerms::listing_deadline_blocks` (OD-3).
+  */
+  listing_deadline_blocks: number;
+  /**
+   * Frozen `GraduationTerms::stuck_timeout_blocks` (OD-4).
+  */
+  stuck_timeout_blocks: number;
+  /**
+   * wVARA of the pool the pair kept (`Stuck`) and that has not been reclaimed. It is off the
+   * books; `Reclaim` books it for the holders once RivrDEX returns it (RCA-04).
+  */
+  pool_written_off: number | string | bigint;
+  /**
+   * Curve tokens sold when the launch was unwound: the holders' shares of anything reclaimed
+   * later are per token of this.
+  */
+  sold_at_abort: number | string | bigint;
+  /**
+   * VARA reclaimed after the unwind, in total. Each holder's share is
+   * `reclaimed * redeemed / sold_at_abort` (`ClaimReclaimed`), whenever it redeemed.
+  */
+  reclaimed: number | string | bigint;
 }
 
 export type LaunchState = "Trading" | "Ready" | "Graduating" | "Graduated" | "Failed" | "Aborted" | "Stuck" | "Spawning";
@@ -344,16 +417,17 @@ export class LaunchpadProgram {
 
   constructor(public api: GearApi, programId?: `0x${string}`) {
     const types: Record<string, any> = {
-      Config: {"vft_code_id":"[u8;32]","addrs":"Addrs","raise_target_vara":"u128","graduation_fee_vara":"u128","pair_creation_fee_vara":"u128","total_supply":"U256","curve_supply":"U256","token_decimals":"u8","fee_bps":"u16","creator_fee_bps":"u16","min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32","graduation_creator_share_bps":"u16","max_launches_per_day":"u32","launch_fee_vara":"u128","snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16","gas":"GasConfig"},
+      Config: {"vft_code_id":"[u8;32]","addrs":"Addrs","raise_target_vara":"u128","graduation_fee_vara":"u128","pair_creation_fee_vara":"u128","total_supply":"U256","curve_supply":"U256","token_decimals":"u8","fee_bps":"u16","creator_fee_bps":"u16","min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32","graduation_creator_share_bps":"u16","max_launches_per_day":"u32","launch_fee_vara":"u128","snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16","gas":"GasConfig","graduation":"GraduationTerms"},
       Addrs: {"rivr_factory":"[u8;32]","wvara":"[u8;32]","lp_dead":"[u8;32]","treasury":"[u8;32]"},
       GasConfig: {"gas_for_vft_init":"u64","gas_for_token_ops":"u64","gas_for_reply_deposit":"u64","reply_timeout":"u32","gas_for_create_pair":"u64","gas_for_add_liquidity":"u64"},
-      LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null","SellBelowExistentialDeposit":{"min_amount":"U256"}}},
+      GraduationTerms: {"listing_deadline_blocks":"u32","stuck_timeout_blocks":"u32","pair_settle_blocks":"u32"},
+      LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null","SellBelowExistentialDeposit":{"min_amount":"U256"},"NotReclaimable":"Null"}},
       GradStep: {"_enum":["WrapVara","FindOrCreatePair","ApproveToken","ApproveWvara","AddLiquidity","BurnLp","UnlockTransfers","RevokeMinter","RevokeBurner","RevokeAdmin","Settle","Done"]},
       TradeReceipt: {"seq":"u64","side":"Side","vara":"u128","tokens":"U256","fee":"u128","price_after_e18":"U256","completed_curve":"bool"},
       Side: {"_enum":["Buy","Sell"]},
       TokenMeta: {"name":"String","symbol":"String","description":"String","image":"String","website":"Option<String>","telegram":"Option<String>","twitter":"Option<String>","discord":"Option<String>","tokenomics":"Option<String>"},
-      AdminChange: {"_enum":{"RaiseTarget":"u128","Treasury":"[u8;32]","Gas":"GasConfig","Fees":{"fee_bps":"u16","creator_fee_bps":"u16","graduation_fee_vara":"u128"},"Limits":{"min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32"},"LaunchPolicy":{"graduation_creator_share_bps":"u16","max_launches_per_day":"u32"},"LaunchFee":"u128","AntiSnipe":{"snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16"},"Admin":"[u8;32]"}},
-      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","lock_owner":"Option<[u8;32]>","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","deposit_sent_at":"u32","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16","launch_fee":"u128","snipe_until":"u32","snipe_max_tokens":"U256","creator_max_tokens":"U256","creator_bought":"U256","lp_burn_deferred":"bool"},
+      AdminChange: {"_enum":{"RaiseTarget":"u128","Treasury":"[u8;32]","Gas":"GasConfig","Fees":{"fee_bps":"u16","creator_fee_bps":"u16","graduation_fee_vara":"u128"},"Limits":{"min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32"},"LaunchPolicy":{"graduation_creator_share_bps":"u16","max_launches_per_day":"u32"},"LaunchFee":"u128","AntiSnipe":{"snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16"},"Admin":"[u8;32]","Graduation":"GraduationTerms"}},
+      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","lock_owner":"Option<[u8;32]>","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","deposit_sent_at":"u32","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16","launch_fee":"u128","snipe_until":"u32","snipe_max_tokens":"U256","creator_max_tokens":"U256","creator_bought":"U256","lp_burn_deferred":"bool","listing_deadline_blocks":"u32","stuck_timeout_blocks":"u32","pool_written_off":"u128","sold_at_abort":"U256","reclaimed":"u128"},
       LaunchState: {"_enum":["Trading","Ready","Graduating","Graduated","Failed","Aborted","Stuck","Spawning"]},
       PendingTrade: {"side":"Side","trader":"[u8;32]","seq":"u64","vara_gross":"u128","vara_net":"u128","fee_creator":"u128","fee_protocol":"u128","tokens":"U256","prev_virtual_vara":"U256","prev_virtual_tokens":"U256","prev_real_remaining":"U256","prev_escrow":"u128","stuck":"bool","expires_at":"u32"},
       QueuedChange: {"id":"u64","change":"AdminChange","eta":"u32","expires_at":"u32"},
@@ -465,9 +539,9 @@ export class LaunchpadService {
   }
 
   /**
-   * Finishes an LP burn that `BurnLp` deferred because the pair's LP token was paused
-   * (P3-04): sends the launchpad's LP for this launch to RivrDEX's dead address. Anyone may
-   * call it; it fails, changing nothing, while the LP token is still paused.
+   * Finishes an LP burn that `BurnLp` deferred (P3-04, RCA-05): sends the launchpad's LP for
+   * this launch to RivrDEX's dead address. Anyone may call it; it fails, changing nothing,
+   * while the LP token is still paused.
   */
   public burnDeferredLp(token: ActorId): TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -596,6 +670,26 @@ export class LaunchpadService {
   }
 
   /**
+   * Pays the caller its share of the VARA reclaimed for a launch it redeemed from after the
+   * unwind (`Reclaim`), in the reply itself: `reclaimed * redeemed / sold_at_abort`, less what
+   * it was already paid (RCA-04).
+  */
+  public claimReclaimed(token: ActorId): TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'ClaimReclaimed',
+      token,
+      '[u8;32]',
+      'Result<u128, LaunchpadError>',
+      this._program.programId,
+    );
+  }
+
+  /**
    * Withdraws a pending admin nomination at once: it only takes power away, so it needs no
    * timelock.
   */
@@ -616,6 +710,11 @@ export class LaunchpadService {
 
   /**
    * Runs exactly one graduation step. Permissionless; the keeper loops it until `Done`.
+   * 
+   * Only a real failure of a dependency marks the launch `Failed` and starts its unwind clock.
+   * An attempt that made no progress (`GraduationRetry`), a message too starved to send or wait
+   * for its calls, a lost lock and a trapped message all leave the launch exactly as they found
+   * it (re-check RCA-01, RCA-06, RCA-11).
   */
   public graduate(token: ActorId): TransactionBuilder<{ ok: GradStep } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -676,6 +775,32 @@ export class LaunchpadService {
       change,
       'AdminChange',
       'u64',
+      this._program.programId,
+    );
+  }
+
+  /**
+   * Books pool wVARA that RivrDEX returned after the launch's pool was written off (`Stuck`):
+   * unwraps it into the escrow before the unwind, or after it into the pot every token sold at
+   * the unwind shares, so holders who already redeemed get their part (`ClaimReclaimed`).
+   * Anyone may call it, any number of times (re-check RCA-04, OD-4).
+   * 
+   * It books only wVARA it can attribute to this launch: the pinned pair no longer holds a
+   * stray deposit of the pool's size, and the launchpad's wVARA exceeds its books by at least
+   * that much once every other launch's wVARA in motion is counted (`wvara_surplus_floor`).
+   * Otherwise `NotReclaimable`, changing nothing.
+  */
+  public reclaim(token: ActorId): TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'Reclaim',
+      token,
+      '[u8;32]',
+      'Result<u128, LaunchpadError>',
       this._program.programId,
     );
   }
@@ -754,8 +879,14 @@ export class LaunchpadService {
   }
 
   /**
-   * Pulls the pool VARA back out of wVARA after a failed graduation and reopens
-   * sells at the frozen curve. Buys stay closed for good.
+   * Opens the exit of a launch that will not list: pulls the pool VARA back out of wVARA and
+   * reopens sells as a fee-free pro-rata redemption of the escrow. Buys stay closed for good.
+   * Anyone may call it once `Launch::unwind_allowed` holds. A graduation that failed for real
+   * before the deposit may be unwound `graduation_timeout_blocks` after its first failure. Any
+   * launch whose pool is not deposited may be unwound `listing_deadline_blocks` after it
+   * became `Ready`, whatever delays it (OD-3). A `Stuck` launch (the pair kept its pool) may be
+   * unwound `stuck_timeout_blocks` after it became `Stuck`, or at once if its pool was
+   * reclaimed in full (OD-4).
   */
   public unwind(token: ActorId): TransactionBuilder<{ ok: null } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -985,6 +1116,22 @@ export class LaunchpadService {
   }
 
   /**
+   * Reclaimed VARA `who` can take now with `ClaimReclaimed` (RCA-04).
+  */
+  public reclaimedOwed(token: ActorId, who: ActorId): QueryBuilder<bigint> {
+    return new QueryBuilder<bigint>(
+      this._program.api,
+      this._program.registry,
+      this._program.programId,
+      'Launchpad',
+      'ReclaimedOwed',
+      [token, who],
+      '([u8;32], [u8;32])',
+      'u128',
+    );
+  }
+
+  /**
    * Whether `symbol` (up to look-alikes) is taken or reserved.
   */
   public symbolTaken($symbol: string): QueryBuilder<boolean> {
@@ -1148,7 +1295,8 @@ export class LaunchpadService {
   }
 
   /**
-   * `BurnLp` found the pair's LP token paused; graduation went on without the burn (P3-04).
+   * `BurnLp` could not move the LP (its token paused, or the transfer's outcome unknown);
+   * graduation went on without the burn (P3-04, RCA-05).
   */
   public subscribeToLpBurnDeferredEvent(callback: (data: { token: ActorId; pair: ActorId }) => void | Promise<void>): Promise<() => void> {
     return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
@@ -1311,6 +1459,75 @@ export class LaunchpadService {
       const payload = message.payload.toHex();
       if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'ChangeApplied') {
         callback(this._program.registry.createType('(String, String, {"id":"u64"})', message.payload)[2].toJSON() as unknown as { id: number | string | bigint });
+      }
+    });
+  }
+
+  /**
+   * A graduation call made no progress and left nothing to settle except, at most, a deposit
+   * outcome the next call resolves: the step runs again, and this is not a failure (no unwind
+   * clock). Sent instead of silence, so a monitor sees every attempt (re-check RCA-11).
+  */
+  public subscribeToGraduationRetryEvent(callback: (data: { token: ActorId; step: GradStep }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'GraduationRetry') {
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","step":"GradStep"})', message.payload)[2].toJSON() as unknown as { token: ActorId; step: GradStep });
+      }
+    });
+  }
+
+  /**
+   * The launch's state after a `Graduate` or `Unwind` call, whenever the call changed it.
+   * Authoritative for an indexer, whatever other events the call sent (RCA-11).
+  */
+  public subscribeToGraduationStateChangedEvent(callback: (data: { token: ActorId; state: LaunchState }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'GraduationStateChanged') {
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","state":"LaunchState"})', message.payload)[2].toJSON() as unknown as { token: ActorId; state: LaunchState });
+      }
+    });
+  }
+
+  /**
+   * Pool VARA that RivrDEX returned after the pool was written off (`Stuck`) was booked for the
+   * launch's holders (RCA-04): back into the escrow before the unwind, after it into the
+   * pot each redeemed token shares (`ClaimReclaimed`).
+  */
+  public subscribeToReclaimedEvent(callback: (data: { token: ActorId; amount: number | string | bigint }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'Reclaimed') {
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","amount":"u128"})', message.payload)[2].toJSON() as unknown as { token: ActorId; amount: number | string | bigint });
+      }
+    });
+  }
+
+  /**
+   * A holder's share of reclaimed VARA was paid (`ClaimReclaimed`).
+  */
+  public subscribeToReclaimedPaidEvent(callback: (data: { token: ActorId; to: ActorId; amount: number | string | bigint }) => void | Promise<void>): Promise<() => void> {
+    return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {;
+      if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) {
+        return;
+      }
+
+      const payload = message.payload.toHex();
+      if (getServiceNamePrefix(payload) === 'Launchpad' && getFnNamePrefix(payload) === 'ReclaimedPaid') {
+        callback(this._program.registry.createType('(String, String, {"token":"[u8;32]","to":"[u8;32]","amount":"u128"})', message.payload)[2].toJSON() as unknown as { token: ActorId; to: ActorId; amount: number | string | bigint });
       }
     });
   }
