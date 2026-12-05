@@ -121,6 +121,12 @@ export type FrozenLaunchTerms = {
 	pool_vara: Num
 	graduation_timeout_blocks: Num
 	launch_fee: Num
+	/** Frozen at creation as well; compared after a launch when present (re-check RCF-03). */
+	addrs?: { treasury: string }
+	created_at?: Num
+	snipe_until?: Num
+	snipe_max_tokens?: Num
+	creator_max_tokens?: Num
 }
 
 /**
@@ -161,7 +167,23 @@ export const termsKey = (t: LaunchpadTerms) =>
 		t.creatorMaxBps,
 	].join('|')
 
-/** Differences between the terms a user reviewed and the ones a launch actually froze. */
+/** `supply * bps / 10 000`, rounded down like the contract's `bps_of`. */
+const bpsOf = (supply: bigint, bps: number) => (supply * BigInt(bps)) / BPS
+
+/**
+ * The pool target a launch freezes from these terms, as the contract's `curve_params_for` does:
+ * the raise target net of the trade fee, less the graduation fee.
+ */
+export const poolVaraFor = (t: Pick<LaunchpadTerms, 'raiseTargetVara' | 'feeBps' | 'graduationFeeVara'>) => {
+	const net = t.raiseTargetVara - (t.raiseTargetVara * BigInt(t.feeBps)) / BPS
+	return net > t.graduationFeeVara ? net - t.graduationFeeVara : ZERO
+}
+
+/**
+ * Differences between the terms a user reviewed and the ones a launch actually froze: every
+ * frozen term, not only the fees (re-check RCF-03). Call it right after the launch, while the
+ * launch is still trading (`pool_vara` is reset at sell-out).
+ */
 export function frozenTermsMismatch(reviewed: LaunchpadTerms, launch: FrozenLaunchTerms): string[] {
 	const out: string[] = []
 	if (Number(launch.fee_bps) !== reviewed.feeBps) out.push(`trade fee ${formatBps(Number(launch.fee_bps))}`)
@@ -172,5 +194,13 @@ export function frozenTermsMismatch(reviewed: LaunchpadTerms, launch: FrozenLaun
 		out.push(`creator share of the graduation fee ${formatBps(Number(launch.graduation_creator_share_bps))}`)
 	if (Number(launch.graduation_timeout_blocks) !== reviewed.graduationTimeoutBlocks) out.push('graduation timeout')
 	if (BigInt(launch.launch_fee) !== reviewed.launchFeeVara) out.push('launch fee')
+	if (BigInt(launch.pool_vara) !== poolVaraFor(reviewed)) out.push('raise target')
+	if (launch.addrs && String(launch.addrs.treasury).toLowerCase() !== reviewed.treasury) out.push('treasury')
+	if (launch.snipe_until !== undefined && launch.created_at !== undefined && Number(launch.snipe_until) - Number(launch.created_at) !== reviewed.snipeWindowBlocks)
+		out.push('anti-snipe window')
+	if (launch.snipe_max_tokens !== undefined && BigInt(launch.snipe_max_tokens) !== bpsOf(reviewed.curveSupply, reviewed.snipeMaxBuyBps))
+		out.push('anti-snipe cap per buy')
+	if (launch.creator_max_tokens !== undefined && BigInt(launch.creator_max_tokens) !== bpsOf(reviewed.curveSupply, reviewed.creatorMaxBps))
+		out.push('creator cap')
 	return out
 }

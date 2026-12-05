@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 
 import { launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
 import { CONTRACT_ERRORS, describeError, explainContractError } from '@/lib/curve/errors'
-import { frozenTermsMismatch, launchPayment, parseLaunchpadConfig, termsKey } from '@/lib/curve/terms'
+import { frozenTermsMismatch, launchPayment, parseLaunchpadConfig, poolVaraFor, termsKey } from '@/lib/curve/terms'
+import { applicableLaunchTermChanges, termsChangeApplicableText } from '@/lib/curve/admin-changes'
 import { LAUNCH_FEE_UNFUNDED, VoucherRefused, requestVoucher, voucherRefusal } from '@/lib/sails/sponsorship'
 import { makeLaunch } from './fixtures/launch'
 
@@ -92,11 +93,81 @@ describe('M-05: every launch pays the launch fee, and the UI says so', () => {
 })
 
 function frozen(t: ReturnType<typeof parseLaunchpadConfig>) {
+	const created = 5_000
 	return {
 		fee_bps: t.feeBps,
 		creator_fee_bps: t.creatorFeeBps,
 		graduation_fee: t.graduationFeeVara,
 		graduation_creator_share_bps: t.graduationCreatorShareBps,
 		graduation_timeout_blocks: t.graduationTimeoutBlocks,
+		// What the contract's `launch` freezes from the config (service.rs, `curve_params_for`, `bps_of`).
+		pool_vara: poolVaraFor(t),
+		addrs: { ...makeLaunch().addrs, treasury: t.treasury as `0x${string}` },
+		created_at: created,
+		snipe_until: created + t.snipeWindowBlocks,
+		snipe_max_tokens: (t.curveSupply * BigInt(t.snipeMaxBuyBps)) / BigInt(10_000),
+		creator_max_tokens: (t.curveSupply * BigInt(t.creatorMaxBps)) / BigInt(10_000),
 	}
 }
+
+describe('re-check RCF-03: the fee and terms the creator saw', () => {
+	const t = parseLaunchpadConfig(rawConfig)
+	const launch = (over: Record<string, unknown>) => makeLaunch({ ...frozen(t), launch_fee: t.launchFeeVara, ...over } as never)
+
+	it('reports every frozen term that differs after the launch, not only the fees', () => {
+		expect(frozenTermsMismatch(t, launch({}))).toEqual([])
+		// The re-check's section 4: these five changes were reported as NOTHING.
+		const cases: [Record<string, unknown>, string][] = [
+			[{ pool_vara: poolVaraFor({ ...t, raiseTargetVara: BigInt(1_000_000) * VARA }) }, 'raise target'],
+			[{ addrs: { treasury: `0x${'b'.repeat(64)}` } }, 'treasury'],
+			[{ snipe_until: 5_000 }, 'anti-snipe window'],
+			[{ snipe_max_tokens: BigInt(0) }, 'anti-snipe cap per buy'],
+			[{ creator_max_tokens: BigInt(0) }, 'creator cap'],
+			[{ launch_fee: VARA * BigInt(100) }, 'launch fee'],
+		]
+		for (const [change, label] of cases) expect(frozenTermsMismatch(t, launch(change)), label).toEqual([label])
+	})
+
+	it('computes the pool target as the contract does', () => {
+		// 1 414 000 VARA raise, 1 % fee, 235 666 VARA graduation fee: net 1 399 860, pool 1 164 194.
+		expect(poolVaraFor(t)).toBe(BigInt(1_164_194) * VARA)
+	})
+
+	it('does not sign while a queued change to new launches’ terms can be applied', () => {
+		const q = (id: number, change: unknown, eta: number) => ({ id, change, eta, expires_at: eta + 403_200 })
+		const queued = [
+			q(1, { launchFee: (VARA * BigInt(100)).toString() }, 1_000),
+			q(2, { gas: {} }, 1_000),
+			q(3, { admin: `0x${'c'.repeat(64)}` }, 1_000),
+			q(4, { antiSnipe: { snipe_window_blocks: 0, snipe_max_buy_bps: 100, creator_max_bps: 0 } }, 9_000),
+		]
+		// Before any eta: nothing applicable. At 1 000 only the launch fee counts (gas and admin freeze nothing).
+		expect(applicableLaunchTermChanges(queued, 999)).toEqual([])
+		expect(applicableLaunchTermChanges(queued, 1_000).map((c) => c.id)).toEqual(['1'])
+		expect(applicableLaunchTermChanges(queued, 9_000).map((c) => c.id)).toEqual(['1', '4'])
+		// A lapsed change no longer counts.
+		expect(applicableLaunchTermChanges([q(1, { launchFee: '1' }, 1_000)], 1_000 + 403_200)).toEqual([])
+		const values: Record<string, unknown> = {
+			raiseTarget: '1000',
+			treasury: `0x${'d'.repeat(64)}`,
+			fees: { fee_bps: 100, creator_fee_bps: 50, graduation_fee_vara: '1' },
+			limits: { min_trade_vara: '1', min_free_balance: '1', launch_cooldown_blocks: 1, graduation_timeout_blocks: 1 },
+			launchPolicy: { graduation_creator_share_bps: 1, max_launches_per_day: 1 },
+			launchFee: '1',
+			antiSnipe: { snipe_window_blocks: 1, snipe_max_buy_bps: 1, creator_max_bps: 1 },
+		}
+		for (const [kind, value] of Object.entries(values))
+			expect(applicableLaunchTermChanges([q(9, { [kind]: value }, 1)], 1), kind).toHaveLength(1)
+		expect(termsChangeApplicableText(applicableLaunchTermChanges(queued, 1_000))).toMatch(/^A queued change to the terms of new launches can be applied right now \(Launch fee: 100 VARA\)\. Nothing was sent/)
+	})
+
+	it('the launch flow checks the queue after the terms and before the wallet opens, and compares the frozen terms after', () => {
+		const hook = src('lib/sails/use-launchpad.ts')
+		const body = hook.slice(hook.indexOf('const launch = useCallback'))
+		const check = body.indexOf('applicableLaunchTermChanges(queued, head)')
+		expect(check).toBeGreaterThan(body.indexOf('termsKey(now) !== termsKey(reviewed)'))
+		expect(check).toBeLessThan(body.indexOf('launchPayment(now, firstBuy)'))
+		expect(body).toMatch(/if \(applicable\.length\) \{[\s\S]{0,160}throw new Error\(termsChangeApplicableText\(applicable\)\)/)
+		expect(body).toMatch(/frozenTermsMismatch\(reviewed, info\)/)
+	})
+})

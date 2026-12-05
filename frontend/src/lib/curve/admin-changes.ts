@@ -63,3 +63,22 @@ export function pendingChanges(list: readonly QueuedChangeLike[], headBlock: num
 			return { id: String(q.id), text: describeAdminChange(q.change), eta, ready, when }
 		})
 }
+
+/** Change kinds a new launch freezes (everything but gas budgets and the admin role). */
+const NEW_LAUNCH_TERMS = ['raisetarget', 'treasury', 'fees', 'limits', 'launchpolicy', 'launchfee', 'antisnipe']
+
+/**
+ * Queued changes to the terms of new launches that can be applied right now (re-check RCF-03).
+ * `Launch` does not carry the fee the creator saw, so the admin could apply one of these between
+ * the confirm screen and the block: the site does not sign a launch while any is applicable.
+ */
+export function applicableLaunchTermChanges(list: readonly QueuedChangeLike[], headBlock: number): PendingChange[] {
+	const kind = (id: string) => Object.keys((list.find((q) => String(q.id) === id)?.change ?? {}) as Raw)[0] ?? ''
+	return pendingChanges(list, headBlock).filter((p) => p.ready && NEW_LAUNCH_TERMS.includes(kind(p.id).toLowerCase()))
+}
+
+/** Why a launch was not signed while such a change is applicable. */
+export const termsChangeApplicableText = (changes: readonly PendingChange[]) =>
+	`A queued change to the terms of new launches can be applied right now (${changes
+		.map((c) => c.text)
+		.join('; ')}). Nothing was sent: launch once it has been applied or has lapsed, after reviewing the terms again.`

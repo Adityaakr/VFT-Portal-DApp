@@ -11,6 +11,7 @@ import { useAuth } from '@/lib/hooks/use-auth'
 import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeReceipt } from './launchpad'
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/terms'
+import { applicableLaunchTermChanges, termsChangeApplicableText } from '@/lib/curve/admin-changes'
 import { frozenTermsMismatch, launchPayment, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
 import { CONTRACT_ERRORS, ContractError, deferredBurnError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
 import { launchMetaError } from '@/lib/curve/launch-rules'
@@ -287,6 +288,18 @@ export const useLaunchpad = () => {
 			if (reviewed && termsKey(now) !== termsKey(reviewed)) {
 				queryClient.invalidateQueries({ queryKey: ['launchpad-config'] })
 				throw new Error('The launchpad’s terms changed since you reviewed them. Nothing was sent; check the new terms and confirm again.')
+			}
+			// `Launch` does not carry the fee the creator saw: while the admin could apply a queued
+			// change to new launches' terms between this check and the block, nothing is signed
+			// (re-check RCF-03; the contract will take the reviewed fee as an argument).
+			const [queued, head] = await Promise.all([
+				program.launchpad.queuedChanges().withAddress(ZERO_ADDRESS).call(),
+				program.api.rpc.chain.getHeader().then((h) => h.number.toNumber()),
+			])
+			const applicable = applicableLaunchTermChanges(queued, head)
+			if (applicable.length) {
+				queryClient.invalidateQueries({ queryKey: ['launchpad-queued-changes'] })
+				throw new Error(termsChangeApplicableText(applicable))
 			}
 			// The message carries the launch fee, then the first buy (M-05); a voucher pays only gas.
 			const { value } = launchPayment(now, firstBuy)
