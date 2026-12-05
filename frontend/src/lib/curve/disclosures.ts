@@ -21,15 +21,15 @@ export const DEFAULT_SPLIT: RaiseSplit = {
  * MAX_GRADUATION_FEE_BPS in service.rs.
  */
 export const ADMIN_POWERS =
-	'The launchpad contract has no function that pays a launch’s VARA to its admin. The admin can pause new buys on every launch at once (selling stays open). Every other change waits 24 hours in a public queue that anyone can read before it can take effect, and lapses if it is not applied within 14 days after that: adjusting gas budgets within bounds the contract enforces, changing the minimum trade and the launch limits, handing the admin role to another account, and setting the fees, raise target, graduation fee, the creator’s share of it, the graduation timeout, the launch fee, the anti-snipe settings and the treasury for launches created afterwards. The contract caps the trade fee at 3 % and the graduation fee at 25 % of the raise. A live launch keeps the fees, graduation terms, treasury, anti-snipe window and creator cap it was created with: no admin change touches them.'
+	'The launchpad contract has no function that pays a launch’s VARA to its admin. The admin can pause new buys on every launch at once (selling stays open); a pause set before an admin handover stays in place after it. Every other change waits 24 hours in a public queue that anyone can read before it can take effect, and can then be applied at any moment in the next 14 days, after which it lapses: so watch the whole queue, not only new entries. Such changes are: adjusting gas budgets within bounds the contract enforces and changing the minimum trade and the launch limits, which reach live launches too; handing the admin role to another account, which also needs that account to accept; and setting the fees, raise target, graduation fee, the creator’s share of it, the graduation timeout, the launch fee, the anti-snipe settings and the treasury for launches created afterwards. The contract caps the trade fee at 3 % and the graduation fee at 25 % of the raise. A live launch keeps the fees, graduation terms, treasury, anti-snipe window and creator cap it was created with: no admin change touches them.'
 
 /** Shown above the list of queued admin changes (`QueuedChanges`). */
 export const QUEUED_CHANGES_INTRO =
-	'The launchpad admin has queued these changes. Each waits 24 hours in public before it can take effect; the terms a live launch was created with do not change.'
+	'The launchpad admin has queued these changes. Each waits 24 hours in public and can then be applied at any moment for 14 days. Gas budgets and limits apply to every launch, live ones included; the fees and terms a live launch was created with do not change.'
 
 /** The launch fee and the buy caps, for the terms (M-05, M-09). */
 export const LAUNCH_FEE_AND_CAPS =
-	'Every launch pays the launch fee shown on the launch screen, on top of any first buy. It goes to the protocol treasury, and a gas voucher never pays it. For the first blocks after a launch (the anti-snipe window) one buy may take only a capped share of the curve, and the creator’s own wallet may hold only a capped share of the curve until graduation; the launch screen shows the figures, and each launch keeps the ones it was created with.'
+	'Every launch pays the launch fee shown on the launch screen, on top of any first buy, and a gas voucher never pays it. Its first part, up to Vara’s existential deposit (1 VARA), refills the contract’s operating reserve, which pays for creating each token; the rest goes to the protocol treasury. For the first blocks after a launch (the anti-snipe window) each wallet may buy only a capped share of the curve in total; while buys are paused the window’s clock stops, and no launch can be created. The creator’s own wallet may hold only a capped share of the curve until graduation. The caps bind wallets, not people: other wallets of the creator, or of anyone, are not covered. The launch screen shows the figures, and each launch keeps the ones it was created with.'
 
 /** The RivrDEX admin key (audit C-02). */
 export const POOL_RISK =
@@ -44,7 +44,7 @@ export const WVARA_RISK =
  * a failure (service.rs `graduate`), so paying gas every block delays a graduation without failing it.
  */
 export const GRADUATION_DELAY_RISK =
-	'Anyone can hold up a graduation by keeping it busy and paying gas for every block they do so. That only delays it: it does not fail the graduation or start an unwind, and graduation continues once they stop.'
+	'Anyone can hold up a graduation by keeping it, or the RivrDEX pool it deposits into, busy, and paying gas for every block they do so. That delays this launch only: it does not fail the graduation, other launches go on, and graduation continues once they stop. If a sold-out launch has not reached the RivrDEX pool 7 days after it sold out, anyone can unwind it, and holders redeem pro-rata, without a fee, all the VARA it raised.'
 
 /**
  * A RivrDEX pair that keeps a deposit (audit H-02; owners' decision 17): the launch becomes `Stuck`,
@@ -52,7 +52,7 @@ export const GRADUATION_DELAY_RISK =
  * RivrDEX returned it by then; otherwise it is written off and the exit opens with the escrow left.
  */
 export const STUCK_POOL_RISK =
-	'If a RivrDEX pool takes a launch’s VARA without issuing LP tokens, the launch is marked stuck. Once its graduation timeout has passed, anyone can unwind it, and holders redeem pro-rata, without a fee, from the VARA the contract still holds. The VARA the pool kept is not recovered unless RivrDEX returns it before the unwind.'
+	'If a RivrDEX pool takes a launch’s VARA without issuing LP tokens, the launch is marked stuck. Tokenator’s keeper does not unwind a stuck launch: the team asks RivrDEX to return the VARA first. Once its stuck timeout has passed (7 days with the default settings), anyone can unwind it, and holders then redeem pro-rata, without a fee, only the VARA the contract still holds: with the default terms about a sixth of the raise. The contract records the VARA the pool kept; if RivrDEX returns it later, anyone can book it back to that launch, and every holder, including those who already redeemed, can claim a pro-rata share of it.'
 
 /**
  * No way out for VARA except the launch flows (audit P2A-06, P2C-17; owners' decision 18): the
@@ -67,7 +67,7 @@ export const NO_WITHDRAWAL =
  * `claim_payout` / `claim_creator_fees` refuse it until it reaches the deposit (BelowExistentialDeposit).
  */
 export const SMALL_AMOUNTS =
-	'A payout smaller than Vara’s existential deposit cannot be sent to an account. The contract keeps it for that account and launch, and the account can claim it once such amounts add up to the deposit; a smaller remainder stays in the contract. Amounts are rounded to the smallest unit (planck), and what rounding leaves after every holder has exited stays in the contract.'
+	'A payout smaller than Vara’s existential deposit cannot be sent to an account. A sell that would pay less than the deposit is refused unless it sells the whole balance; such a payout, and any other below the deposit, is kept for that account, which can claim what is kept for it, across all launches at once, once it adds up to the deposit; a smaller remainder stays in the contract. Amounts are rounded to the smallest unit (planck), and what rounding leaves after every holder has exited stays in the contract.'
 
 /**
  * Allowances on a curve token (audit P3-13). The transfer lock makes an approval given before
@@ -107,4 +107,21 @@ export const sponsoredLaunchText =
 
 /** A graduation whose LP burn was deferred because RivrDEX had paused the pair's LP token (audit P3-04). */
 export const LP_BURN_DEFERRED =
-	'The LP burn is pending. RivrDEX had paused this pool’s LP token when the launch graduated, so graduation finished without the burn and the LP tokens are still held by the launchpad contract. Anyone can finish the burn once RivrDEX resumes the LP token: Tokenator’s keeper tries every hour, and the button below does it from your wallet for the cost of gas.'
+	'The LP burn is pending. The LP tokens could not be sent to the burn address when the launch graduated (the RivrDEX pool was busy, or its LP token paused), so graduation finished without the burn and the LP tokens are still held by the launchpad contract, which can only send them to the burn address. Anyone can finish the burn: Tokenator’s keeper tries every hour, and the button below does it from your wallet for the cost of gas.'
+
+/**
+ * What unwinding a stuck launch does, at the button that does it (audit re-check RCF-01): the
+ * pool the RivrDEX pair kept is written off for now, and holders redeem only what the launch
+ * still holds. `escrow` and `pool_vara` are the launch's own fields.
+ */
+export function stuckUnwindText(launch: { escrow: bigint | number | string; pool_vara: bigint | number | string }): string {
+	const left = BigInt(launch.escrow)
+	const kept = BigInt(launch.pool_vara)
+	const total = left + kept
+	const share = total > BigInt(0) ? formatBps(Number((left * BigInt(10_000)) / total)) : '0 %'
+	return `Unwinding writes off the ${varaAmount(kept)} VARA the RivrDEX pool kept, for now: holders then redeem pro-rata only the ${varaAmount(left)} VARA this launch still holds, about ${share} of what reached the contract. If RivrDEX returns the kept VARA later, anyone can book it back to this launch, and every holder, including those who already redeemed, can claim a share of it.`
+}
+
+/** The banner of a stuck launch (re-check RCF-01). */
+export const STUCK_BANNER =
+	'Graduation is stuck: the RivrDEX pair kept the pool VARA without creating the pool. Trading is closed. Tokenator’s keeper does not unwind a stuck launch; the team asks RivrDEX to return the VARA. Once the stuck timeout has passed, anyone can unwind it from the trade panel: read what that writes off before you do.'

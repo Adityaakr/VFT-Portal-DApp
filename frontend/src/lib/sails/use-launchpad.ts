@@ -238,6 +238,17 @@ export const useQueuedChanges = () => {
 	})
 }
 
+/** An admin handover applied and waiting for the nominee to accept (`PendingAdmin()`), re-check RCF-09. */
+export const usePendingAdmin = () => {
+	const { program, isReady } = useLaunchpadProgram()
+	return useQuery({
+		queryKey: ['launchpad-pending-admin'],
+		enabled: isReady,
+		refetchInterval: 60_000,
+		queryFn: async () => (await program!.launchpad.pendingAdmin().withAddress(ZERO_ADDRESS).call()) ?? null,
+	})
+}
+
 export const useLaunchpad = () => {
 	const { api, program, isReady } = useLaunchpadProgram()
 	const { walletAccount: account } = useAuth()

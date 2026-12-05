@@ -78,7 +78,7 @@ const CURVE_QA = [
 				<p>
 					A Curve Launch puts your token on a bonding curve instead of asking you
 					for liquidity up front. Anyone can buy and sell against the curve, and
-					each buy moves the price up a little. Trades settle in an open-source
+					each buy moves the price up a little. Trades settle in the launchpad
 					smart contract.
 				</p>
 				<p>{ADMIN_POWERS}</p>

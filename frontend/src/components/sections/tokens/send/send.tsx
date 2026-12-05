@@ -13,6 +13,7 @@ import { CURVE_ENABLED } from '@/lib/consts'
 import { isTransferLocked } from '@/lib/curve'
 import { cleanText } from '@/lib/sanitize'
 import { useLaunchInfo } from '@/lib/sails/use-launchpad'
+import { lockedSendText } from '@/lib/curve/send-text'
 import { SendAdmin } from './send-admin'
 import { SendUser } from './send-user'
 
@@ -65,8 +66,7 @@ export const SendCoin = ({ token }: Props) => {
 					) : transferLocked ? (
 						<div className="font-poppins flex flex-col items-center gap-4 text-center">
 							<p className="text-[14px] text-[#FDFDFD]/80">
-								This token is still on its bonding curve, so it cannot be sent between wallets yet. Sending opens
-								when it graduates to RivrDEX. Until then you can sell it back on the curve.
+								{lockedSendText(launch?.state)}
 							</p>
 							<Link href={`/tokens/${token.id}`} className="btn btn--primary px-5 py-2.5 md:py-2.5 md:text-[13px]">
 								Open token page

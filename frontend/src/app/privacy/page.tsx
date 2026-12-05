@@ -14,6 +14,8 @@ const SECTIONS: [string, string[]][] = [
 		'What we collect',
 		[
 			'This site loads no analytics, advertising or tag-manager scripts.',
+			'When this site uses Cloudflare Turnstile (the human check on the launch screen and for image uploads), its script loads from challenges.cloudflare.com, and Cloudflare sees your IP address and browser details under its own privacy policy.',
+			'Token images are loaded from an IPFS gateway (Pinata), which sees your IP address and the images you view.',
 			'When you request a gas-sponsored launch, our voucher service stores your wallet address and the time of the request to enforce one launch per wallet per day.',
 			'Images you upload are pinned to IPFS through our proxy, which logs the request IP, file name, type and size so abuse reports can be traced.',
 		],

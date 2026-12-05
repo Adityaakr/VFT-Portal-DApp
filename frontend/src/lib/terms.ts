@@ -5,6 +5,10 @@
  * text changes the hash; bump the version with it. v3 (2026-12-04): the admin timelock and fee
  * caps (H-03, M-06), the launch fee and buy caps (M-05, M-09), allowances (P3-13), and graduation
  * delay, stuck pools, no withdrawal and small amounts (H-01, H-02, P2A-01/06/09/10/12, P2C-17).
+ * v4 (2026-12-05, re-check of 2026-12-04): the statements of RCF-01 and RCF-09 rewritten for the
+ * owners' decisions OD-1, OD-3, OD-4, OD-9, OD-10 and OD-12 (stuck pools, the listing deadline,
+ * per-wallet buy caps, small sells, the reserve, the timelock); "open source" removed until the
+ * source is published (it lives in a fork no page links to).
  */
 import {
 	ADMIN_POWERS,
@@ -21,13 +25,13 @@ import {
 } from './curve/disclosures'
 import { formatBps } from './curve/terms'
 
-export const TERMS_VERSION = 'tokenator-curve-terms-v3'
+export const TERMS_VERSION = 'tokenator-curve-terms-v4'
 
 export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] = [
 	[
 		'What Tokenator is',
 		[
-			'Tokenator is an interface to smart contracts on Vara Network. It lets you create tokens and trade them on a bonding curve. The contracts are open source and anyone can call them without this website.',
+			'Tokenator is an interface to smart contracts on Vara Network. It lets you create tokens and trade them on a bonding curve. Anyone can call the contracts without this website.',
 			`Trades settle in the Curve Launch contract. ${ADMIN_POWERS}`,
 			NO_WITHDRAWAL,
 		],
@@ -41,7 +45,7 @@ export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] =
 			`When the curve sells out, anyone can trigger graduation. The contract keeps a graduation fee out of the pool: with the default settings ${graduationFeeText(DEFAULT_SPLIT)}. It adds the rest of the VARA the curve raised (about ${formatBps(DEFAULT_SPLIT.poolBps)} of the raise) and the reserved tokens to a RivrDEX pool at the curve’s final price, sends the LP tokens to a burn address and gives up every mint, burn and admin role on the token. Each launch keeps the fee terms it was created with; its token page shows them.`,
 			POOL_RISK,
 			WVARA_RISK,
-			'If graduation keeps failing before any liquidity reaches the pool, anyone can unwind it once the launch’s graduation timeout has passed, and holders can then redeem their tokens for the VARA the curve holds. Buying stays closed after an unwind.',
+			'If graduation keeps failing before any liquidity reaches the pool, anyone can unwind it once the launch’s graduation timeout has passed, and holders can then redeem their tokens for the VARA the curve holds. Buying stays closed after an unwind. Redemption is pro-rata per token, not per VARA paid: those who bought early redeem more than they paid per token, those who bought late less.',
 			STUCK_POOL_RISK,
 			GRADUATION_DELAY_RISK,
 		],
