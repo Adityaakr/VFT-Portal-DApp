@@ -30,8 +30,12 @@ is Classic only.
   browser flows and the indexer. The Docker images were not built.
 - **One external audit, of the code before its fixes.** An external audit reviewed commit
   `d00963e` on 2026-12-03. `docs/audit-2026-12-03-fixes.md` lists every finding, its fix, the
-  owners' decision of 2026-12-04 where there was one, and the test for it; the fixes themselves
-  have not been re-audited. `docs/OPERATIONS.md` covers keys, the admin timelock and monitoring.
+  owners' decision of 2026-12-04 where there was one, and the test for it. A re-check of the fix
+  branch (2026-12-04) found that 16 of the 32 Critical, High and Medium findings are fixed, 13
+  partly fixed, 2 accepted and 1 (C-02, RivrDEX's key) not fixed, and reported new findings
+  (RCA-01 to RCG-05, one Critical). The fixes for those are in progress; the record's section
+  "Re-check of 2026-12-04" gives the status of each, and none is fixed until it passes the gate.
+  `docs/OPERATIONS.md` covers keys, the admin timelock and monitoring.
   `docs/audit/audit-2026-12.md` is an earlier internal AI-assisted review.
 - **Never use real keys.** Local testing needs only the node's built-in dev accounts
   (`//Alice`, `//Bob`, `//Charlie`). Do not put a mainnet seed in any file or command here.
@@ -100,7 +104,7 @@ Invariants that must always hold:
 # with --manifest-path, or the wasm link fails with undefined gr_* symbols.
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
-cargo test --release                    # expect 116 tests, 0 failed
+cargo test --release                    # expect 121 tests, 0 failed
 # Same suite against the code that runs on Vara mainnet (RivrDEX factory and pair, wVARA).
 # Read-only fetch, no key: writes tests-wasm/mainnet_*.wasm after checking the code ids.
 pnpm -C ../../devnet install && pnpm -C ../../devnet fetch:mainnet-wasm
@@ -109,10 +113,10 @@ cargo clippy --release --all-targets    # expect no warnings
 ./scripts/wasm-hashes.sh --check        # needs binaryen 132, python3, rsync; builds in /tmp/tokenator-wasm-build;
                                         # the wasm lands in target/deploy/ and matches wasm-hashes.txt
 
-cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 101 pass
-cd ../indexer && npm ci && npm test                                      # 95 pass
-cd ../pinata-proxy && npm ci && npm run build && npm test                # 64 pass
-cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 163 pass
+cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 109 pass
+cd ../indexer && npm ci && npm test                                      # 99 pass
+cd ../pinata-proxy && npm ci && npm run build && npm test                # 74 pass
+cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 198 pass
 ```
 
 In `frontend`, `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
@@ -225,19 +229,23 @@ harder:
   events from programs other than the configured ones, query cost limits.
 - **The frontend**: token names, symbols, links and images are attacker-controlled input.
 
-Risks already known and accepted (do not report them as new; the owners' decisions of
-2026-12-04 are in `docs/audit-2026-12-03-fixes.md` section 4): a day's launch quota can be used up
-by many wallets that pay the launch fee; curve tokens cannot be sent between wallets before
-graduation; RivrDEX's admin key can call `migrate_all_liquidity`, recover a paused pair or
-re-point the factory (an ask for a timelocked multisig is in `docs/rivrdex-asks.md`); a RivrDEX
-pair can be left Busy by a third party (reported to RivrDEX; the launch unwinds); someone paying
-gas every block can delay a graduation for as long as they pay (it no longer fails or unwinds
-it); in `Stuck`, the wVARA the pair kept is written off; payouts below the existential deposit
-stay parked until they add up to it; the contract has no withdrawal path, so the reserve and
-planck rounding stay in it; whoever drives UnlockTransfers can trade first on the DEX;
-sandwiching is bounded by the buyer's slippage; approved spenders can push tokens into the
-launchpad while locked; with gas sponsorship on, the operator pays the gas of what passes
-Turnstile.
+Known risks and their status. Findings about them are welcome, especially where the status is
+wrong; each row's status is the record's (`docs/audit-2026-12-03-fixes.md`, sections 1, 2 and
+"Re-check of 2026-12-04"), in its vocabulary.
+
+| Risk | Status | Where |
+|---|---|---|
+| A day's launch quota can be used up by many wallets that pay the launch fee | Accepted (owners, 2026-12-04) | record §4 |
+| Curve tokens cannot be sent between wallets before graduation | Accepted (design) | record §4 |
+| RivrDEX's admin key can migrate a pool, recover a paused pair or re-point the factory | Not fixed (third party): no mainnet launch with real funds until RivrDEX's admin is a timelocked multisig (OD-5 (i)) | C-02, RCA-08; `docs/rivrdex-asks.md` |
+| A third party keeps a RivrDEX pair busy with dust: the funded graduation step fails, and the launch can be unwound (not only delayed) | Not fixed | RCA-01, RCA-05 |
+| Someone paying gas every block delays every launch's wVARA step, not one graduation | Not fixed | H-01, RCA-02, RCA-03, RCD-04 |
+| In `Stuck`, the wVARA the pair kept is written off at the first unwind | Not fixed (OD-4 (b): own timeout, no keeper unwind, `Reclaim`) | H-02, RCA-04, RCF-01 |
+| Payouts below the existential deposit are parked per (token, account), without bound | Not fixed (Critical) | P2A-12, RCB-02 |
+| The contract has no withdrawal path: the reserve and planck rounding stay in it | Accepted (owners, 2026-12-04) | P2A-06, P2C-17 |
+| Whoever drives UnlockTransfers can trade first on the DEX; sandwiching is bounded by the buyer's slippage | Accepted (owners, 2026-12-04) | record §4 |
+| Approved spenders can push tokens into the launchpad while transfers are locked | Accepted; `Reconcile` reads that balance | RCC-13 |
+| With gas sponsorship on, a voucher pays any launchpad call and the operator pays the gas of what passes Turnstile | Not fixed (OD-11) | M-20, RCD-08 |
 
 ## Rules for changing this repo
 
@@ -255,7 +263,10 @@ Turnstile.
   `AccessControl` and no `Test` service; use `Harness::set_wvara_paused` and
   `Harness::force_wvara_balance`.
 - Never panic after an `await` in the launchpad: state changes before the await are kept and a
-  trap leaves locks set. Return an error instead; `on_trap` hooks only release locks.
+  trap leaves locks set. Return an error instead; `on_trap` hooks only release locks. The code
+  does not follow this everywhere yet: `wire.rs` panics with `ReplyDepositFailed` and
+  `ReplyWaitFailed` after a send that can follow awaits, and `.expect("event")` is reachable
+  after awaits (re-check RCA-06, RCB-08; the fix is in progress). Do not add new cases.
 - Keep the launchpad address in environment variables, never in code. Never commit seeds,
   `deployed*.json`, `.env` files or wasm.
 - Do not deploy, push to `main` or `staging`, or touch production services without the owners
