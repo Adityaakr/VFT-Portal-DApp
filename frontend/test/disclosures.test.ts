@@ -133,7 +133,7 @@ describe('Owner decisions 17 and 18: graduation delay, stuck pools, no withdrawa
 		expect(SMALL_AMOUNTS).toMatch(/rounded to the smallest unit \(planck\)/)
 		// claim_payout refuses any amount below the deposit, whatever the caller holds.
 		expect(CONTRACT_ERRORS.BelowExistentialDeposit).not.toMatch(/once your account holds VARA/)
-		expect(CONTRACT_ERRORS.BelowExistentialDeposit).toMatch(/claimed once your pending amounts for this token reach 1 VARA/)
+		expect(CONTRACT_ERRORS.BelowExistentialDeposit).toMatch(/claimed once your pending amounts for this token reach the deposit/)
 	})
 
 	it('all four are in the terms, under v3, and the stuck-pool risk is in the graduation FAQ', () => {

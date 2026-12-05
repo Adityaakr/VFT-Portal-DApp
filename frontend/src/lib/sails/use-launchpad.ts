@@ -557,3 +557,9 @@ export const usePendingPayout = (token: HexString | undefined, who: HexString | 
 		queryFn: async () => BigInt(await program!.launchpad.pendingPayout(token!, who!).withAddress(ZERO_ADDRESS).call()),
 	})
 }
+
+/** The chain's existential deposit, the least `ClaimPayout` and `ClaimCreatorFees` will send (not a hard-coded 1 VARA). */
+export const useExistentialDeposit = (): bigint | undefined => {
+	const { api, isApiReady } = useApi()
+	return isApiReady && api ? api.existentialDeposit.toBigInt() : undefined
+}

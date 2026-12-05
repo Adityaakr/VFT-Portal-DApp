@@ -22,8 +22,10 @@ import type { Launch } from '@/lib/sails/launchpad'
 import { QueuedChangesNotice } from './queued-changes'
 import { ADMIN_POWERS, ALLOWANCE_RISK, POOL_RISK, WVARA_RISK } from '@/lib/curve/disclosures'
 import { formatBps, launchRaiseSplit } from '@/lib/curve/terms'
+import { claimButtonText, claimable } from '@/lib/curve/claims'
 import {
 	describeError,
+	useExistentialDeposit,
 	useLaunchInfo,
 	useLaunchpad,
 	usePendingPayout,
@@ -52,7 +54,6 @@ export type CurveTokenMeta = {
 }
 
 type Market = NonNullable<ReturnType<typeof useTokenMarket>['data']>
-const ONE_VARA = BigInt(10) ** BigInt(12)
 const ZERO = BigInt(0)
 
 // ---------------------------------------------------------------- header
@@ -577,6 +578,7 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 	const me = walletAccount?.decodedAddress as HexString | undefined
 	const { data: pending } = usePendingPayout(token, me)
 	const { claimCreatorFees, claimPayout } = useLaunchpad()
+	const ed = useExistentialDeposit()
 	const alert = useAlert()
 	const [busy, setBusy] = useState(false)
 	const isCreator = !!me && me === launch.creator
@@ -600,8 +602,13 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 			<span className="text-[#FDFDFD]/75">
 				{label}: <span className="text-primary font-semibold">{formatVara(amount)} VARA</span>
 			</span>
-			<button type="button" disabled={busy || amount < ONE_VARA} onClick={onClick} className="btn btn--primary px-4 py-2 md:py-2 md:text-[12px] disabled:bg-[#D0D3D9]">
-				{amount < ONE_VARA ? 'At 1 VARA' : 'Claim'}
+			<button
+				type="button"
+				disabled={busy || ed === undefined || !claimable(amount, ed)}
+				onClick={onClick}
+				className="btn btn--primary px-4 py-2 md:py-2 md:text-[12px] disabled:bg-[#D0D3D9]"
+			>
+				{ed === undefined ? 'Claim' : claimButtonText(amount, ed, (v) => formatVara(v))}
 			</button>
 		</div>
 	)
