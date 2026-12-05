@@ -364,7 +364,9 @@ fn curve_params_for(config: &Config) -> (curve::CurveParams, u128, U256) {
 
 // Launch metadata rules (look-alike keys, reserved names, link and description checks) live in
 // `tokenator-names`, shared with the Classic factory (audit 2026-12-03, M-07).
-use tokenator_names::{check_link, description_ok, is_reserved, name_key, name_ok, symbol_key, symbol_ok};
+use tokenator_names::{
+    check_external_links, description_ok, name_key, name_ok, name_reserved, symbol_key, symbol_ok, symbol_reserved,
+};
 
 fn fail_reason(err: &CallError) -> String {
     String::from(err.describe())
@@ -732,13 +734,17 @@ impl<'a> LaunchpadService<'a> {
             }
             let name_key = name_key(&meta.name);
             let symbol_key = symbol_key(&meta.symbol);
-            if is_reserved(&name_key) || is_reserved(&symbol_key) {
+            if name_reserved(&meta.name) || symbol_reserved(&meta.symbol) {
                 panic!("ReservedName")
             }
-            let links = [&meta.website, &meta.telegram, &meta.twitter, &meta.discord, &meta.tokenomics];
-            if let Err(reason) = check_link(&meta.image, true)
-                .and_then(|()| links.iter().flat_map(|l| l.as_deref()).try_for_each(|l| check_link(l, false)))
-            {
+            if let Err(reason) = check_external_links(
+                &meta.image,
+                meta.website.as_deref(),
+                meta.telegram.as_deref(),
+                meta.twitter.as_deref(),
+                meta.discord.as_deref(),
+                meta.tokenomics.as_deref(),
+            ) {
                 panic!("{reason}")
             }
             if !description_ok(&meta.description) {
@@ -1660,7 +1666,7 @@ impl<'a> LaunchpadService<'a> {
     #[export]
     pub fn symbol_taken(&self, symbol: String) -> bool {
         let key = symbol_key(&symbol);
-        self.with_state(|st| st.symbols.contains(&key)) || is_reserved(&key)
+        self.with_state(|st| st.symbols.contains(&key)) || symbol_reserved(&symbol)
     }
 
     // ------------------------------------------------------------------ admin
