@@ -59,6 +59,7 @@ const CONFIG = {
   min_trade_vara: 10n ** 11n, min_free_balance: 10n ** 14n, graduation_timeout_blocks: 14400, launch_cooldown_blocks: 600,
   graduation_creator_share_bps: 5000, max_launches_per_day: 100, launch_fee_vara: 10n ** 12n, snipe_window_blocks: 20,
   snipe_max_buy_bps: 100, creator_max_bps: 1000, gas: GAS,
+  graduation: { listing_deadline_blocks: 201_600, stuck_timeout_blocks: 201_600, pair_settle_blocks: 313 },
 }
 // Every AdminChange variant, as the program encodes it, and the JSON the index stores for it.
 const U128_BIG = 2n ** 127n + 3n
@@ -72,6 +73,8 @@ const CHANGES = [
   ['LaunchFee', { LaunchFee: 0n }, '"0"'],
   ['AntiSnipe', { AntiSnipe: { snipe_window_blocks: 40, snipe_max_buy_bps: 50, creator_max_bps: 500 } }, '{"snipe_window_blocks":40,"snipe_max_buy_bps":50,"creator_max_bps":500}'],
   ['Admin', { Admin: B }, `"${B}"`],
+  // Re-check of 2026-12-04 (S2; OD-3, OD-4): the graduation terms of new launches.
+  ['Graduation', { Graduation: { listing_deadline_blocks: 201_600, stuck_timeout_blocks: 201_601, pair_settle_blocks: 313 } }, '{"listing_deadline_blocks":201600,"stuck_timeout_blocks":201601,"pair_settle_blocks":313}'],
 ]
 
 // ---------------------------------------------------------------- in-memory Store
@@ -157,13 +160,14 @@ test('parser: ChangeQueued decodes every AdminChange variant into stable JSON; i
 })
 
 test('parser: ConfigUpdated with every setter name decodes without a token; the config is plain JSON', () => {
-  for (const setter of ['RaiseTarget', 'Treasury', 'Gas', 'Fees', 'Limits', 'LaunchPolicy', 'LaunchFee', 'AntiSnipe']) {
+  for (const setter of ['RaiseTarget', 'Treasury', 'Gas', 'Fees', 'Limits', 'LaunchPolicy', 'LaunchFee', 'AntiSnipe', 'Graduation']) {
     const e = parser.getEvent(lpEvent('ConfigUpdated', { setter, config: CONFIG }))
     assert.equal(e.type, 'ConfigUpdated')
     assert.equal(e.setter, setter)
     assert.equal(e.config.total_supply, (10n ** 27n).toString())
     assert.equal(e.config.fee_bps, 100)
     assert.equal(e.config.gas.gas_for_create_pair, (2n ** 63n).toString())
+    assert.equal(e.config.graduation.listing_deadline_blocks, 201_600)
     assert.equal(e.config.addrs.treasury, '0x' + '0c'.repeat(32))
   }
 })

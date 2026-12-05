@@ -27,9 +27,9 @@ export enum LaunchpadEventType {
   GraduationStep = "GraduationStep",
   GraduationFailed = "GraduationFailed",
   /**
-   * Re-check 2026-12-04, RCA-11 (stream S2 adds them to the program and the IDL; until the
-   * IDL names them they are never decoded): a graduation step was answered `Retry` (nothing
-   * left the launchpad), and the launch's state changed without another event saying so.
+   * Re-check 2026-12-04, RCA-11 (stream S2's events, in the IDL since the S1+S2 interface
+   * batch): a graduation step was answered `Retry` (nothing left the launchpad), and the
+   * launch's state changed without another event saying so.
    */
   GraduationRetry = "GraduationRetry",
   GraduationStateChanged = "GraduationStateChanged",
@@ -531,7 +531,7 @@ export class LaunchpadEventsParser {
         return {
           type: LaunchpadEventType.GraduationStateChanged,
           token,
-          // The plan names the field `state`; `to` is read too, in case the IDL batch names it so.
+          // S2's event is `{ token, state }`; it names no step (the handler keeps the last one).
           state: variant(e.state ?? e.to),
           step: e.step == null ? null : variant(e.step),
         };

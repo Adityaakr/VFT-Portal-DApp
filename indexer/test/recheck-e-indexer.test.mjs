@@ -256,25 +256,14 @@ test('P4B-07 fixed: batch bookkeeping is linear in the number of touched rows', 
   assert.ok(b / a < 7)
 })
 
-test('RCA-11: GraduationRetry and GraduationStateChanged are applied to the launch (IDL with the two events added)', async () => {
+test('RCA-11: GraduationRetry and GraduationStateChanged are applied to the launch (the launchpad IDL of S1+S2)', async () => {
   const { readFileSync } = await import('node:fs')
   const { LaunchpadEventsParser } = await lib('types/launchpad.events.js')
   const { CurveStatus } = await lib('model/index.js')
-  // Stream S2 adds the events to the program; until its IDL lands they are added here to the
-  // indexer's copy, with the shape the plan names (GraduationRetry { token, step },
-  // GraduationStateChanged { token, state: LaunchState, step: Option<GradStep> }).
-  const idl = readFileSync('assets/launchpad.idl', 'utf8').replace(/  events \{\n/, `  events {
-    GraduationRetry: struct {
-      token: actor_id,
-      step: GradStep,
-    };
-    GraduationStateChanged: struct {
-      token: actor_id,
-      state: LaunchState,
-      step: opt GradStep,
-    };
-`)
-  assert.ok(idl.includes('GraduationRetry'))
+  // The indexer's own copy of the IDL, from the S1+S2 interface batch: GraduationRetry { token,
+  // step } and GraduationStateChanged { token, state } (no step: the handler keeps the last one).
+  const idl = readFileSync('assets/launchpad.idl', 'utf8')
+  assert.ok(idl.includes('GraduationRetry') && idl.includes('GraduationStateChanged'))
   const parser = new LaunchpadEventsParser()
   await parser.init(idl)
   const sails = parser.sails
@@ -282,9 +271,9 @@ test('RCA-11: GraduationRetry and GraduationStateChanged are applied to the laun
   const launched = ev('Launched', { token: TOKEN, creator: CREATOR, name: 'Ret', symbol: 'RET', decimals: 12, description: 'd', image: 'ipfs://' + 'a'.repeat(46), v0: 1, t0: 1, curve_supply: 800, pool_tokens: 200, raise_target_vara: 1000, launch_fee_vara: 0, snipe_window_blocks: 0, snipe_max_buy_bps: 0, creator_max_bps: 0 })
   const failed = ev('GraduationFailed', { token: TOKEN, step: 'AddLiquidity', reason: 'pair busy', retryable: true })
   const retry = ev('GraduationRetry', { token: TOKEN, step: 'AddLiquidity' })
-  const toReady = ev('GraduationStateChanged', { token: TOKEN, state: 'Ready', step: null })
-  const toGraduating = ev('GraduationStateChanged', { token: TOKEN, state: 'Graduating', step: 'AddLiquidity' })
-  const toStuck = ev('GraduationStateChanged', { token: TOKEN, state: 'Stuck', step: 'AddLiquidity' })
+  const toReady = ev('GraduationStateChanged', { token: TOKEN, state: 'Ready' })
+  const toGraduating = ev('GraduationStateChanged', { token: TOKEN, state: 'Graduating' })
+  const toStuck = ev('GraduationStateChanged', { token: TOKEN, state: 'Stuck' })
   assert.deepEqual(parser.getEvent(retry), { type: 'GraduationRetry', token: TOKEN, step: 'AddLiquidity' })
   assert.deepEqual(parser.getEvent(toReady), { type: 'GraduationStateChanged', token: TOKEN, state: 'Ready', step: null })
 
