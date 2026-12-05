@@ -145,7 +145,7 @@ function HeaderBar({
 							<Chip key={name} href={h} title={h}>
 								<Sprite name={name === 'website' ? 'web' : name} color="#B4FF69" className="size-3.5" />
 								{/* Every link spells out where it goes, not just the platform icon (P4C-05). */}
-								<span className="max-w-[180px] truncate">{linkLabel(h)}</span>
+								<span className="whitespace-nowrap">{linkLabel(h)}</span>
 							</Chip>
 						))}
 					</div>

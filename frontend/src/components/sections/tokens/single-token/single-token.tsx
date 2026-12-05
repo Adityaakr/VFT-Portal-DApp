@@ -113,7 +113,7 @@ function SocialLink({ platform, href }: { platform: string; href: string }) {
 	return (
 		<Link href={href} target="_blank" rel="noreferrer" title={href} className="flex min-w-0 items-center gap-1.5">
 			<Sprite name={platform} color="#B4FF69" className="size-5 shrink-0" />
-			<span className="max-w-[180px] truncate text-[#FDFDFD]/80">{linkLabel(href)}</span>
+			<span className="whitespace-nowrap text-[#FDFDFD]/80">{linkLabel(href)}</span>
 		</Link>
 	)
 }
@@ -241,12 +241,13 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 							{tokenomicsHref && (
 								<Link
 									href={tokenomicsHref}
+									title={tokenomicsHref}
 									target="_blank"
 									rel="noreferrer"
 									className="flex h-7 items-center gap-1.5 rounded-md border border-[#2E3B55] bg-[#0F1B34] px-2 text-[#FDFDFD]/80 transition hover:border-[#B4FF69]/60"
 								>
 									<Sprite name="tokenomics" color="#B4FF69" className="size-3" /> Tokenomics ·{' '}
-									<span className="max-w-[160px] truncate">{linkLabel(tokenomicsHref, 28)}</span>
+									<span className="whitespace-nowrap">{linkLabel(tokenomicsHref, 28)}</span>
 								</Link>
 							)}
 							{websiteHref && <SocialLink platform="web" href={websiteHref} />}
