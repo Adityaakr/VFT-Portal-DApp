@@ -12,14 +12,24 @@
 //! locked, a transfer must have an admin (the launchpad) as sender or recipient, so the token can
 //! only move between a holder and the launchpad. Nobody can seed a DEX pool before the launchpad
 //! lists the token; the launchpad calls `UnlockTransfers` once its liquidity is in.
+//!
+//! Re-check of 2026-12-04 (stream S3): the token has no `Kill` (RCC-08: a killed token kept its
+//! name reserved in the Classic factory and returned its deposit, so a name could be held for
+//! gas only); the metadata setters apply the creation rules of `tokenator-names` (RCC-09); and
+//! each role is held by at most `MAX_ROLE_HOLDERS` accounts (RCE-07: the indexer stores the
+//! admins of every token).
 #![no_std]
 
 use sails_rs::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    gstd::{exec, msg},
+    gstd::msg,
     prelude::*,
 };
+use tokenator_names::{check_external_links, check_link_as, description_ok, LinkKind};
+
+/// Most accounts that may hold one role at once (RCE-07).
+pub const MAX_ROLE_HOLDERS: usize = 16;
 
 #[derive(Clone, Debug, Encode, Decode, TypeInfo)]
 pub struct ExternalLinks {
@@ -48,6 +58,8 @@ pub struct Init {
 pub enum Event {
     Minted { to: ActorId, value: U256 },
     Burned { from: ActorId, value: U256 },
+    /// Never emitted: this token has no `Kill` (RCC-08). Kept so the events after it keep their
+    /// index, which the indexer decodes by.
     Killed { inheritor: ActorId },
     TransferredToUsers { from: ActorId, to: Vec<ActorId>, value: U256 },
     DescriptionChanged { new_description: String },
@@ -207,6 +219,9 @@ impl<'a> VftService<'a> {
                 Role::Minter => &mut st.minters,
                 Role::Burner => &mut st.burners,
             };
+            if granted && set.len() >= MAX_ROLE_HOLDERS && !set.contains(&account) {
+                panic!("TooManyRoleHolders")
+            }
             if granted { set.insert(account) } else { set.remove(&account) }
         };
         if changed {
@@ -316,35 +331,48 @@ impl<'a> VftService<'a> {
         mutated
     }
 
+    /// Admin: replaces the description. Same rules as at creation (`tokenator-names`, RCC-09).
     #[export]
     pub fn change_description(&mut self, new_description: String) {
         self.ensure_is_admin();
+        if !description_ok(&new_description) {
+            panic!("BadDescription")
+        }
         self.state.borrow_mut().description = new_description.clone();
         self.emit_event(Event::DescriptionChanged { new_description })
             .expect("event");
     }
 
+    /// Admin: replaces the image link. Same rules as at creation (RCC-09).
     #[export]
     pub fn change_image_link(&mut self, new_image_link: String) {
         self.ensure_is_admin();
+        if let Err(reason) = check_link_as(&new_image_link, LinkKind::Image) {
+            panic!("{reason}")
+        }
         self.state.borrow_mut().external_links.image = new_image_link.clone();
         self.emit_event(Event::ImageLinkChanged { new_image_link })
             .expect("event");
     }
 
+    /// Admin: replaces every link. Same rules as at creation (RCC-09).
     #[export]
     pub fn change_external_links(&mut self, new_external_links: ExternalLinks) {
         self.ensure_is_admin();
+        let l = &new_external_links;
+        if let Err(reason) = check_external_links(
+            &l.image,
+            l.website.as_deref(),
+            l.telegram.as_deref(),
+            l.twitter.as_deref(),
+            l.discord.as_deref(),
+            l.tokenomics.as_deref(),
+        ) {
+            panic!("{reason}")
+        }
         self.state.borrow_mut().external_links = new_external_links.clone();
         self.emit_event(Event::ExternalLinksChanged { new_external_links })
             .expect("event");
-    }
-
-    #[export]
-    pub fn kill(&mut self, inheritor: ActorId) {
-        self.ensure_is_admin();
-        self.emit_event(Event::Killed { inheritor }).expect("event");
-        exec::exit(inheritor)
     }
 
     #[export]

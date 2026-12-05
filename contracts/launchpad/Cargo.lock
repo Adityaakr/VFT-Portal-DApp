@@ -5988,6 +5988,7 @@ dependencies = [
  "parity-scale-codec",
  "sails-rs",
  "scale-info",
+ "tokenator-names",
 ]
 
 [[package]]

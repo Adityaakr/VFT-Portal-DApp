@@ -33,13 +33,15 @@ constructor {
 service Vft {
   Approve : (spender: actor_id, value: u256) -> bool;
   Burn : (from: actor_id, value: u256) -> bool;
+  /// Admin: replaces the description. Same rules as at creation (`tokenator-names`, RCC-09).
   ChangeDescription : (new_description: str) -> null;
+  /// Admin: replaces every link. Same rules as at creation (RCC-09).
   ChangeExternalLinks : (new_external_links: ExternalLinks) -> null;
+  /// Admin: replaces the image link. Same rules as at creation (RCC-09).
   ChangeImageLink : (new_image_link: str) -> null;
   GrantAdminRole : (to: actor_id) -> null;
   GrantBurnerRole : (to: actor_id) -> null;
   GrantMinterRole : (to: actor_id) -> null;
-  Kill : (inheritor: actor_id) -> null;
   Mint : (to: actor_id, value: u256) -> bool;
   RevokeAdminRole : (from: actor_id) -> null;
   RevokeBurnerRole : (from: actor_id) -> null;
@@ -72,6 +74,8 @@ service Vft {
       from: actor_id,
       value: u256,
     };
+    /// Never emitted: this token has no `Kill` (RCC-08). Kept so the events after it keep their
+    /// index, which the indexer decodes by.
     Killed: struct {
       inheritor: actor_id
     };
