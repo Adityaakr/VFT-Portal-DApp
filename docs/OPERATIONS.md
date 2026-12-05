@@ -12,7 +12,7 @@ Nothing here has been done on mainnet yet. Practise every procedure on a local d
 | Key | Holds | Kind | Notes |
 |---|---|---|---|
 | Launchpad admin | Every launchpad admin change: fees, gas, limits, treasury, raise, launch policy, launch fee, anti-snipe terms, admin handover; also `SetPausedBuys` | **2-of-3 multisig** (M-22) | Changes wait 24 h in the timelock (H-03). It never reaches user VARA: no withdraw path exists (P2A-06, P2C-17). |
-| New Classic factory admin | Token code for later tokens, gas, delisting, admins | **2-of-3 multisig**, the only admin (M-12, L1-05) | `UpdateCodeId` takes effect at once. |
+| New Classic factory admin | Gas settings, delisting, admin handover | **2-of-3 multisig**, the only admin (M-12, L1-05) | The token code is fixed by the constructor. Gas and admin changes wait 24 h (`QueueChange`, `ApplyChange`; the nominee then calls `AcceptAdmin`, within 14 days); delisting (`RemoveMeme`) is instant and emits `MemeRemoved` (RCC-14, OD-6). |
 | Live Classic factory admin (`0x729fa6dd…9fd6a3`) | Same powers on the old factory | Hot key today, plus the multisig after §5 | Admins can be added but never removed on this factory. |
 | Treasury | Receives protocol fees and the treasury half of the graduation fee | Multisig or cold account | Frozen per launch at creation. |
 | Keeper (`KEEPER_SEED`) | Pays gas for `Graduate`, `Unwind`, `Reconcile`, `BurnDeferredLp` | Hot key, small balance | No rights: every keeper call is permissionless. |
@@ -117,18 +117,26 @@ the fixed token code (`tokenator_vft` with constructor `New`):
 
 - `TransferToUsers` no longer destroys the sender's share (P3-10);
 - the factory never keeps a creator's VARA (P3-11);
-- names follow the shared look-alike and reserved-name rules (M-07).
+- names follow the shared look-alike and reserved-name rules (M-07);
+- the token has no `Kill`, so the name of a token it lists stays with a live program (RCC-08);
+  its metadata setters apply the launch rules (RCC-09); a role has at most 16 holders (RCE-07).
+  Only old Classic tokens keep `Kill`.
 
 It answers on the live factory's interface (`frontend/src/lib/sails/meme-factory.idl`), so the
-frontend and indexer keep working unchanged. A failed spawn answers with the zero address and
-returns the whole value.
+frontend and indexer keep working unchanged, except that the live factory's instant admin
+methods are gone (RCC-14; `classic-factory/tests/idl_compat.rs` lists them). A failed spawn
+answers with the zero address and returns the whole value. A spawn whose reply comes after
+`SPAWN_REPLY_TIMEOUT_BLOCKS` answers with the zero address and emits `SpawnPending`: its name
+and the creator's value are held until anyone calls `ResolveSpawn(<program>)`, which lists the
+token or refunds the creator (RCC-07). Watch for `SpawnPending` and call it.
 
 Deploying it, on a dev node first:
 
 1. Upload `tokenator_vft.opt.wasm` as code. The launchpad uses the same code id with `NewLocked`.
 2. Deploy `classic_factory.opt.wasm` with `New(config)`, where:
    - `meme_code_id` = that code id;
-   - `factory_admin_account = [<multisig>]`;
+   - `factory_admin_account = [<multisig>]` (or `[<deployer>, <multisig>]`: the multisig then
+     takes over with `AcceptAdmin` within 14 days);
    - `gas_for_program = 15_000_000_000` (check it with a gas estimate on the node);
    - `gas_for_reply_deposit = 10_000_000_000`.
 3. Frontend: set `NEXT_PUBLIC_CONTRACT_ADDRESS=<new factory>`. Indexer: set
