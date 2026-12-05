@@ -322,20 +322,39 @@ test('states the keeper does not know get no message (contract change tolerance)
 	assert.equal(logs.filter((l) => l.includes('"SomethingNew"')).length, 1, 'an unknown state is logged once')
 })
 
-test('WvaraBusy is a wait, not a failure: retried every block, no tip rise, no ALERT (contract 2026-12)', async () => {
+test('the listing deadline (OD-3): before it the keeper graduates, after it it unwinds a launch whose pool is not deposited (S2 interface)', () => {
+	// ready_at 100, listing deadline 2 000 blocks: from block 2 100 the pool may be unwound.
+	const at = (over: Partial<typeof base>) => ({ ...base, listing_deadline_blocks: 2_000, ...over })
+	for (const state of ['Ready', 'Graduating']) {
+		assert.equal(decide(at({ state }), 2_099), 'graduate', `${state} before the deadline`)
+		assert.equal(decide(at({ state }), 2_100), 'unwind', `${state} at the deadline`)
+		// Deposited (or possibly deposited): no longer ours to pull back; the listing goes on.
+		assert.equal(decide(at({ state, step: 'BurnLp', liquidity_added: true }), 9_999), 'graduate')
+		assert.equal(decide(at({ state, step: 'AddLiquidity', pre_add_balances: [1, 2] }), 9_999), 'graduate')
+	}
+	// A retryable failure is unwound at the deadline even before its own timeout has run.
+	const failed = at({ state: 'Failed', step: 'AddLiquidity', failed_since: 2_000, graduation_timeout_blocks: 28_800 })
+	assert.equal(decide(failed, 2_099), 'graduate')
+	assert.equal(decide(failed, 2_100), 'unwind')
+	// An IDL without the field (an older launchpad): no deadline.
+	assert.equal(decide({ ...base, state: 'Graduating' }, 1_000_000), 'graduate')
+})
+
+test('ListingDeadlinePassed is a re-read, not a failure: no backoff, no tip rise, no ALERT (S2 interface)', async () => {
 	const lp = new MockLaunchpad()
-	lp.add(1, { state: 'Ready' })
-	// Seen at gas estimation for 20 blocks (nothing is sent), then once as a panic of a sent message.
-	lp.outcome = (_t, _fn, n) => (n <= 20 ? { estimatePanic: 'WvaraBusy' } : n === 21 ? { panic: 'WvaraBusy' } : { ok: 'WrapVara' })
+	lp.add(1, { state: 'Graduating', step: 'ApproveWvara' })
+	// The keeper read the launch just before its deadline: seen at gas estimation (nothing is
+	// sent), then as a panic of a sent message.
+	lp.outcome = (_t, _fn, n) => (n <= 3 ? { estimatePanic: 'ListingDeadlinePassed' } : n === 4 ? { panic: 'ListingDeadlinePassed' } : { ok: 'AddLiquidity' })
 	const { keeper, alerts, logs } = keeperFor(lp, { fastRetries: 0 })
-	for (let head = 1000; head < 1022; head++) {
-		assert.equal((await keeper.tick(head)).length, 1, `block ${head}: tried again`)
+	for (let head = 1000; head < 1005; head++) {
+		assert.equal((await keeper.tick(head)).length, 1, `block ${head}: read and tried again`)
 		await keeper.idle()
 	}
-	assert.equal(lp.calls.filter((c) => c.sent).length, 2, 'only the two messages that got past the estimate were sent')
+	assert.equal(lp.calls.filter((c) => c.sent).length, 2, 'only the messages that got past the estimate were sent')
 	assert.ok(lp.calls.every((c) => c.options?.tip === 10n), 'the tip never rose')
 	assert.deepEqual(alerts(), [])
-	assert.equal(logs.filter((l) => l.includes('waits: ')).length, 1, 'the wait is logged once')
+	assert.equal(logs.filter((l) => l.includes('the launch moved on')).length, 1, 'the re-read is logged once')
 })
 
 test('a lost lock is a race (no backoff, rising tip); "nothing landed" is simply run again (contract 2026-12)', async () => {

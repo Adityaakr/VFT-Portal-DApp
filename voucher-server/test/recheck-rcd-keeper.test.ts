@@ -247,7 +247,9 @@ test('RCD-06 (H-04 keeper side): after a wVARA pause, a launch failed during it 
 test('RCA-01 keeper part: a Retry at the pair is retried next block with a rising tip and an ALERT, hourly while it lasts', async () => {
 	const lp = new MockLaunchpad()
 	const t = lp.add(1, { state: 'Graduating', step: 'AddLiquidity' })
-	lp.outcome = () => ({ err: { graduationRetry: { step: 'AddLiquidity', reason: 'the pair refused the deposit: AnotherTxInProgress' } } })
+	// The re-check's launchpad (S2) answers a Retry with Ok naming the step it ran (plus a
+	// GraduationRetry event), where progress names the next one.
+	lp.outcome = () => ({ ok: 'AddLiquidity' })
 	let now = 0
 	const { keeper, alerts } = keeperFor(lp, { fastRetries: 0, now: () => now })
 	for (let head = 1000; head < 1010; head++) {
@@ -257,7 +259,7 @@ test('RCA-01 keeper part: a Retry at the pair is retried next block with a risin
 	const tips = lp.calls.map((c) => c.options!.tip!)
 	assert.deepEqual(tips.slice(0, 4), [10n, 20n, 40n, 80n])
 	assert.equal(alerts().length, 1)
-	assert.match(alerts()[0], /pair refused or timed out the AddLiquidity step .*AnotherTxInProgress.*RCA-01/)
+	assert.match(alerts()[0], /pair refused or timed out the AddLiquidity step .*no progress \(GraduationRetry\).*RCA-01/)
 	now += 3_600_000
 	await keeper.tick(1011)
 	await keeper.idle()

@@ -246,8 +246,7 @@ async function main() {
 		// Events bring launches that need the keeper into the next pass, whatever the scan order.
 		const events = sails.services.Launchpad.events
 		const watch = (name: string, f: (e: Record<string, unknown>) => void) => {
-			// An event this launchpad's IDL does not have yet (GraduationRetry before the 2026-12
-			// interface batch) is skipped, not a crash.
+			// An event the launchpad's IDL does not have (an older IDL file) is skipped, not a crash.
 			if (!events[name]) return console.log(`[keeper] the launchpad IDL has no ${name} event; not watching it`)
 			return events[name].subscribe(f).catch((e: unknown) => console.error(`[keeper] cannot watch ${name} events: ${describeError(e)}`))
 		}
@@ -259,6 +258,9 @@ async function main() {
 		watch('LpBurned', (e) => keeper.wake(e.token as HexString))
 		// "Nothing left, run the step again": at a pair step, someone may be holding the pair (RCA-01).
 		watch('GraduationRetry', (e) => keeper.onGraduationRetry(e.token as HexString, e))
+		// Every state change of a graduation (RCA-11), and a written-off pool booked back (RCA-04).
+		watch('GraduationStateChanged', (e) => keeper.wake(e.token as HexString))
+		watch('Reclaimed', (e) => keeper.wake(e.token as HexString))
 		return { keeper, wvara, timelock }
 	}
 

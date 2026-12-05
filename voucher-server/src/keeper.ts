@@ -32,6 +32,13 @@ export type LaunchView = {
 	pool_vara?: number | string | bigint
 	/** Blocks after which anyone may `Unwind` a `Stuck` launch (plan 5.1, OD-4); not sent by the keeper. */
 	stuck_timeout_blocks?: number | string
+	/**
+	 * Blocks after `ready_at` from which a launch whose pool is not deposited may be unwound, and
+	 * `Graduate` refuses its steps before the deposit (`ListingDeadlinePassed`; plan 4.4, OD-3).
+	 */
+	listing_deadline_blocks?: number | string
+	/** wVARA of a `Stuck` launch's pool that RivrDEX has not returned yet; `Reclaim` books it (RCA-04). */
+	pool_written_off?: number | string | bigint
 }
 
 export type KeeperAction = 'graduate' | 'unwind' | 'reconcile' | 'burnlp' | 'none'
@@ -58,10 +65,12 @@ const ACTIVE_STATES = ['Ready', 'Graduating', 'Failed', 'Stuck']
  */
 const CONTENTION_PANICS = ['GraduationInProgress', 'TradeInProgress', 'ReconcileInProgress']
 /**
- * Another launch holds the program-wide wVARA lock or has a deposit outstanding (for up to
- * ~3 000 blocks). Nobody is racing this launch: retry on the next pass, no backoff, no tip rise.
+ * Panics that mean the launch moved on since the keeper read it: its listing deadline passed, so
+ * `Graduate` refuses the steps before the deposit and the launch is to be unwound (plan 4.4, OD-3).
+ * Not the keeper's failure: read the launch again in the next pass, no backoff, no tip rise. (The
+ * program-wide wVARA lock and its `WvaraBusy` are gone with the re-check's books, plan 4.3.)
  */
-const WAIT_PANICS = ['WvaraBusy']
+const REREAD_PANICS = ['ListingDeadlinePassed']
 /** `CallError::LockLost`: our message's lock expired and another call took over (a race). */
 const LOCK_LOST = 'the lock expired and another call took over'
 /** `CallError::Retry`: nothing landed and nothing changed; the step simply runs again. */
@@ -85,8 +94,8 @@ export function isContention(message: string): boolean {
 	return CONTENTION_PANICS.some((p) => message.includes(p))
 }
 
-export function isWait(message: string): boolean {
-	return WAIT_PANICS.some((p) => message.includes(p))
+export function isReread(message: string): boolean {
+	return REREAD_PANICS.some((p) => message.includes(p))
 }
 
 /** The `GraduationFailed` payload of a reply error, however sails-js cased the variant. */
@@ -96,9 +105,10 @@ function graduationFailure(err: unknown): { step?: unknown; reason?: unknown; re
 }
 
 /**
- * A `GraduationRetry` answer of the new launchpad interface (plan 4.4, 10.2: "nothing left our
- * hands, run the step again", without `Failed` or `failed_since`), however it is cased. Today's
- * launchpad says the same with `GraduationFailed { reason: NOTHING_LANDED }`.
+ * A "run the step again" answer given as an error, however it is cased: `GraduationFailed {
+ * reason: NOTHING_LANDED }` (the launchpad before the re-check) or a `GraduationRetry` error
+ * variant (the plan's sketch of the interface). The launchpad of the re-check (S2) answers a
+ * Retry with `Ok(step)`, the same step, plus a `GraduationRetry` event: see `send`.
  */
 function graduationRetry(err: unknown): { step?: unknown; reason?: unknown } | undefined {
 	const e = err as Record<string, { step?: unknown; reason?: unknown } | null> | null
@@ -182,17 +192,16 @@ export function decide(launch: LaunchView, head: number): KeeperAction {
 	// A lock past its expiry was abandoned by a trapped message; the next call resumes the step.
 	if (launch.lock && head < Number(launch.lock_expires_at)) return 'none'
 	switch (launch.state) {
-		// A launch that reached its target is always listed: time alone never unwinds it.
+		// A launch that reached its target is listed, unless its pool is still not deposited at its
+		// listing deadline: then `Graduate` refuses it and its holders get their exit (OD-3).
 		case 'Ready':
 		case 'Graduating':
-			return 'graduate'
+			return pastListingDeadline(launch, head) && unwindable(launch) ? 'unwind' : 'graduate'
 		case 'Failed': {
-			// A failure anyone can force is retried for the whole timeout; only then, and only
-			// while the pool VARA can still be pulled back, is the launch unwound.
-			// Once our AddLiquidity may have reached the pair, the VARA is no longer ours to pull back.
-			const unwindable =
-				UNWINDABLE_STEPS.includes(launch.step) && !launch.liquidity_added && launch.pre_add_balances === null
-			if (timedOut(launch, head) && unwindable) return 'unwind'
+			// A failure anyone can force is retried for the whole timeout (or until the listing
+			// deadline); only then, and only while the pool VARA can still be pulled back, is the
+			// launch unwound.
+			if ((timedOut(launch, head) || pastListingDeadline(launch, head)) && unwindable(launch)) return 'unwind'
 			return launch.fail_retryable ? 'graduate' : 'none'
 		}
 		// The pair kept the pool. `Graduate` refuses it, and the keeper never unwinds it: one
@@ -210,6 +219,20 @@ export function decide(launch: LaunchView, head: number): KeeperAction {
 		default:
 			return 'none'
 	}
+}
+
+/** Once our AddLiquidity may have reached the pair, the VARA is no longer ours to pull back. */
+function unwindable(launch: LaunchView): boolean {
+	return UNWINDABLE_STEPS.includes(launch.step) && !launch.liquidity_added && launch.pre_add_balances === null
+}
+
+/** The launch's listing deadline, counted from `Ready`, has passed (OD-3; mirrors `listing_deadline_passed`). */
+export function pastListingDeadline(launch: LaunchView, head: number): boolean {
+	return (
+		launch.listing_deadline_blocks !== undefined &&
+		launch.listing_deadline_blocks !== null &&
+		head >= Number(launch.ready_at) + Number(launch.listing_deadline_blocks)
+	)
 }
 
 /** `graduation_timeout_blocks` have passed since the first failure. */
@@ -575,8 +598,8 @@ const utcDay = (ms: number) => new Date(ms).toISOString().slice(0, 10)
 
 /** The gas estimate already hit another message's lock: sending now would only panic. */
 class ContendedError extends Error {}
-/** The gas estimate found wVARA busy with another launch: wait, nothing to send yet. */
-class WaitError extends Error {}
+/** The gas estimate found the launch moved on (its listing deadline passed): read it again. */
+class RereadError extends Error {}
 
 class ReplyError extends Error {
 	constructor(readonly err: unknown) {
@@ -645,8 +668,8 @@ export class Keeper {
 	private readonly pauses: Array<{ from: number; to: number }> = []
 	/** `token:failed_since` → Graduate attempts after a pause that the failure fell inside (RCD-06). */
 	private readonly pauseRetries = new Map<string, number>()
-	/** When a launch's wait for wVARA was last logged. */
-	private readonly waitLogged = new Map<HexString, number>()
+	/** When a launch's re-read (it moved on since the keeper read it) was last logged. */
+	private readonly rereadLogged = new Map<HexString, number>()
 	/** Graduated launches whose LP burn was deferred (P3-04), and the keeper's attempts to finish it. */
 	private readonly deferred = new Map<
 		HexString,
@@ -739,7 +762,7 @@ export class Keeper {
 		const t = token.toLowerCase() as HexString
 		this.wake(t)
 		if (this.inflight.has(t) || !PAIR_STEPS.includes(String(detail.step))) return
-		this.pairAlert(t, String(detail.step), `${String(detail.reason ?? '?')}, in a message the keeper did not send`)
+		this.pairAlert(t, String(detail.step), `${String(detail.reason ?? 'no progress (GraduationRetry)')}, in a message the keeper did not send`)
 	}
 
 	/**
@@ -998,7 +1021,13 @@ export class Keeper {
 				// resume the keeper tries to list it before it unwinds it, and while the pause lasts it
 				// waits rather than unwind (RCD-06).
 				let pauseRetry: string | undefined
-				if (action === 'unwind' && info.state === 'Failed' && info.fail_retryable && this.failedDuringPause(info)) {
+				if (
+					action === 'unwind' &&
+					info.state === 'Failed' &&
+					info.fail_retryable &&
+					!pastListingDeadline(info, this.lastHead) &&
+					this.failedDuringPause(info)
+				) {
 					const key = `${token}:${String(info.failed_since)}`
 					if (paused) {
 						this.waitingUntil.set(token, Infinity)
@@ -1050,10 +1079,12 @@ export class Keeper {
 				if (action === 'unwind') {
 					this.alert(
 						`unwind:${token}`,
-						`unwinding ${token}: its graduation has failed since block ${String(info.failed_since)}, past its timeout`
+						pastListingDeadline(info, this.lastHead)
+							? `unwinding ${token}: its pool is not deposited and its listing deadline (block ${Number(info.ready_at) + Number(info.listing_deadline_blocks)}) has passed (OD-3)`
+							: `unwinding ${token}: its graduation has failed since block ${String(info.failed_since)}, past its timeout`
 					)
 				}
-				this.dispatch(token, action)
+				this.dispatch(token, action, action === 'graduate' ? (info.state === 'Ready' ? 'WrapVara' : info.step) : undefined)
 				const p = this.progress.get(token)
 				// The deferred LP burn fails by design while RivrDEX keeps the LP token paused.
 				if (p && action !== 'burnlp') p.sends++
@@ -1101,8 +1132,8 @@ export class Keeper {
 		while (this.inflight.size) await Promise.allSettled([...this.inflight.values()])
 	}
 
-	private dispatch(token: HexString, action: Exclude<KeeperAction, 'none'>) {
-		const job = this.send(token, action)
+	private dispatch(token: HexString, action: Exclude<KeeperAction, 'none'>, step?: string) {
+		const job = this.send(token, action, step)
 			.catch((e) => this.log(`[keeper] ${action} ${token} crashed: ${describeError(e)}`))
 			.finally(() => this.inflight.delete(token))
 		this.inflight.set(token, job)
@@ -1184,14 +1215,15 @@ export class Keeper {
 		this.log(`[keeper] BurnDeferredLp ${token} failed (is the LP token still paused?): ${message}; next try in ${BURN_LP_RETRY_MS / 60_000} minutes`)
 	}
 
-	/** wVARA is busy with another launch: retry on the next pass, no backoff and no tip rise. */
-	private waiting(token: HexString, key: string, action: string, reason: string) {
+	/** The launch moved on since it was read: read it again next pass, no backoff and no tip rise. */
+	private reread(token: HexString, key: string, action: string, reason: string) {
 		this.backoff.contended(key)
+		this.wake(token)
 		const now = this.o.now()
-		const last = this.waitLogged.get(token)
+		const last = this.rereadLogged.get(token)
 		if (last !== undefined && now - last < ALERT_EVERY_MS) return
-		this.waitLogged.set(token, now)
-		this.log(`[keeper] ${action} ${token} waits: ${reason} (another launch is using wVARA); retrying every block`)
+		this.rereadLogged.set(token, now)
+		this.log(`[keeper] ${action} ${token} refused: ${reason} (the launch moved on); reading it again`)
 	}
 
 	/** Another message held the launch: no backoff, a higher tip, and an ALERT the first time. */
@@ -1204,7 +1236,8 @@ export class Keeper {
 		)
 	}
 
-	private async send(token: HexString, action: Exclude<KeeperAction, 'none'>) {
+	/** `step`: for `graduate`, the step the launch was at when the keeper read it. */
+	private async send(token: HexString, action: Exclude<KeeperAction, 'none'>, step?: string) {
 		const key = `${token}:${action}`
 		const name = FN[action]
 		const { valuePerGas, keepAlivePlanck, budget, launchBudget } = this.o
@@ -1217,7 +1250,7 @@ export class Keeper {
 			gas = await this.gasFor(tx, name, this.backoff.failures(key))
 		} catch (e) {
 			if (e instanceof ContendedError) return this.contended(token, key, action, e.message)
-			if (e instanceof WaitError) return this.waiting(token, key, action, e.message)
+			if (e instanceof RereadError) return this.reread(token, key, action, e.message)
 			throw e
 		}
 		// Spend guards: none is the launch's fault, so none counts as a failure.
@@ -1272,6 +1305,13 @@ export class Keeper {
 				| { ok?: unknown; err?: unknown }
 				| undefined
 			if (result && typeof result === 'object' && 'err' in result) throw new ReplyError(result.err)
+			// The re-check's launchpad (S2) answers a Retry with `Ok` naming the step it ran, plus a
+			// `GraduationRetry` event; progress names the next step. At a pair step a Retry means a
+			// third party held the pair up: next block, a rising tip and an ALERT (RCA-01, plan 4.4).
+			const answered = result && typeof result === 'object' && 'ok' in result ? String(result.ok) : undefined
+			if (action === 'graduate' && step !== undefined && answered === step && PAIR_STEPS.includes(step)) {
+				return this.retried(token, key, action, { step, reason: 'the step made no progress (GraduationRetry)' })
+			}
 			this.backoff.succeeded(key, action === 'reconcile' ? RECONCILE_GAP_MS : 0)
 			this.streak.delete(token)
 			this.log(`[keeper] ${action} ${token} -> ${toJson(result)}`)
@@ -1292,7 +1332,7 @@ export class Keeper {
 					this.meterFor(token, cost) // it may have been paid for
 				}
 			}
-			if (isWait(message)) return this.waiting(token, key, action, message)
+			if (isReread(message)) return this.reread(token, key, action, message)
 			if (isContention(message)) return this.contended(token, key, action, message)
 			if (action === 'burnlp') return this.burnLpFailed(token, message)
 			if (e instanceof ReplyError) {
@@ -1304,8 +1344,11 @@ export class Keeper {
 				const retry = graduationRetry(e.err)
 				if (retry) return this.retried(token, key, action, retry)
 				// Our own message failed the step and may have stamped `failed_since`. A send
-				// failure (too little gas) is returned without touching the launch.
-				if (reason !== 'send failed') this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
+				// failure or a call sent without its reply deposit (too little gas, RCA-06) is
+				// returned without touching the launch.
+				if (reason !== 'send failed' && !reason.startsWith('sent without a reply deposit')) {
+					this.ownFailure.set(token, { from: sentAt, to: this.lastHead + 2 })
+				}
 				if (failed && failed.retryable === false) {
 					this.alert(`stopped:${token}`, `graduation of ${token} failed at ${String(failed.step)} and cannot be retried (${String(failed.reason)}); it needs an operator`)
 				}
@@ -1336,7 +1379,7 @@ export class Keeper {
 		} catch (e) {
 			const message = describeError(e)
 			if (isContention(message)) throw new ContendedError(message)
-			if (isWait(message)) throw new WaitError(message)
+			if (isReread(message)) throw new RereadError(message)
 			return maxGas
 		}
 	}
