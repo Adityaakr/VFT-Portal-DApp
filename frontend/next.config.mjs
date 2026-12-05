@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
 import { checkPublicEnv } from './env-check.mjs'
+import { staticCsp } from './src/lib/csp-sources.mjs'
 
 for (const warning of checkPublicEnv(process.env)) console.warn(`warning: ${warning}`)
 
@@ -17,13 +18,15 @@ const require = createRequire(import.meta.url)
 const env = (name, fallback) => (process.env[name] && process.env[name].trim() ? process.env[name].trim() : fallback)
 
 // The full Content-Security-Policy is built per request with a nonce in src/proxy.ts
-// (src/lib/csp.ts) and is always enforced. This baseline also covers what the proxy does not
-// see (static files): nothing embeds the app, and it has no plugins, no <base> and no
-// cross-origin form posts.
-const baseline = ["frame-ancestors 'none'", "base-uri 'self'", "object-src 'none'", "form-action 'self'"]
+// (src/lib/csp.ts) and is always enforced; it replaces this one on every response the proxy
+// handles. Every other response (static files, and any document rendered outside the proxy's
+// matcher) carries this static policy: scripts only from our origin and never inline, the same
+// connect-src, nothing embeds the app (audit re-check RCF-02). Built from the build-time values,
+// like the bundle.
+const staticPolicy = staticCsp(process.env, process.env.NODE_ENV !== 'production')
 
 const securityHeaders = [
-	{ key: 'Content-Security-Policy', value: baseline.join('; ') },
+	{ key: 'Content-Security-Policy', value: staticPolicy },
 	{ key: 'X-Content-Type-Options', value: 'nosniff' },
 	{ key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
 	{ key: 'X-Frame-Options', value: 'DENY' },

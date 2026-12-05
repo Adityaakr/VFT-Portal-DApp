@@ -2,8 +2,12 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { NextRequest } from 'next/server'
 
+import { readdirSync, statSync } from 'node:fs'
+import { join, relative } from 'node:path'
+
 import { buildCsp, makeNonce, reportingEndpoints } from '@/lib/csp'
-import { proxy } from '@/proxy'
+import { staticCsp } from '@/lib/csp-sources.mjs'
+import { config as proxyConfig, proxy } from '@/proxy'
 
 const directive = (csp: string, name: string) =>
 	csp
@@ -101,7 +105,8 @@ describe('M-17: static security headers', () => {
 describe('the proxy builds the CSP from the build-time public env (the browser bundle’s values)', () => {
 	it('reads every NEXT_PUBLIC_* origin csp.ts uses as a literal process.env access, never process.env as a whole', () => {
 		const proxySrc = readFileSync(`${__dirname}/../src/proxy.ts`, 'utf8')
-		const cspSrc = readFileSync(`${__dirname}/../src/lib/csp.ts`, 'utf8')
+		const cspSrc =
+			readFileSync(`${__dirname}/../src/lib/csp.ts`, 'utf8') + readFileSync(`${__dirname}/../src/lib/csp-sources.mjs`, 'utf8')
 		const used = [...new Set([...cspSrc.matchAll(/'(NEXT_PUBLIC_[A-Z_]+)'/g)].map((m) => m[1]))]
 		expect(used.length).toBeGreaterThan(3)
 		for (const name of used) expect(proxySrc, name).toContain(`process.env.${name}`)
@@ -109,3 +114,86 @@ describe('the proxy builds the CSP from the build-time public env (the browser b
 	})
 })
 
+
+describe('re-check RCF-02: no document is served without script-src and connect-src', () => {
+	// The proxy's matcher, as Next.js applies it: the whole path must match.
+	const matcher = proxyConfig.matcher as string[]
+	const covered = (path: string) => matcher.some((source) => new RegExp(`^${source}$`).test(path))
+	const PUBLIC = join(__dirname, '..', 'public')
+	const files = (dir: string): string[] =>
+		readdirSync(dir).flatMap((f) => (statSync(join(dir, f)).isDirectory() ? files(join(dir, f)) : [join(dir, f)]))
+
+	it('skips only files that exist: the build assets, the optimizer, the favicon and public/', () => {
+		const publicFiles = files(PUBLIC).map((f) => `/${relative(PUBLIC, f).split('\\').join('/')}`)
+		expect(publicFiles.length).toBeGreaterThan(5)
+		for (const path of [...publicFiles, '/_next/static/chunks/main.js', '/_next/image', '/favicon.ico']) {
+			expect(covered(path), path).toBe(false)
+		}
+	})
+
+	it('covers every other path, the 404 documents under the static prefixes included', () => {
+		// The re-check's probe (section 9): each of these was the app shell under the baseline only.
+		for (const path of [
+			'/',
+			'/tokens',
+			'/images/nope',
+			'/images/coin.png.html',
+			'/images/',
+			'/favicon.icoX',
+			'/robots.txt',
+			'/robots.txtX',
+			'/sitemap.xml',
+			'/sitemap.xmlX',
+			'/_next/imageX',
+			'/sprites/other.svg',
+		]) {
+			expect(covered(path), path).toBe(true)
+		}
+	})
+
+	it('exempts no request by header, so a prefetch response that becomes a document has the nonce policy', () => {
+		for (const m of proxyConfig.matcher as unknown[]) expect(typeof m).toBe('string')
+	})
+
+	it('the static policy (every response the proxy skips) allows scripts only from our origin, never inline', () => {
+		for (const isDev of [false, true]) {
+			const policy = staticCsp({}, isDev)
+			expect(directive(policy, 'script-src')).toBe("script-src 'self'")
+			expect(policy).not.toMatch(/script-src[^;]*(unsafe|nonce)/)
+			expect(directive(policy, 'default-src')).toBe("default-src 'self'")
+			for (const d of ["frame-ancestors 'none'", "base-uri 'self'", "object-src 'none'", "form-action 'self'"]) expect(policy).toContain(d)
+		}
+	})
+
+	it('the static policy has the same connect-src and img-src as the proxy’s, for any configuration', () => {
+		const configs = [
+			{},
+			{
+				NEXT_PUBLIC_NODE_ADDRESS: 'wss://node.example',
+				NEXT_PUBLIC_EXPLORER: 'https://idx.example/graphql',
+				NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS: 'https://up.example/files/upload',
+				NEXT_PUBLIC_VOUCHER_API: 'https://voucher.example',
+				NEXT_PUBLIC_IPFS_GETAWAY: 'https://gw.example/ipfs',
+			},
+		]
+		for (const vars of configs) {
+			for (const isDev of [false, true]) {
+				const proxyPolicy = buildCsp({ nonce: makeNonce(), isDev, vars })
+				const staticPolicy = staticCsp(vars, isDev)
+				expect(directive(staticPolicy, 'connect-src')).toBe(directive(proxyPolicy, 'connect-src'))
+				expect(directive(staticPolicy, 'img-src')).toBe(directive(proxyPolicy, 'img-src'))
+			}
+		}
+	})
+
+	it('next.config.mjs sends the static policy on every path', async () => {
+		const mod = (await import('../next.config.mjs')) as {
+			default: { headers: () => Promise<{ source: string; headers: { key: string; value: string }[] }[]> }
+		}
+		const all = await mod.default.headers()
+		const everyPath = all.find((h) => h.source === '/:path*')!
+		const csp = everyPath.headers.find((h) => h.key === 'Content-Security-Policy')!.value
+		expect(directive(csp, 'script-src')).toBe("script-src 'self'")
+		expect(directive(csp, 'connect-src')).toContain('wss://rpc.vara.network')
+	})
+})

@@ -39,15 +39,17 @@ export function proxy(request: NextRequest) {
 	return response
 }
 
+/**
+ * Paths the proxy skips, each matched to its end: the build's own assets (`/_next/static/…`), the
+ * image optimizer's one route, the favicon and the files in `public/`. Every other path, a 404
+ * under `/images/` or `/favicon.icoX` included, is a document the proxy covers (audit re-check
+ * RCF-02); what it skips still carries the static policy of next.config.mjs. A new file in
+ * `public/` must be added here (test/csp.test.ts checks the list against the directory).
+ * Prefetch requests are not exempt: the nonce costs nothing there, and the response may become
+ * the document.
+ */
 export const config = {
 	matcher: [
-		{
-			// Documents only: static files carry the baseline policy from next.config.mjs.
-			source: '/((?!_next/static|_next/image|images/|favicon.ico|robots.txt|sitemap.xml).*)',
-			missing: [
-				{ type: 'header', key: 'next-router-prefetch' },
-				{ type: 'header', key: 'purpose', value: 'prefetch' },
-			],
-		},
+		'/((?!_next/static/|_next/image$|favicon\\.ico$|images/(?:banner-t-l-mobile\\.svg|banner-t-l\\.svg|banner-t-r-mobile\\.svg|banner-t-r\\.svg|coin\\.gif|coin\\.png|logo-tokenator\\.svg|no-token\\.png|splash\\.gif)$|sprites/icons\\.svg$).*)',
 	],
 }

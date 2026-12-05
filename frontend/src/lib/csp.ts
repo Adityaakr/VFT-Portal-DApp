@@ -10,6 +10,10 @@
  * Pure module (no Next.js imports) so it can be unit tested. Defaults mirror `src/lib/consts.ts`.
  */
 
+import { BASELINE_CSP, connectSources, cspOrigin, imageOrigins, sourceList as list } from './csp-sources.mjs'
+
+export { BASELINE_CSP, cspOrigin, imageOrigins }
+
 export type CspEnv = Record<string, string | undefined>
 
 const env = (vars: CspEnv, name: string, fallback: string) => {
@@ -17,28 +21,7 @@ const env = (vars: CspEnv, name: string, fallback: string) => {
 	return v && v.trim() ? v.trim() : fallback
 }
 
-/** Origin of a URL for a CSP source list ('' when the value is empty or not an http(s)/ws(s) URL). */
-export const cspOrigin = (value: string) => {
-	try {
-		const url = new URL(value)
-		return ['https:', 'http:', 'wss:', 'ws:'].includes(url.protocol) ? url.origin : ''
-	} catch {
-		return ''
-	}
-}
-
-const list = (...sources: (string | false | undefined)[]) => sources.filter(Boolean).join(' ')
-
-/** Directives that hold even for responses the proxy does not see (static files). */
-export const BASELINE_CSP = ["frame-ancestors 'none'", "base-uri 'self'", "object-src 'none'", "form-action 'self'"]
-
 const TURNSTILE = 'https://challenges.cloudflare.com'
-
-/** Image origin: the one gateway `getSafeImageSrc` loads token images from (`IMAGE_HOST`). */
-export const imageOrigins = (vars: CspEnv) => {
-	const gateway = cspOrigin(env(vars, 'NEXT_PUBLIC_IPFS_GETAWAY', 'https://sapphire-advisory-bird-981.mypinata.cloud/ipfs'))
-	return [!gateway || gateway === 'https://sapphire-advisory-bird-981.mypinata.cloud' ? 'https://gateway.pinata.cloud' : gateway]
-}
 
 export type CspOptions = {
 	nonce: string
@@ -48,10 +31,6 @@ export type CspOptions = {
 
 export function buildCsp({ nonce, isDev, vars }: CspOptions): string {
 	if (!/^[A-Za-z0-9+/=_-]{16,}$/.test(nonce)) throw new Error('CSP nonce must be at least 16 base64 characters')
-	const node = cspOrigin(env(vars, 'NEXT_PUBLIC_NODE_ADDRESS', 'wss://rpc.vara.network'))
-	const explorer = cspOrigin(env(vars, 'NEXT_PUBLIC_EXPLORER', 'https://explorer.tokenator.club/graphql'))
-	const upload = cspOrigin(env(vars, 'NEXT_PUBLIC_IPFS_UPLOAD_ADDRESS', 'https://pinata-proxy.tokenator.club/files/upload'))
-	const voucher = cspOrigin(env(vars, 'NEXT_PUBLIC_VOUCHER_API', ''))
 	const turnstile = env(vars, 'NEXT_PUBLIC_TURNSTILE_SITE_KEY', '') ? TURNSTILE : ''
 	const reportUri = cspOrigin(env(vars, 'CSP_REPORT_URI', '')) ? env(vars, 'CSP_REPORT_URI', '') : ''
 
@@ -65,7 +44,7 @@ export function buildCsp({ nonce, isDev, vars }: CspOptions): string {
 		"style-src 'self' 'unsafe-inline'",
 		`img-src ${list("'self'", 'data:', 'blob:', ...imageOrigins(vars))}`,
 		"font-src 'self' data:",
-		`connect-src ${list("'self'", node, explorer, upload, voucher, isDev && 'ws: http://localhost:*')}`,
+		`connect-src ${connectSources(vars, isDev)}`,
 		`frame-src ${turnstile || "'none'"}`,
 		"worker-src 'self' blob:",
 		"manifest-src 'self'",
