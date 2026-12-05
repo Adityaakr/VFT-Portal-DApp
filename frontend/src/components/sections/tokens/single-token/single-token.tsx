@@ -30,6 +30,7 @@ import { CLASSIC_POWERS_NOTICE, classicPowers } from '@/lib/classic/powers'
 import { useClassicRoles } from '@/lib/sails/use-classic-roles'
 import { useClassicOrigin } from '@/lib/sails/use-classic-origin'
 import { LEGACY_CLASSIC_NOTICE, UNKNOWN_CLASSIC_ORIGIN_NOTICE, type ClassicOrigin } from '@/lib/classic/legacy'
+import { isVerifiedToken, NAMES_NOT_VERIFIED_NOTICE, VERIFIED_TOKEN_NOTE } from '@/lib/tokens/verified'
 
 export interface IToken {
 	description: string
@@ -108,6 +109,12 @@ function LegacyFactoryNotice({ origin }: { origin: ClassicOrigin | undefined }) 
 	)
 }
 
+/** Names are not verified across registries (OD-8 b): said on every token not on the verified list. */
+function NamesNotVerifiedNotice({ verified }: { verified: boolean }) {
+	if (verified) return null
+	return <p className="w-full text-[12px] leading-relaxed text-[#FDFDFD]/60">{NAMES_NOT_VERIFIED_NOTICE}</p>
+}
+
 /** Every link spells out where it goes (host and path), not just a platform icon (audit P4C-05). */
 function SocialLink({ platform, href }: { platform: string; href: string }) {
 	return (
@@ -137,6 +144,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 	const isCurve = !!launch
 	const { data: roles, isError: rolesError } = useClassicRoles(id, !launchLoading && !isCurve)
 	const origin = useClassicOrigin(id, !launchLoading && !isCurve)
+	const verified = isVerifiedToken(id)
 
 	const onCopyLink = async () => {
 		if (window) {
@@ -219,6 +227,11 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 						<div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
 							<h1 className="font-ps2p text-primary truncate text-[20px] max-sm:text-[14px]">{token.name}</h1>
 							<span className="font-silkscreen text-[14px] text-[#FDFDFD]/70">{token.symbol}</span>
+							{verified && (
+								<span title={VERIFIED_TOKEN_NOTE} className="rounded-md border border-[#B4FF69]/60 px-1.5 text-[11px] text-primary">
+									Verified
+								</span>
+							)}
 							{tokenBalance && (
 								<span className="text-[12px] text-[#FDFDFD]/60">
 									You hold <span className="text-primary font-semibold">{formattedBalance}</span>
@@ -286,6 +299,7 @@ export function Token({ token: { id, ...rawToken } }: Props) {
 				</div>
 				<CreatorPowers roles={roles} failed={rolesError} me={walletAccount?.decodedAddress} creator={token.createdBy} />
 				<LegacyFactoryNotice origin={origin} />
+				<NamesNotVerifiedNotice verified={verified} />
 				<dl className="grid w-full max-w-[520px] grid-cols-2 gap-x-6 gap-y-2 rounded-xl border border-[#2E3B55] bg-[#0F1B34]/50 p-4 text-[12px] sm:grid-cols-4 lg:w-auto">
 					{stats.map(([k, v]) => (
 						<div key={k} className="flex min-w-0 flex-col gap-0.5">

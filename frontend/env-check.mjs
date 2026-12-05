@@ -113,6 +113,13 @@ export function checkPublicEnv(vars) {
 		const problems = stagingProblems(vars)
 		if (problems.length) throw new Error(`NEXT_PUBLIC_DEPLOY_ENV is staging, but:\n- ${problems.join('\n- ')}`)
 	}
+	for (const id of csv(vars.NEXT_PUBLIC_VERIFIED_TOKENS)) {
+		if (!PROGRAM_ID.test(id)) {
+			throw new Error(
+				`NEXT_PUBLIC_VERIFIED_TOKENS must list token program ids, 0x followed by 64 hex digits, separated by commas (got ${JSON.stringify(id.slice(0, 80))})`
+			)
+		}
+	}
 	const warnings = []
 	const launchpad = (vars.NEXT_PUBLIC_LAUNCHPAD_ADDRESS ?? '').trim()
 	if (launchpad && !PROGRAM_ID.test(launchpad)) {
