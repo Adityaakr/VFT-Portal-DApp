@@ -472,12 +472,14 @@ async fn stall_the_deposit(msgs: u32) -> StallOutcome {
         // Half of `PAIR_SETTLE_BLOCKS`: the wait before a missing pool counts as kept.
         system.run_to_block(system.block_height() + 1_520);
     }
-    // Whatever happened, the launch can be finished: listed, or unwound after the timeout.
+    // Whatever happened, the launch can be finished: listed, or unwound after the timeout (a
+    // `Stuck` launch waits `stuck_timeout_blocks`, OD-4).
     let info = h.info(token).await;
     if info.state != LaunchState::Graduated {
         assert!(is_stuck(&info.state) || info.state == LaunchState::Failed, "msgs {msgs}: {:?}", info.state);
         let since = info.failed_since.expect("failure recorded");
-        system.run_to_block((since + 1_001).max(system.block_height() + 1));
+        let wait = if is_stuck(&info.state) { STUCK_TIMEOUT } else { 1_000 };
+        system.run_to_block((since + wait + 1).max(system.block_height() + 1));
         let unwind = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await;
         assert!(matches!(unwind, Ok(Ok(()))), "msgs {msgs}: unwind of {:?} -> {}", info.state, err_text(&unwind));
     }
@@ -824,9 +826,10 @@ async fn p2c09_a_launch_never_starves_after_its_spawn_at_a_table_boundary() {
 
 /// C-02 (scenario 3): the RivrDEX admin's `AddPair` overwrites the factory's registration. The
 /// launchpad used to follow whatever answered for the token, approve it and deposit the pool
-/// there. Now a registered address that is not a pair of wVARA and this token is refused (a real
-/// pair of another token here; a plain account never answers and times out): nothing is
-/// approved to it, the launch keeps its pair, fails with a readable reason and can be unwound.
+/// there. Since the re-check (RCA-08, plan 4.5) the pair read at `FindOrCreatePair` is pinned and
+/// the factory is never read again: the swapped-in pair (a real pair of another token here; the
+/// pair of the right tokens is `recheck_a_ports::rcp_c02_*`) gets no approval and no wVARA, and
+/// the launch lists in its own pair as if nothing happened.
 #[tokio::test]
 async fn c02_a_pair_swapped_by_the_factory_admin_gets_nothing() {
     let h = setup().await;
@@ -846,29 +849,26 @@ async fn c02_a_pair_swapped_by_the_factory_admin_gets_nothing() {
     assert!(system.run_next_block().succeed.contains(&mid), "the factory admin overwrote the pair");
     assert_eq!(factory_get_pair(system, h.factory, h.wvara, token), wrong);
 
-    for _ in 0..3 {
-        let res = grad(&h, token).await;
-        assert!(res.is_err(), "{res:?}");
-        let info = h.info(token).await;
-        assert_eq!(info.pair, pair, "the launch kept its pair");
-        assert_eq!(info.state, LaunchState::Failed);
-        assert!(info.fail_reason.contains("not a pair of wVARA"), "{}", info.fail_reason);
-    }
+    grad_to_done(&h, token).await;
+    let info = h.info(token).await;
+    assert_eq!((info.state, info.pair), (LaunchState::Graduated, pair), "listed in the pinned pair");
     let allowance = |t: ActorId| query::<U256>(system, t, "Vft", "Allowance", (h.launchpad_id, wrong));
     assert_eq!((allowance(h.wvara), allowance(token)), (U256::zero(), U256::zero()), "nothing approved to the swapped-in pair");
-
-    // The exit: after the timeout the launch unwinds and holders redeem.
-    let since = h.info(token).await.failed_since.unwrap();
-    system.run_to_block(since + 1_001);
-    h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap().unwrap();
-    assert_eq!(h.info(token).await.state, LaunchState::Aborted);
+    assert_eq!(pair_reserves(system, wrong), (U256::zero(), U256::zero()));
+    assert_eq!(vft_balance(system, h.wvara, wrong), U256::zero());
+    let (r0, r1) = pair_reserves(system, pair);
+    let (t0, _) = pair_tokens(system, pair);
+    let (rw, rt) = if t0 == h.wvara { (r0, r1) } else { (r1, r0) };
+    assert_eq!((rw, rt), (U256::from(info.pool_vara), info.pool_tokens));
     assert_solvent(&h).await;
 }
 
 // ------------------------------------------------------------------------------- Lows
 
 /// P2B-11: when the LP transfer's reply was lost, the retry found no LP and finished without
-/// recording the burn: `Graduated` with `lp_burned == 0`. It now records what was burned.
+/// recording the burn: `Graduated` with `lp_burned == 0`. It now records what was burned. Since
+/// the re-check (RCA-05) a `BurnLp` whose reply is lost defers the burn instead of holding the
+/// listing; `BurnDeferredLp` then finds the LP gone and records what reached the dead address.
 #[tokio::test]
 async fn p2b11_a_lost_burn_reply_still_records_the_burned_lp() {
     let h = setup().await;
@@ -885,7 +885,11 @@ async fn p2b11_a_lost_burn_reply_still_records_the_burned_lp() {
     }
     system.run_to_block(system.block_height() + 4);
     grad_to_done(&h, token).await;
+    assert!(h.info(token).await.lp_burn_deferred, "the lost reply deferred the burn");
+    let lp = h.svc().burn_deferred_lp(token).with_params(|p| p.with_actor_id(actor(BUYER2))).await.unwrap().unwrap();
     let info = h.info(token).await;
+    assert!(!info.lp_burn_deferred);
+    assert_eq!(lp, info.lp_burned, "LpBurned reports what was recorded");
     let at_dead = vft_balance(system, info.pair, ActorId::from(LP_DEAD));
     assert_eq!(info.state, LaunchState::Graduated);
     assert!(!info.lp_burned.is_zero(), "the burn is recorded");
@@ -951,8 +955,10 @@ async fn p2a08_p2c16_config_and_admin_edges() {
 
 /// P2B-03b: a third party's dust `AddLiquidity` sent just before a stall longer than the pair's
 /// reply timeout leaves the RivrDEX pair `Busy` for good, before the launch even sells out.
-/// Listing then needs RivrDEX to clear its pair, but the launch must not be frozen for ever:
-/// its graduation fails, the unwind clock starts, and holders redeem after the timeout.
+/// Listing then needs RivrDEX to clear its pair, but the launch must not be frozen for ever.
+/// Since the re-check the pair's refusals are not the launch's failure (RCA-01: anyone can make
+/// a pair refuse), so no unwind clock starts; the exit is the listing deadline counted from
+/// `Ready` (OD-3), after which the holders redeem.
 #[tokio::test]
 async fn p2b03b_a_pair_left_busy_before_graduation_ends_unwindable() {
     let h = setup().await;
@@ -995,8 +1001,19 @@ async fn p2b03b_a_pair_left_busy_before_graduation_ends_unwindable() {
     }
     let info = h.info(token).await;
     assert_ne!(info.state, LaunchState::Graduated, "a Busy pair cannot take the deposit");
-    let since = info.failed_since.expect("the failed deposit starts the unwind clock");
-    system.run_to_block((since + 1_001).max(system.block_height() + 1));
+    assert_eq!(info.failed_since, None, "a refusing pair starts no unwind clock");
+    let early = h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER2))).await;
+    assert!(err_text(&early).contains("NotUnwindable"), "{}", err_text(&early));
+    system.run_to_block(info.ready_at + LISTING_DEADLINE);
+    // A deposit still in flight is settled first; then the deadline closes the steps before it.
+    for _ in 0..3 {
+        if h.info(token).await.pre_add_balances.is_none() {
+            break;
+        }
+        let _ = grad(&h, token).await;
+    }
+    let late = grad(&h, token).await;
+    assert!(late.as_ref().is_err_and(|e| e.contains("ListingDeadlinePassed")), "{late:?}");
     h.svc().unwind(token).with_params(|p| p.with_actor_id(actor(BUYER2))).await.unwrap().unwrap();
     assert_eq!(h.info(token).await.state, LaunchState::Aborted);
     let held = vft_balance(system, token, actor(BUYER));

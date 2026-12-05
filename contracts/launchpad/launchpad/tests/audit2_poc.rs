@@ -111,8 +111,9 @@ async fn graduation_fee_is_split_between_creator_and_treasury() {
     assert_eq!(after.escrow, 0);
 }
 
-/// A launch that sold out is never cancelled for waiting: only a graduation that keeps failing
-/// can be unwound.
+/// A launch that sold out is not cancelled for waiting: before its listing deadline (OD-3, seven
+/// days from `Ready`; `recheck_graduation::od3_*`) only a graduation that keeps failing can be
+/// unwound.
 #[tokio::test]
 async fn a_ready_launch_cannot_be_unwound_however_long_it_waits() {
     let h = setup().await;
@@ -287,7 +288,9 @@ async fn a_lost_deposit_reply_and_a_token_donation_do_not_freeze_the_launch() {
     let (h, token, other, pair) = found.expect("no throttle setting produced a lost AddLiquidity reply");
     let system = h.system();
     let info = h.info(token).await;
-    assert_eq!(info.state, LaunchState::Failed);
+    // A deposit whose reply was lost is settled by the next call, not a failure: the launch
+    // stays `Graduating` and no unwind clock runs (re-check RCA-01 / RCA-03).
+    assert_eq!((info.state, info.failed_since), (LaunchState::Graduating, None));
     let other_wvara = U256::from(h.info(other).await.pool_vara);
     assert_eq!(vft_balance(system, h.wvara, h.launchpad_id), other_wvara, "only the bystander's wVARA is left");
 
@@ -317,10 +320,15 @@ async fn a_lost_deposit_reply_and_a_token_donation_do_not_freeze_the_launch() {
 
 /// Review C2. `Factory.CreatePair` checks for the pair before its await and records it after,
 /// so two racing creates both succeed and the second replaces the first. A `Graduate` timed
-/// between the two records reads the pair the factory then forgets. The deposit step reads the
-/// factory again, so the liquidity must end in the pair the factory reports.
+/// between the two records reads the pair the factory then forgets.
+///
+/// Since the re-check (C-02 / RCA-08, plan 4.5, OD-5) the pair read at `FindOrCreatePair` is
+/// pinned: no later step follows the factory, because a re-registration is exactly how the
+/// factory's admin redirects a pool. The race therefore lists in the pinned pair, a genuine
+/// RivrDEX pair, and nothing reaches the one the factory reports now; the frontend and indexer
+/// take the pair from `Launch.pair`. Before the fix the deposit followed the factory.
 #[tokio::test]
-async fn racing_pair_creation_cannot_orphan_the_listing() {
+async fn racing_pair_creation_lists_in_the_pinned_pair() {
     let h = setup().await;
     let token = h.launch("Race", "RC").await;
     h.buy(token, BUYER, vara(1_000)).await;
@@ -360,12 +368,13 @@ async fn racing_pair_creation_cannot_orphan_the_listing() {
     graduate_fully(&h, token).await;
     let info = h.info(token).await;
     assert_eq!(info.state, LaunchState::Graduated, "{:?} {}", info.step, info.fail_reason);
-    assert_eq!(info.pair, registered, "listed on the pair the factory reports");
-    let (r0, r1) = pair_reserves(system, registered);
-    let (t0, _) = pair_tokens(system, registered);
+    assert_eq!(info.pair, stale, "listed on the pair pinned at FindOrCreatePair");
+    let (r0, r1) = pair_reserves(system, stale);
+    let (t0, _) = pair_tokens(system, stale);
     let (rw, rt) = if t0 == h.wvara { (r0, r1) } else { (r1, r0) };
     assert_eq!((rw, rt), (U256::from(info.pool_vara), info.pool_tokens));
-    assert_eq!(pair_reserves(system, stale), (U256::zero(), U256::zero()), "nothing went to the forgotten pair");
+    assert_eq!(pair_reserves(system, registered), (U256::zero(), U256::zero()), "nothing followed the factory's new record");
+    assert_eq!(vft_balance(system, h.wvara, registered), U256::zero());
     assert_eq!(vft_balance(system, h.wvara, h.launchpad_id), U256::zero());
     assert_eq!(vft_balance(system, token, h.launchpad_id), U256::zero());
 }

@@ -356,11 +356,12 @@ async fn m09_the_creator_buys_at_most_its_cap() {
 // ------------------------------------------------------------------------------- P5-13
 
 /// P5-13: the graduation timeout (how long holders may wait on a failing graduation before
-/// anyone can unwind) is at most 3 days, down from 30.
+/// anyone can unwind) is at most 3 days, down from 30. A `Stuck` launch must wait longer than a
+/// failed one (OD-4), so the stuck timeout here is the mainnet 7 days.
 #[tokio::test]
 async fn p5_13_the_graduation_timeout_is_at_most_three_days() {
     use launchpad_client::AdminChange::Limits;
-    let h = setup().await;
+    let h = setup_with(|c| c.graduation.stuck_timeout_blocks = 7 * launchpad_app::service::DAY_BLOCKS).await;
     let limits = |graduation_timeout_blocks| Limits {
         min_trade_vara: vara(1),
         min_free_balance: vara(5),

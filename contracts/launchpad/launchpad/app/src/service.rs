@@ -99,11 +99,13 @@ pub enum Event {
         tokens_in_pool: U256,
         lp_burned: U256,
         roles_renounced: bool,
-        /// The LP token was paused at `BurnLp`: the LP waits in the launchpad for
-        /// `BurnDeferredLp` (P3-04).
+        /// The LP transfer at `BurnLp` failed or its outcome was unknown (the pair pauses its LP
+        /// token during every liquidity call, anyone's): the LP waits in the launchpad for
+        /// `BurnDeferredLp` (P3-04, RCA-05).
         lp_burn_deferred: bool,
     },
-    /// `BurnLp` found the pair's LP token paused; graduation went on without the burn (P3-04).
+    /// `BurnLp` could not move the LP (its token paused, or the transfer's outcome unknown);
+    /// graduation went on without the burn (P3-04, RCA-05).
     LpBurnDeferred {
         token: ActorId,
         pair: ActorId,
@@ -153,6 +155,32 @@ pub enum Event {
     },
     ChangeApplied {
         id: u64,
+    },
+    /// A graduation call made no progress and left nothing to settle except, at most, a deposit
+    /// outcome the next call resolves: the step runs again, and this is not a failure (no unwind
+    /// clock). Sent instead of silence, so a monitor sees every attempt (re-check RCA-11).
+    GraduationRetry {
+        token: ActorId,
+        step: GradStep,
+    },
+    /// The launch's state after a `Graduate` or `Unwind` call, whenever the call changed it.
+    /// Authoritative for an indexer, whatever other events the call sent (RCA-11).
+    GraduationStateChanged {
+        token: ActorId,
+        state: LaunchState,
+    },
+    /// Pool VARA that RivrDEX returned after the pool was written off (`Stuck`) was booked for the
+    /// launch's holders (RCA-04): back into the escrow before the unwind, after it into the
+    /// pot each redeemed token shares (`ClaimReclaimed`).
+    Reclaimed {
+        token: ActorId,
+        amount: u128,
+    },
+    /// A holder's share of reclaimed VARA was paid (`ClaimReclaimed`).
+    ReclaimedPaid {
+        token: ActorId,
+        to: ActorId,
+        amount: u128,
     },
 }
 
@@ -326,10 +354,33 @@ fn check_buy(
     Ok(plan)
 }
 
-/// After an attempt that changed nothing: a launch that had failed before keeps its failure (and
-/// its unwind clock), any other goes on graduating.
-fn restore_state_after_no_progress(launch: &mut Launch) {
-    launch.state = if launch.failed_since.is_some() { LaunchState::Failed } else { LaunchState::Graduating };
+/// What a `Graduate` call found when it took the lock. An attempt that made no progress, a
+/// message that lost its lock and a message that trapped all put it back, so none of them
+/// changes the launch's state or its unwind clock (re-check RCA-06).
+#[derive(Clone)]
+struct GradSnapshot {
+    state: LaunchState,
+    failed_since: Option<u32>,
+    fail_reason: String,
+    fail_retryable: bool,
+}
+
+impl GradSnapshot {
+    fn of(launch: &Launch) -> Self {
+        Self {
+            state: launch.state,
+            failed_since: launch.failed_since,
+            fail_reason: launch.fail_reason.clone(),
+            fail_retryable: launch.fail_retryable,
+        }
+    }
+
+    fn restore(&self, launch: &mut Launch) {
+        launch.state = self.state;
+        launch.failed_since = self.failed_since;
+        launch.fail_reason.clone_from(&self.fail_reason);
+        launch.fail_retryable = self.fail_retryable;
+    }
 }
 
 /// Marks trade `seq` stuck, if it still holds the launch's trade slot: a continuation or trap
@@ -374,12 +425,16 @@ fn fail_reason(err: &CallError) -> String {
 fn step_calls(step: GradStep, g: &GasConfig) -> Vec<u64> {
     let t = g.gas_for_token_ops;
     match step {
-        GradStep::WrapVara => vec![t],
+        // The mint, then the pause check on an error (RCD-06).
+        GradStep::WrapVara => vec![t, t],
         GradStep::FindOrCreatePair => vec![t, g.gas_for_create_pair, t, t],
         GradStep::ApproveToken | GradStep::ApproveWvara => vec![t],
-        GradStep::AddLiquidity => vec![t, t, t, t, t, t, t, t, t, g.gas_for_add_liquidity],
-        // Two reads or a read and the transfer, then the pause check (P3-04).
-        GradStep::BurnLp => vec![t, t, t],
+        // A fresh deposit makes six reads and approvals and the deposit; settling an earlier one
+        // makes six (two approvals withdrawn, LP and wVARA read, the pair's wVARA and reserves).
+        // Seven entries count the awaits of either (R-01).
+        GradStep::AddLiquidity => vec![t, t, t, t, t, t, g.gas_for_add_liquidity],
+        // Two reads, or a read and the transfer (P3-04, RCA-05).
+        GradStep::BurnLp => vec![t, t],
         GradStep::UnlockTransfers
         | GradStep::RevokeMinter
         | GradStep::RevokeBurner
@@ -457,16 +512,15 @@ pub const MAX_SNIPE_WINDOW_BLOCKS: u32 = 1_200;
 /// Smallest per-buy cap during the anti-snipe window: 0.1 % of the curve supply, so a window
 /// never stops buying altogether.
 pub const MIN_SNIPE_MAX_BUY_BPS: u16 = 10;
-/// Blocks a resume waits, after sending `AddLiquidity`, before it treats wVARA that left the
-/// launchpad without minting liquidity as kept by the pair: the pair's own handler makes up to
-/// three awaited calls, each bounded by its reply timeout (RivrDEX ships 100 blocks; this
-/// allows 1 000).
-pub const PAIR_SETTLE_BLOCKS: u32 = 3 * 1_001 + wire::LOCK_MARGIN_BLOCKS;
-
-/// Steps that move or read the shared wVARA balance and so take the program-wide wVARA lock.
-fn uses_wvara(step: GradStep) -> bool {
-    matches!(step, GradStep::WrapVara | GradStep::AddLiquidity)
-}
+/// Bounds of `GraduationTerms::pair_settle_blocks`: the pair's handler makes up to three awaited
+/// calls, each bounded by the pair's own reply timeout, so the wait is `3 * (timeout + 1)` plus a
+/// margin, for a pair timeout within `REPLY_TIMEOUT_BLOCKS` (RivrDEX ships 100 blocks; the
+/// upper bound, the old constant, allows 1 000). Set it from the deployed pair's real timeout
+/// (re-check RCA-03, plan 4.3 point 6).
+pub const PAIR_SETTLE_BLOCKS: core::ops::RangeInclusive<u32> =
+    3 * (*REPLY_TIMEOUT_BLOCKS.start() + 1) + wire::LOCK_MARGIN_BLOCKS..=3 * (*REPLY_TIMEOUT_BLOCKS.end() + 1) + wire::LOCK_MARGIN_BLOCKS;
+/// Longest listing deadline and `Stuck` timeout the config accepts.
+pub const MAX_GRADUATION_WAIT_BLOCKS: u32 = 30 * DAY_BLOCKS;
 
 const ALL_STEPS: [GradStep; 12] = [
     GradStep::WrapVara,
@@ -485,8 +539,8 @@ const ALL_STEPS: [GradStep; 12] = [
 
 /// Panics unless `c` is a configuration every entrypoint can work with. Run by the constructor
 /// and by every setter on the would-be result, so no admin call can leave a bad config behind.
-/// Fees, supplies and the raise are frozen per launch at creation, and so is the graduation
-/// timeout. Gas stays global on purpose: if runtime costs rise, live launches must be fixable,
+/// Fees, supplies and the raise are frozen per launch at creation, and so are the graduation
+/// timeout, the listing deadline and the stuck timeout. Gas stays global on purpose: if runtime costs rise, live launches must be fixable,
 /// so it is bounded here instead (the costliest message must still fit in a block).
 pub fn validate_config(c: &Config) {
     let check = |ok: bool, reason: &str| {
@@ -521,6 +575,18 @@ pub fn validate_config(c: &Config) {
         "anti-snipe buy cap",
     );
     check(c.creator_max_bps as u128 <= curve::BPS, "creator cap");
+    // A `Stuck` launch must wait longer than a failed one, so RivrDEX has time to return the
+    // pool (OD-4). The listing deadline is independent of the failure timeout (OD-3).
+    let t = &c.graduation;
+    check(
+        (*GRADUATION_TIMEOUT_BLOCKS.start()..=MAX_GRADUATION_WAIT_BLOCKS).contains(&t.listing_deadline_blocks),
+        "listing deadline",
+    );
+    check(
+        t.stuck_timeout_blocks > c.graduation_timeout_blocks && t.stuck_timeout_blocks <= MAX_GRADUATION_WAIT_BLOCKS,
+        "stuck timeout",
+    );
+    check(PAIR_SETTLE_BLOCKS.contains(&t.pair_settle_blocks), "pair settle wait");
     let a = &c.addrs;
     check(
         ![a.rivr_factory, a.wvara, a.lp_dead, a.treasury].iter().any(|x| x.is_zero()),
@@ -582,6 +648,7 @@ fn apply_to_config(c: &mut Config, change: &AdminChange) {
             c.snipe_max_buy_bps = snipe_max_buy_bps;
             c.creator_max_bps = creator_max_bps;
         }
+        AdminChange::Graduation(terms) => c.graduation = terms,
         AdminChange::Admin(_) => {}
     }
 }
@@ -598,6 +665,7 @@ fn change_name(change: &AdminChange) -> &'static str {
         AdminChange::LaunchFee(_) => "LaunchFee",
         AdminChange::AntiSnipe { .. } => "AntiSnipe",
         AdminChange::Admin(_) => "Admin",
+        AdminChange::Graduation(_) => "Graduation",
     }
 }
 
@@ -700,10 +768,17 @@ impl<'a> LaunchpadService<'a> {
         }
         self.pay(token, to, amount)
     }
+
 }
 
 #[sails_rs::service(events = Event)]
 impl<'a> LaunchpadService<'a> {
+    /// Emits `event`, never trapping: on the graduation paths it runs after awaits, where a
+    /// trap would keep the state changed before the await (re-check RCA-06, RCB-08).
+    fn emit(&mut self, event: Event) {
+        let _ = self.emit_event(event);
+    }
+
     // ------------------------------------------------------------------ launch
 
     /// Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
@@ -942,6 +1017,11 @@ impl<'a> LaunchpadService<'a> {
                 creator_max_tokens: bps_of(config.curve_supply, config.creator_max_bps),
                 creator_bought: U256::zero(),
                 lp_burn_deferred: false,
+                listing_deadline_blocks: config.graduation.listing_deadline_blocks,
+                stuck_timeout_blocks: config.graduation.stuck_timeout_blocks,
+                pool_written_off: 0,
+                sold_at_abort: U256::zero(),
+                reclaimed: 0,
                 // The launch fee is the treasury's from here on (M-05).
                 protocol_fees: fee,
             };
@@ -1069,7 +1149,14 @@ impl<'a> LaunchpadService<'a> {
             launch.real_remaining += amount;
             launch.escrow -= gross;
             launch.busy = Some(pending.clone());
+            let record = launch.reclaim_open();
             st.settle(gross);
+            // A holder redeeming from a launch whose pool was written off shares anything
+            // reclaimed later (RCA-04). The entry is created here, before the await, so the
+            // continuation only updates it and never grows the table.
+            if record {
+                st.redemptions.entry((seller, token)).or_default();
+            }
             pending
         });
         let seq = pending.seq;
@@ -1092,13 +1179,13 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::LockLost)
             | Err(CallError::PoolStuck)
             | Err(CallError::TokenShortfall)
-            | Err(CallError::PairMismatch)
-            | Err(CallError::PairChanged) => {
+            | Err(CallError::PairMismatch) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 Err(LaunchpadError::TransferFailed)
             }
-            // An undecodable success reply may still mean the transfer happened: reconcile.
-            Err(CallError::Timeout) | Err(CallError::Decode) => {
+            // An undecodable success reply may still mean the transfer happened, and so may a
+            // transfer sent without its reply deposit (RCA-06): reconcile.
+            Err(CallError::Timeout) | Err(CallError::Decode) | Err(CallError::Unwaited) => {
                 self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
                 self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
                 Err(LaunchpadError::TradeStuck)
@@ -1170,6 +1257,11 @@ impl<'a> LaunchpadService<'a> {
     // ------------------------------------------------------------------ graduation
 
     /// Runs exactly one graduation step. Permissionless; the keeper loops it until `Done`.
+    ///
+    /// Only a real failure of a dependency marks the launch `Failed` and starts its unwind clock.
+    /// An attempt that made no progress (`GraduationRetry`), a message too starved to send or wait
+    /// for its calls, a lost lock and a trapped message all leave the launch exactly as they found
+    /// it (re-check RCA-01, RCA-06, RCA-11).
     #[export]
     pub async fn graduate(&mut self, token: ActorId) -> Result<GradStep, LaunchpadError> {
         ensure_no_value();
@@ -1177,7 +1269,7 @@ impl<'a> LaunchpadService<'a> {
         if self.with_state(|st| st.launch(&token).state == LaunchState::Graduated) {
             return Ok(GradStep::Done);
         }
-        let (step, launch, rewrap, failed_step) = self.with_state_mut(|st| {
+        let (step, launch, rewrap, failed_step, snapshot) = self.with_state_mut(|st| {
             let now = exec::block_height();
             // A wrap or unwrap whose reply is still due would be booked after this step ran.
             if st.wvara_op_pending(&token) {
@@ -1201,6 +1293,13 @@ impl<'a> LaunchpadService<'a> {
                 }
                 _ => panic!("NotGraduating"),
             };
+            // The deadline is final (OD-3): past it nobody can start or restart a step before
+            // the deposit, so a third party who keeps the deposit failing cannot also keep the
+            // unwind away by having a new deposit in flight each time a holder tries.
+            if launch.listing_deadline_passed(now) && launch.is_unwindable() {
+                panic!("ListingDeadlinePassed")
+            }
+            let snapshot = GradSnapshot::of(launch);
             // An unwind whose continuation was starved has already unwrapped the pool VARA;
             // going on without it would spend other launches' wVARA, so wrap again first. That
             // re-wrap only undoes the half-finished unwind: it is not progress, so it must not
@@ -1215,17 +1314,21 @@ impl<'a> LaunchpadService<'a> {
             // never mistakes the re-wrap for the step it has to run.
             launch.step = if rewrap { failed_step } else { step };
             launch.take_lock(msg::id(), lock_deadline(now, calls.len(), &gas));
-            let launch = launch.clone();
-            if uses_wvara(step) {
-                if !st.wvara_free_for(&token, now) {
-                    panic!("WvaraBusy")
-                }
-                st.wvara_owner = Some(token);
-            }
-            (step, launch, rewrap, failed_step)
+            (step, launch.clone(), rewrap, failed_step, snapshot)
         });
         let owner = msg::id();
-        self.on_trap(move |st| st.release_launch_lock(token, owner));
+        // A message that traps after an await (out of gas, or a panic) gives the launch back as
+        // it found it: a `Failed` launch stays `Failed`, with its clock, and stays unwindable
+        // (RCA-06). Progress already booked (a mint, a deposit snapshot) is kept: the step is
+        // idempotent and the next call resumes it.
+        let on_trap = snapshot.clone();
+        self.on_trap(move |st| {
+            let l = st.launch_mut(&token);
+            if l.owns_lock(owner) {
+                on_trap.restore(l);
+                l.release_lock(owner);
+            }
+        });
         let me = exec::program_id();
         let outcome: Result<(), CallError> = match step {
             GradStep::WrapVara => self.step_wrap(&launch, &gas).await,
@@ -1260,12 +1363,13 @@ impl<'a> LaunchpadService<'a> {
         // A re-wrap is reported as the step the launch is at, as stored: the indexer and the
         // keeper show that step.
         let step = if rewrap { failed_step } else { step };
-        match outcome {
+        let result = match outcome {
             // The half-finished unwind is undone: the launch is back where it failed, with its
             // failure, its reason and its unwind clock, and the failed step runs next (R-05).
             // No `GraduationStep` event: for the indexer that is progress, and there is none.
             Ok(()) if rewrap => {
-                self.with_state_mut(|st| restore_state_after_no_progress(st.launch_mut(&token)));
+                self.with_state_mut(|st| snapshot.restore(st.launch_mut(&token)));
+                self.emit(Event::GraduationRetry { token, step });
                 Ok(failed_step)
             }
             Ok(()) => {
@@ -1279,10 +1383,10 @@ impl<'a> LaunchpadService<'a> {
                         launch.state = LaunchState::Graduated;
                     }
                 });
-                self.emit_event(Event::GraduationStep { token, step }).expect("event");
+                self.emit(Event::GraduationStep { token, step });
                 if next == GradStep::Done {
                     let launch = self.with_state(|st| st.launch(&token).clone());
-                    self.emit_event(Event::Graduated {
+                    self.emit(Event::Graduated {
                         token,
                         pair: launch.pair,
                         wvara_in_pool: launch.pool_vara,
@@ -1290,12 +1394,13 @@ impl<'a> LaunchpadService<'a> {
                         lp_burned: launch.lp_burned,
                         roles_renounced: launch.roles_renounced,
                         lp_burn_deferred: launch.lp_burn_deferred,
-                    })
-                    .expect("event");
+                    });
                 }
                 Ok(next)
             }
-            // The pair kept the pool's wVARA: the launch waits for RivrDEX, then may be unwound.
+            // The pair kept the pool's wVARA, settled by `resolve_add_liquidity`: the pool is
+            // written off, the launch waits `stuck_timeout_blocks` for RivrDEX and may then be
+            // unwound; `Reclaim` books the pool whenever it comes back (RCA-04, OD-4).
             Err(CallError::PoolStuck) => {
                 let reason = fail_reason(&CallError::PoolStuck);
                 self.with_state_mut(|st| {
@@ -1305,21 +1410,24 @@ impl<'a> LaunchpadService<'a> {
                     launch.fail_retryable = false;
                     launch.failed_since = Some(exec::block_height());
                 });
-                self.emit_event(Event::GraduationFailed { token, step, reason: reason.clone(), retryable: false })
-                    .expect("event");
+                self.emit(Event::GraduationFailed { token, step, reason: reason.clone(), retryable: false });
                 Err(LaunchpadError::GraduationFailed { step, reason, retryable: false })
             }
-            // Nothing landed and nothing is pending: the same step runs again, no failure.
+            // Nothing landed, or what is outstanding is settled by the next call: the step runs
+            // again, no failure (RCA-01).
             Err(CallError::Retry) => {
-                self.with_state_mut(|st| restore_state_after_no_progress(st.launch_mut(&token)));
+                self.with_state_mut(|st| snapshot.restore(st.launch_mut(&token)));
+                self.emit(Event::GraduationRetry { token, step });
                 Ok(step)
             }
-            // The caller's own message could not do the step (too little gas to send its calls)
-            // or lost its lock. Anyone could cause that at no cost, so it is not a failure of the
-            // launch: no `Failed` state and no unwind clock (audit 2026-12-03, H-01).
+            // The caller's own message could not do the step (too little gas to send or wait for
+            // its calls) or lost its lock. Anyone could cause that at no cost, so it is not a
+            // failure of the launch: no `Failed` state and no unwind clock (audit 2026-12-03,
+            // H-01; RCA-06).
             Err(err) if err.is_caller_side() => {
                 if owned {
-                    self.with_state_mut(|st| restore_state_after_no_progress(st.launch_mut(&token)));
+                    self.with_state_mut(|st| snapshot.restore(st.launch_mut(&token)));
+                    self.emit(Event::GraduationRetry { token, step });
                 }
                 Err(LaunchpadError::GraduationFailed { step, reason: fail_reason(&err), retryable: true })
             }
@@ -1335,58 +1443,57 @@ impl<'a> LaunchpadService<'a> {
                     launch.fail_retryable = retryable;
                     launch.failed_since.get_or_insert(exec::block_height());
                 });
-                self.emit_event(Event::GraduationFailed {
+                self.emit(Event::GraduationFailed {
                     token,
                     step,
                     reason: reason.clone(),
                     retryable,
-                })
-                .expect("event");
+                });
                 Err(LaunchpadError::GraduationFailed { step, reason, retryable })
             }
+        };
+        let state = self.with_state(|st| st.launch(&token).state);
+        if state != snapshot.state {
+            self.emit(Event::GraduationStateChanged { token, state });
         }
+        result
     }
 
-    /// Pulls the pool VARA back out of wVARA after a failed graduation and reopens
-    /// sells at the frozen curve. Buys stay closed for good.
+    /// Opens the exit of a launch that will not list: pulls the pool VARA back out of wVARA and
+    /// reopens sells as a fee-free pro-rata redemption of the escrow. Buys stay closed for good.
+    /// Anyone may call it once `Launch::unwind_allowed` holds. A graduation that failed for real
+    /// before the deposit may be unwound `graduation_timeout_blocks` after its first failure. Any
+    /// launch whose pool is not deposited may be unwound `listing_deadline_blocks` after it
+    /// became `Ready`, whatever delays it (OD-3). A `Stuck` launch (the pair kept its pool) may be
+    /// unwound `stuck_timeout_blocks` after it became `Stuck`, or at once if its pool was
+    /// reclaimed in full (OD-4).
     #[export]
     pub async fn unwind(&mut self, token: ActorId) -> Result<(), LaunchpadError> {
         ensure_no_value();
         let gas = self.gas();
-        let calls = [gas.gas_for_token_ops; 3];
+        // A wVARA balance read and the burn.
+        let calls = 2;
         let launch = self.with_state_mut(|st| {
             let launch = st.launch_mut(&token);
-            let timeout = launch.graduation_timeout_blocks;
             let now = exec::block_height();
-            // Only a failed graduation can be unwound, and only after the whole timeout: a
-            // failure anyone can force (by starving a step of gas) must not abort the listing
-            // while retries are possible. A launch that is merely waiting in `Ready` is never
-            // unwound: anyone may call `graduate`.
-            // A `Stuck` launch (the pair kept its pool) waits the same timeout, so RivrDEX can
-            // return the wVARA first; then the exit opens with whatever came back.
-            let timed_out = launch.failed_since.is_some_and(|at| now >= at.saturating_add(timeout));
-            let unwindable = match launch.state {
-                LaunchState::Failed => launch.is_unwindable(),
-                LaunchState::Stuck => true,
-                _ => false,
-            };
-            if !(unwindable && timed_out) {
+            if !launch.unwind_allowed(now) {
                 panic!("NotUnwindable")
             }
             if launch.lock_held(now) || launch.busy.is_some() {
                 panic!("GraduationInProgress")
             }
-            launch.take_lock(msg::id(), lock_deadline(now, calls.len(), &gas));
-            let launch = launch.clone();
-            if !st.wvara_free_for(&token, now) {
-                panic!("WvaraBusy")
-            }
-            st.wvara_owner = Some(token);
-            launch
+            launch.take_lock(msg::id(), lock_deadline(now, calls, &gas));
+            launch.clone()
         });
         let owner = msg::id();
         self.on_trap(move |st| st.release_launch_lock(token, owner));
-        let result = self.unwind_wrapped(&launch, &gas).await;
+        // A `Stuck` launch's pool is off the books: there is nothing to unwrap. Whatever RivrDEX
+        // returns later is booked by `Reclaim`, never decided here from one balance read (RCA-04).
+        let result = if launch.state == LaunchState::Stuck {
+            Ok(())
+        } else {
+            self.unwind_wrapped(&launch, &gas).await
+        };
         let owned = self.with_state_mut(|st| {
             let owned = st.launch(&token).owns_lock(owner);
             st.release_launch_lock(token, owner);
@@ -1401,15 +1508,69 @@ impl<'a> LaunchpadService<'a> {
         let escrow = self.with_state_mut(|st| {
             let l = st.launch_mut(&token);
             l.state = LaunchState::Aborted;
+            l.sold_at_abort = l.sold();
             l.escrow
         });
-        self.emit_event(Event::Unwound { token, escrow }).expect("event");
+        self.emit(Event::Unwound { token, escrow });
+        self.emit(Event::GraduationStateChanged { token, state: LaunchState::Aborted });
         Ok(())
     }
 
-    /// Finishes an LP burn that `BurnLp` deferred because the pair's LP token was paused
-    /// (P3-04): sends the launchpad's LP for this launch to RivrDEX's dead address. Anyone may
-    /// call it; it fails, changing nothing, while the LP token is still paused.
+    /// Books pool wVARA that RivrDEX returned after the launch's pool was written off (`Stuck`):
+    /// unwraps it into the escrow before the unwind, or after it into the pot every token sold at
+    /// the unwind shares, so holders who already redeemed get their part (`ClaimReclaimed`).
+    /// Anyone may call it, any number of times (re-check RCA-04, OD-4).
+    ///
+    /// It books only wVARA it can attribute to this launch: the pinned pair no longer holds a
+    /// stray deposit of the pool's size, and the launchpad's wVARA exceeds its books by at least
+    /// that much once every other launch's wVARA in motion is counted (`wvara_surplus_floor`).
+    /// Otherwise `NotReclaimable`, changing nothing.
+    #[export]
+    pub async fn reclaim(&mut self, token: ActorId) -> Result<u128, LaunchpadError> {
+        ensure_no_value();
+        let gas = self.gas();
+        // The pair's wVARA and reserves, our wVARA, the burn.
+        let calls = 4;
+        let launch = self.with_state_mut(|st| {
+            let now = exec::block_height();
+            let pending = st.wvara_op_pending(&token);
+            let launch = st.launch_mut(&token);
+            if !matches!(launch.state, LaunchState::Stuck | LaunchState::Aborted) || launch.pool_written_off == 0 {
+                return None;
+            }
+            if pending || launch.lock_held(now) {
+                panic!("GraduationInProgress")
+            }
+            launch.take_lock(msg::id(), lock_deadline(now, calls, &gas));
+            Some(launch.clone())
+        });
+        let Some(launch) = launch else {
+            return Err(LaunchpadError::NotReclaimable);
+        };
+        let owner = msg::id();
+        self.on_trap(move |st| st.release_launch_lock(token, owner));
+        let result = self.reclaim_pool(&launch, &gas).await;
+        let owned = self.with_state_mut(|st| {
+            let owned = st.launch(&token).owns_lock(owner);
+            st.release_launch_lock(token, owner);
+            owned
+        });
+        match result {
+            Ok(amount) => {
+                self.emit(Event::Reclaimed { token, amount });
+                Ok(amount)
+            }
+            Err(CallError::Retry) if owned => Err(LaunchpadError::NotReclaimable),
+            Err(err) => {
+                let err = if owned { err } else { CallError::LockLost };
+                Err(LaunchpadError::GraduationFailed { step: launch.step, reason: fail_reason(&err), retryable: true })
+            }
+        }
+    }
+
+    /// Finishes an LP burn that `BurnLp` deferred (P3-04, RCA-05): sends the launchpad's LP for
+    /// this launch to RivrDEX's dead address. Anyone may call it; it fails, changing nothing,
+    /// while the LP token is still paused.
     #[export]
     pub async fn burn_deferred_lp(&mut self, token: ActorId) -> Result<U256, LaunchpadError> {
         ensure_no_value();
@@ -1444,8 +1605,41 @@ impl<'a> LaunchpadService<'a> {
             l.lp_burn_deferred = false;
             l.lp_burned.saturating_sub(lp_before)
         });
-        self.emit_event(Event::LpBurned { token, lp }).expect("event");
+        self.emit(Event::LpBurned { token, lp });
         Ok(lp)
+    }
+
+    /// Pays the caller its share of the VARA reclaimed for a launch it redeemed from after the
+    /// unwind (`Reclaim`), in the reply itself: `reclaimed * redeemed / sold_at_abort`, less what
+    /// it was already paid (RCA-04).
+    #[export]
+    pub fn claim_reclaimed(&mut self, token: ActorId) -> CommandReply<Result<u128, LaunchpadError>> {
+        ensure_no_value();
+        let caller = msg::source();
+        let amount = self.with_state_mut(|st| {
+            let launch = st.launch(&token);
+            let Some(r) = st.redemptions.get(&(caller, token)) else {
+                return Err(LaunchpadError::NothingToClaim);
+            };
+            let amount = launch.reclaimed_share(r.tokens).saturating_sub(r.paid);
+            if amount == 0 {
+                return Err(LaunchpadError::NothingToClaim);
+            }
+            if amount < wire::existential_deposit() {
+                return Err(LaunchpadError::BelowExistentialDeposit);
+            }
+            if let Some(r) = st.redemptions.get_mut(&(caller, token)) {
+                r.paid += amount;
+            }
+            st.settle(amount);
+            Ok(amount)
+        });
+        let amount = match amount {
+            Ok(amount) => amount,
+            Err(err) => return Err(err).into(),
+        };
+        self.emit(Event::ReclaimedPaid { token, to: caller, amount });
+        CommandReply::new(Ok(amount)).with_value(amount)
     }
 
     // ------------------------------------------------------------------ claims
@@ -1619,6 +1813,17 @@ impl<'a> LaunchpadService<'a> {
     #[export]
     pub fn launch_count(&self) -> u32 {
         self.with_state(|st| st.launch_order.len() as u32)
+    }
+
+    /// Reclaimed VARA `who` can take now with `ClaimReclaimed` (RCA-04).
+    #[export]
+    pub fn reclaimed_owed(&self, token: ActorId, who: ActorId) -> u128 {
+        self.with_state(|st| {
+            let Some(launch) = st.launches.get(&token) else { return 0 };
+            st.redemptions
+                .get(&(who, token))
+                .map_or(0, |r| launch.reclaimed_share(r.tokens).saturating_sub(r.paid))
+        })
     }
 
     #[export]
@@ -1859,14 +2064,14 @@ impl<'a> LaunchpadService<'a> {
             | Err(CallError::LockLost)
             | Err(CallError::PoolStuck)
             | Err(CallError::TokenShortfall)
-            | Err(CallError::PairMismatch)
-            | Err(CallError::PairChanged) => {
+            | Err(CallError::PairMismatch) => {
                 self.with_state_mut(|st| revert_trade(st, token, &pending));
                 self.pay_or_park(token, buyer, pending.vara_gross);
                 Err(LaunchpadError::TransferFailed)
             }
-            // An undecodable success reply may still mean the transfer happened: reconcile.
-            Err(CallError::Timeout) | Err(CallError::Decode) => {
+            // An undecodable success reply may still mean the transfer happened, and so may a
+            // transfer sent without its reply deposit (RCA-06): reconcile.
+            Err(CallError::Timeout) | Err(CallError::Decode) | Err(CallError::Unwaited) => {
                 self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
                 self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
                 Err(LaunchpadError::TradeStuck)
@@ -1888,6 +2093,7 @@ impl<'a> LaunchpadService<'a> {
                     Side::Sell => launch.creator_bought.saturating_sub(pending.tokens),
                 };
             }
+            let redeemed = pending.side == Side::Sell && launch.reclaim_open();
             let completed = pending.side == Side::Buy && launch.real_remaining.is_zero();
             let mut ready_event = None;
             if completed {
@@ -1913,6 +2119,11 @@ impl<'a> LaunchpadService<'a> {
                 completed_curve: completed,
             };
             st.owe(pending.fee_creator + pending.fee_protocol);
+            if redeemed {
+                if let Some(r) = st.redemptions.get_mut(&(pending.trader, token)) {
+                    r.tokens = r.tokens.saturating_add(pending.tokens);
+                }
+            }
             (receipt, ready_event)
         });
         let (sold_after, escrow_after) =
@@ -1972,7 +2183,16 @@ impl<'a> LaunchpadService<'a> {
             return Err(CallError::Arithmetic);
         }
         let track = self.track_wvara(launch.token, WvaraOp::Wrap, launch.pool_vara);
-        wire::wvara_mint(launch.addrs.wvara, launch.pool_vara, gas, track).await
+        let Err(err) = wire::wvara_mint(launch.addrs.wvara, launch.pool_vara, gas, track).await else {
+            return Ok(());
+        };
+        // A paused wVARA refuses every mint: an outside event, not this launch's failure, so it
+        // must not start the unwind clock and abort the listing (re-check RCD-06). The mint was
+        // reverted with its value; the step simply runs again once wVARA resumes.
+        if err == CallError::Reply && wire::wvara_is_paused(launch.addrs.wvara, gas).await == Ok(true) {
+            return Err(CallError::Retry);
+        }
+        Err(err)
     }
 
     fn track_wvara(&self, token: ActorId, op: WvaraOp, amount: u128) -> impl FnOnce(MessageId) {
@@ -1982,6 +2202,11 @@ impl<'a> LaunchpadService<'a> {
         }
     }
 
+    /// Finds the factory's pair for wVARA and the token, or creates it, and pins it: no later
+    /// step asks the factory again, so a pair the factory's admin registers afterwards is never
+    /// followed (re-check RCA-08 / C-02, plan 4.5). The pair's `AddLiquidity` does not consult the
+    /// factory, so the pinned pair keeps working if the factory is re-pointed. Its code is
+    /// checked off-chain (the keeper, the frontend): no syscall reads another program's code id.
     async fn step_find_or_create_pair(&mut self, launch: &Launch, gas: &GasConfig) -> Result<(), CallError> {
         let factory = launch.addrs.rivr_factory;
         let wvara = launch.addrs.wvara;
@@ -1995,23 +2220,31 @@ impl<'a> LaunchpadService<'a> {
             // charge; a send that never went out, or a rejection (the factory refunds the value),
             // gives it back. A trap after a rejection keeps the charge: the program then holds
             // the fee above its books, never below (P2B-13).
+            //
+            // It is charged once per launch (re-check RCA-10): after a `CreatePair` whose
+            // outcome is unknown (a timeout), the charge stays and a retry reuses it. The retry's
+            // value then comes from the operating reserve above the books, never from anyone's
+            // escrow, and only while the reserve keeps `min_free_balance`; whichever call the
+            // factory refuses refunds its value there, so the books never count it twice.
             let fee = launch.pair_creation_fee;
-            let charged = self.with_state_mut(|st| {
+            let charged_now = self.with_state_mut(|st| {
+                let free = exec::value_available().saturating_sub(st.total_liabilities);
+                let floor = st.config.min_free_balance.saturating_add(fee);
                 let l = st.launch_mut(&launch.token);
+                if l.pair_created_by_us {
+                    return if free >= floor { Ok(false) } else { Err(CallError::Arithmetic) };
+                }
                 if l.escrow < fee {
-                    return false;
+                    return Err(CallError::Arithmetic);
                 }
                 l.escrow -= fee;
                 l.pair_created_by_us = true;
                 st.settle(fee);
-                true
-            });
-            if !charged {
-                return Err(CallError::Arithmetic);
-            }
+                Ok(true)
+            })?;
             let created = wire::factory_create_pair(factory, wvara, launch.token, fee, gas).await;
             if let Err(err) = created {
-                if matches!(err, CallError::Send | CallError::Reply) {
+                if charged_now && matches!(err, CallError::Send | CallError::Reply) {
                     self.guard(&launch.token)?;
                     self.with_state_mut(|st| {
                         let l = st.launch_mut(&launch.token);
@@ -2040,6 +2273,19 @@ impl<'a> LaunchpadService<'a> {
         Ok(())
     }
 
+    /// Deposits the pool into the pinned pair, which must be empty, at exactly
+    /// `pool_vara / pool_tokens`.
+    ///
+    /// The pair answers any deposit with an error while another caller's liquidity call is in
+    /// flight, and anyone can start one with dust (re-check RCA-01). So a deposit whose outcome
+    /// is not a clean success (an error reply, a timeout, an undecodable reply) is not a failure
+    /// of the launch: the snapshot stays and the next `Graduate` settles it
+    /// (`resolve_add_liquidity`), which either finds the liquidity, finds the pool back and
+    /// deposits afresh, or, once the pair has had time to settle, finds that the pair kept it
+    /// (`Stuck`). None of that stamps the unwind clock; the listing deadline bounds the delay
+    /// (OD-3). The settling runs in the next call rather than in this message: its six more
+    /// awaits would put this step above the per-message gas bound, and a message cannot ask how
+    /// much gas it has left (`gr_gas_available` is forbidden during gas estimation).
     async fn step_add_liquidity(&mut self, launch: &Launch, me: ActorId, gas: &GasConfig) -> Result<(), CallError> {
         if launch.liquidity_added {
             return Ok(());
@@ -2049,32 +2295,8 @@ impl<'a> LaunchpadService<'a> {
         }
         // Curve tokens are locked until this deposit, so the pair must be empty. If it is not,
         // nothing is deposited at someone else's price: the step fails and the launch can be
-        // unwound, which gives every holder the sell-back.
-        // The factory can replace its pair while two `CreatePair` calls race, so the pair is
-        // read again here, after any such race has settled, and the liquidity never goes to a
-        // pair the factory has forgotten. The factory's admin can also register any address
-        // (C-02): a changed pair is followed only if it is a pair of wVARA and this token, the
-        // switch is recorded as a failure with its own reason (the keeper alerts on it), and
-        // the next call approves and checks the new pair from scratch. Anything else fails, so
-        // nothing is approved to it and the launch can be unwound.
-        let registered =
-            wire::factory_get_pair(launch.addrs.rivr_factory, launch.addrs.wvara, launch.token, gas).await?;
-        if registered.is_zero() {
-            return Err(CallError::PairMismatch);
-        }
-        if registered != launch.pair {
-            let (token0, token1) = wire::pair_get_tokens(registered, gas).await?;
-            self.guard(&launch.token)?;
-            if !is_pair_of(token0, token1, launch.addrs.wvara, launch.token) {
-                return Err(CallError::PairMismatch);
-            }
-            self.with_state_mut(|st| {
-                let l = st.launch_mut(&launch.token);
-                l.pair = registered;
-                l.wvara_is_token0 = token0 == launch.addrs.wvara;
-            });
-            return Err(CallError::PairChanged);
-        }
+        // unwound, which gives every holder the sell-back. The pair is the one pinned at
+        // `FindOrCreatePair`; the factory is not asked again (plan 4.5).
         let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
         if !r0.is_zero() || !r1.is_zero() {
             // While the token is locked only our own deposit can have minted LP to us.
@@ -2088,10 +2310,12 @@ impl<'a> LaunchpadService<'a> {
         let amount_w = U256::from(launch.pool_vara);
         let amount_t = launch.pool_tokens;
         // The pair pulls `pool_vara` out of the wVARA balance every wrapped launch shares. If
-        // that balance is below what the books expect, depositing would spend another launch's
-        // wVARA and leave the shortfall with whoever deposits or unwinds last (C-01, M-02).
+        // that balance is below what the books say the program must hold (an outside event: no
+        // operation of the launchpad can cause it under pessimistic books), depositing could
+        // spend another launch's wVARA (C-01, M-02).
+        let churn_before = self.with_state(|st| st.wvara_churn);
         let held_w = wire::vft_balance_of(launch.addrs.wvara, me, gas).await?;
-        if held_w < U256::from(self.with_state(|st| st.wvara_expected)) {
+        if self.with_state(|st| st.wvara_short(WvaraReading { held: held_w, churn_before })) {
             return Err(CallError::WvaraShortfall);
         }
         // A resolved earlier attempt withdrew the allowances; approve the exact deposit.
@@ -2125,23 +2349,33 @@ impl<'a> LaunchpadService<'a> {
                 self.end_deposit(launch, true);
                 Ok(())
             }
+            // Sent without its reply deposit: caller-side, and the snapshot stays for the next
+            // call to settle.
+            Err(CallError::Unwaited) => Err(CallError::Unwaited),
             // An error reply does not prove the pair gave back what it pulled: a pair handler
             // that timed out mid-deposit replies with an error and keeps it (audit 2026-12-03,
-            // H-02). Like a timeout, it is settled by the next call, which first withdraws the
-            // pair's allowances and then reads the balances.
-            Err(err) => Err(err),
+            // H-02), and an error is what a third party's dust call earns us (RCA-01). Like a
+            // timeout, it is settled by the next call, which first withdraws the pair's
+            // allowances and then reads the balances. Not a failure.
+            Err(_) => Err(CallError::Retry),
         }
     }
 
-    /// Settles a deposit whose reply was lost. First withdraws the pair's allowances, so a
-    /// deposit still queued can no longer land; then a higher LP balance than before the send
-    /// means it did land. Otherwise the snapshot is
-    /// dropped and the step fails retryably.
+    /// Settles a deposit whose outcome was not a clean success. First withdraws the pair's
+    /// allowances, so a deposit still queued can no longer land; then a higher LP balance than
+    /// before the send means it did land. Otherwise it decides from the launchpad's wVARA, read
+    /// against the pessimistic books (plan 4.3 point 5):
+    /// - `ceiling < pool`: the pool is certainly not back. Once the pair has had
+    ///   `pair_settle_blocks` to refund or mint, the pair kept it: `Stuck`.
+    /// - `floor >= pool` and the pair holds no stray deposit of the pool's size: the pool is back;
+    ///   the books take it again and the next call deposits afresh (`Retry`).
+    /// - Anything else is not known yet (other launches' wVARA in motion): `Retry`, keeping the
+    ///   snapshot; after the settle wait, a stray of the pool's size in the pair means `Stuck`.
     async fn resolve_add_liquidity(
         &mut self,
         launch: &Launch,
         me: ActorId,
-        (held_before, lp_before): (U256, U256),
+        (_held_before, lp_before): (U256, U256),
         gas: &GasConfig,
     ) -> Result<(), CallError> {
         wire::vft_approve(launch.token, launch.pair, U256::zero(), gas).await?;
@@ -2149,48 +2383,74 @@ impl<'a> LaunchpadService<'a> {
         let lp = wire::vft_balance_of(launch.pair, me, gas).await?;
         // LP alone decides whether it landed: while the token is locked only our deposit can
         // mint LP to us, whereas the token balance can be raised by anyone donating to us.
-        let _ = held_before;
         if lp > lp_before {
             self.guard(&launch.token)?;
             self.end_deposit(launch, true);
             return Ok(());
         }
-        // No liquidity. Was the pool's wVARA given back? Our deposit is already off
-        // `wvara_expected`, and while we hold the wVARA lock nothing else moves the balance, so
-        // the pool is back exactly when the balance covers the books plus the pool. The
-        // allowances were withdrawn first: any pull the pair still had queued ran before that.
+        let pool = launch.pool_vara;
+        let churn_before = self.with_state(|st| st.wvara_churn);
         let held_w = wire::vft_balance_of(launch.addrs.wvara, me, gas).await?;
         self.guard(&launch.token)?;
-        let expected = self.with_state(|st| st.wvara_expected);
-        if held_w >= U256::from(expected) + U256::from(launch.pool_vara) {
-            // The deposit never landed: the next call deposits afresh. That is not a failure,
-            // so a snapshot left by someone else's message cannot be turned into one (H-01).
+        let reading = WvaraReading { held: held_w, churn_before };
+        let (floor, ceiling, settle_blocks) = self.with_state(|st| {
+            let ceiling = held_w
+                .saturating_add(U256::from(st.wvara_slack(churn_before)))
+                .saturating_sub(U256::from(st.wvara_expected));
+            (st.wvara_surplus_floor(reading, pool), ceiling, st.config.graduation.pair_settle_blocks)
+        });
+        let settled = exec::block_height() >= launch.deposit_sent_at.saturating_add(settle_blocks);
+        let not_back = ceiling < U256::from(pool);
+        if not_back {
+            if !settled {
+                // The pair may still be refunding or minting: look again later.
+                return Err(CallError::Retry);
+            }
+            return self.mark_pool_stuck(launch);
+        }
+        // Per-pair evidence: wVARA above the pair's reserve is a deposit it pulled and did not
+        // mint for. One of the pool's size means the pool may still be there, and the surplus
+        // we see may be someone else's (a donation, another launch's returned pool).
+        let in_pair = wire::vft_balance_of(launch.addrs.wvara, launch.pair, gas).await?;
+        let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
+        self.guard(&launch.token)?;
+        let reserve_w = if launch.wvara_is_token0 { r0 } else { r1 };
+        let stray_in_pair = in_pair.saturating_sub(reserve_w) >= U256::from(pool);
+        if !stray_in_pair && floor >= pool {
+            // The deposit never landed and the pool is ours again: the next call deposits
+            // afresh. That is not a failure, so a snapshot left by someone else's message cannot
+            // be turned into one (H-01).
             self.end_deposit(launch, false);
             return Err(CallError::Retry);
         }
-        if exec::block_height() < launch.deposit_sent_at.saturating_add(PAIR_SETTLE_BLOCKS) {
-            // The pair may still be refunding or minting: look again later.
-            return Err(CallError::Retry);
+        if stray_in_pair && settled {
+            // The pair holds a deposit of the pool's size: it kept ours. If ours came back
+            // after all and the stray is a third party's, the pool sits above the books and
+            // `Reclaim` books it once the pair's stray is gone.
+            return self.mark_pool_stuck(launch);
         }
-        // The pair kept the wVARA (H-02). The pool stays off the books, so other launches can
-        // still list and unwind, and the launch becomes `Stuck`.
+        Err(CallError::Retry)
+    }
+
+    /// The pair kept the pool's wVARA (H-02). The pool stays off the books, written off for
+    /// `Reclaim`, so other launches can still list and unwind, and the launch becomes `Stuck`.
+    fn mark_pool_stuck(&mut self, launch: &Launch) -> Result<(), CallError> {
         self.with_state_mut(|st| {
-            if st.deposit_outstanding == Some(launch.token) {
-                st.deposit_outstanding = None;
-            }
+            st.unpend_wvara(launch.pool_vara);
             let l = st.launch_mut(&launch.token);
             l.pre_add_balances = None;
             l.wrapped = false;
+            l.pool_written_off = launch.pool_vara;
         });
         Err(CallError::PoolStuck)
     }
 
-    /// Records a deposit about to be sent: the snapshot for a resume, and the pool taken off
-    /// `wvara_expected` at once (pessimistic booking, see `State::track_wvara_sent`).
+    /// Records a deposit about to be sent: the snapshot for a resume, and the pool moved from
+    /// the books into the wVARA in motion at once (pessimistic booking, plan 4.3 point 1).
     fn begin_deposit(&mut self, launch: &Launch, balances: (U256, U256)) {
         self.with_state_mut(|st| {
-            st.wvara_expected = st.wvara_expected.saturating_sub(launch.pool_vara);
-            st.deposit_outstanding = Some(launch.token);
+            st.debit_wvara(launch.pool_vara);
+            st.pend_wvara(launch.pool_vara);
             let l = st.launch_mut(&launch.token);
             l.pre_add_balances = Some(balances);
             l.deposit_sent_at = exec::block_height();
@@ -2200,11 +2460,9 @@ impl<'a> LaunchpadService<'a> {
     /// Settles the outstanding deposit: it landed, or nothing left and the pool is ours again.
     fn end_deposit(&mut self, launch: &Launch, landed: bool) {
         self.with_state_mut(|st| {
+            st.unpend_wvara(launch.pool_vara);
             if !landed {
-                st.wvara_expected += launch.pool_vara;
-            }
-            if st.deposit_outstanding == Some(launch.token) {
-                st.deposit_outstanding = None;
+                st.credit_wvara(launch.pool_vara);
             }
             let l = st.launch_mut(&launch.token);
             l.pre_add_balances = None;
@@ -2215,28 +2473,31 @@ impl<'a> LaunchpadService<'a> {
     /// Liquidity found in the pair with no deposit outstanding: the pool left our balance.
     fn mark_liquidity_added(&mut self, launch: &Launch) {
         self.with_state_mut(|st| {
-            st.wvara_expected = st.wvara_expected.saturating_sub(launch.pool_vara);
+            st.debit_wvara(launch.pool_vara);
             let l = st.launch_mut(&launch.token);
             l.liquidity_added = true;
             l.pre_add_balances = None;
         });
     }
 
-    /// Sends our LP to RivrDEX's dead address. If the pair's LP token is paused (only RivrDEX's
-    /// admin can pause it), the burn is deferred instead of blocking the listing: the LP stays in
+    /// Sends our LP to RivrDEX's dead address. If the transfer fails or its outcome is unknown,
+    /// the burn is deferred instead of blocking the listing: the pair pauses its LP token while
+    /// any liquidity call is in flight, anyone's, so a third party can time a dust call to make
+    /// the transfer fail (re-check RCA-05), and RivrDEX's admin can pause it too. The LP stays in
     /// the launchpad, which has no way to move it anywhere but the dead address, and anyone may
-    /// finish the burn with `BurnDeferredLp` once the token is resumed (audit 2026-12-03, P3-04;
-    /// owners' decision 2026-12-04). The same admin key can already take the pool (C-02).
+    /// finish the burn with `BurnDeferredLp` (audit 2026-12-03, P3-04; owners' decision
+    /// 2026-12-04). `burn_lp` records an LP that left anyway (`lp == 0`). Only a caller-side
+    /// outcome (too little gas, a lost lock) is not deferred: the next call simply runs it.
     async fn step_burn_lp(&mut self, launch: &Launch, me: ActorId, gas: &GasConfig) -> Result<(), CallError> {
         let Err(err) = self.burn_lp(launch, me, gas).await else {
             return Ok(());
         };
-        if wire::vft_is_paused(launch.pair, gas).await != Ok(true) {
+        if err.is_caller_side() {
             return Err(err);
         }
         self.guard(&launch.token)?;
         self.with_state_mut(|st| st.launch_mut(&launch.token).lp_burn_deferred = true);
-        self.emit_event(Event::LpBurnDeferred { token: launch.token, pair: launch.pair }).expect("event");
+        self.emit(Event::LpBurnDeferred { token: launch.token, pair: launch.pair });
         Ok(())
     }
 
@@ -2325,45 +2586,60 @@ impl<'a> LaunchpadService<'a> {
         Ok(())
     }
 
-    /// Pulls the pool VARA back out of wVARA; `handle_reply` books the burn.
+    /// Pulls the pool VARA back out of wVARA; `handle_reply` books the burn. Never called for a
+    /// `Stuck` launch: its pool is off the books, and `Reclaim` books whatever comes back.
     async fn unwind_wrapped(&mut self, launch: &Launch, gas: &GasConfig) -> Result<(), CallError> {
         if self.with_state(|st| st.wvara_op_pending(&launch.token)) {
             return Err(CallError::Timeout);
         }
-        // A `Stuck` launch whose returned pool was already booked back (an earlier unwind whose
-        // burn then failed) is simply wrapped: booking it again would count it twice, write the
-        // pool off and strand its wVARA (review 2026-12-04, R-02).
-        if launch.state == LaunchState::Stuck && !launch.wrapped {
-            // Did RivrDEX give the pool's wVARA back? Under the wVARA lock the balance is exact:
-            // anything above the books is ours to take back (a donation can only add to it). If
-            // not, the pool is written off and the exit opens with the escrow that is left.
-            let held = wire::vft_balance_of(launch.addrs.wvara, exec::program_id(), gas).await?;
-            self.guard(&launch.token)?;
-            let expected = self.with_state(|st| st.wvara_expected);
-            if held < U256::from(expected) + U256::from(launch.pool_vara) {
-                return Ok(());
-            }
-            self.with_state_mut(|st| {
-                st.wvara_expected += launch.pool_vara;
-                st.launch_mut(&launch.token).wrapped = true;
-            });
-        }
         if !self.with_state(|st| st.launch(&launch.token).wrapped) {
             return Ok(());
         }
-        // The wVARA balance is shared by every wrapped launch. If it is below what the books
-        // expect, this launch's wVARA may be gone (a deposit that landed unnoticed), and
-        // burning would spend another launch's.
+        // The wVARA balance is shared by every wrapped launch. If it is below what the books say
+        // the program must hold (an outside event), this launch's wVARA may be gone, and burning
+        // would spend another launch's.
+        let churn_before = self.with_state(|st| st.wvara_churn);
         let held = wire::vft_balance_of(launch.addrs.wvara, exec::program_id(), gas).await?;
         // A continuation that got this balance still holds its lock (see `lock_deadline`); the
         // check keeps that true if an await is ever added here without updating the budget, as
         // a burn sent by a message that lost its lock could burn the pool twice (R-01).
         self.guard(&launch.token)?;
-        if held < U256::from(self.with_state(|st| st.wvara_expected)) {
+        if self.with_state(|st| st.wvara_short(WvaraReading { held, churn_before })) {
             return Err(CallError::WvaraShortfall);
         }
         let track = self.track_wvara(launch.token, WvaraOp::Unwrap, launch.pool_vara);
         wire::wvara_burn(launch.addrs.wvara, U256::from(launch.pool_vara), gas, track).await
+    }
+
+    /// `Reclaim`'s work: the evidence, then the burn of what can be attributed. `Retry` means
+    /// nothing can be booked yet.
+    async fn reclaim_pool(&mut self, launch: &Launch, gas: &GasConfig) -> Result<u128, CallError> {
+        let wvara = launch.addrs.wvara;
+        // The stray deposit must have left the pinned pair: while the pair still holds wVARA of
+        // the written-off amount above its reserve, the surplus we see is not this pool.
+        let in_pair = wire::vft_balance_of(wvara, launch.pair, gas).await?;
+        let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
+        let reserve_w = if launch.wvara_is_token0 { r0 } else { r1 };
+        if in_pair.saturating_sub(reserve_w) >= U256::from(launch.pool_written_off) {
+            return Err(CallError::Retry);
+        }
+        let churn_before = self.with_state(|st| st.wvara_churn);
+        let held = wire::vft_balance_of(wvara, exec::program_id(), gas).await?;
+        self.guard(&launch.token)?;
+        let reading = WvaraReading { held, churn_before };
+        let (short, amount) = self.with_state(|st| {
+            let owed = st.launch(&launch.token).pool_written_off;
+            (st.wvara_short(reading), st.wvara_surplus_floor(reading, 0).min(owed))
+        });
+        if short {
+            return Err(CallError::WvaraShortfall);
+        }
+        if amount == 0 {
+            return Err(CallError::Retry);
+        }
+        let track = self.track_wvara(launch.token, WvaraOp::Reclaim, amount);
+        wire::wvara_burn(wvara, U256::from(amount), gas, track).await?;
+        Ok(amount)
     }
 }
 
