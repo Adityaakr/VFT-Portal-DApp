@@ -49,3 +49,21 @@ describe('re-check RCF-07: a token page checks the id before the server queries 
 		})
 	}
 })
+
+describe('re-check RCF-07: the response for a malformed token id is a 404', () => {
+	const ID = `0x${'ab'.repeat(32)}`
+	it('the proxy sends /tokens/<not an id> (and its send and burn pages) to a path no route serves', async () => {
+		const { NOT_A_TOKEN_PATH, isMalformedTokenPath, proxy } = await import('@/proxy')
+		const { NextRequest } = await import('next/server')
+		for (const path of ['/tokens/%3Cscript%3E', '/tokens/0x12', '/tokens/0x12/send', '/tokens/0x12/burn/', `/tokens/${ID}x`]) {
+			expect(isMalformedTokenPath(path), path).toBe(true)
+			const res = proxy(new NextRequest(`https://tokenator.example${path}`))
+			expect(res.headers.get('x-middleware-rewrite'), path).toBe(`https://tokenator.example${NOT_A_TOKEN_PATH}`)
+			expect(res.headers.get('content-security-policy'), path).toMatch(/script-src [^;]*'nonce-/)
+		}
+		for (const path of [`/tokens/${ID}`, `/tokens/${ID}/send`, `/tokens/${ID}/burn`, '/tokens/create', '/tokens/my', '/tokens', '/']) {
+			expect(isMalformedTokenPath(path), path).toBe(false)
+			expect(proxy(new NextRequest(`https://tokenator.example${path}`)).headers.get('x-middleware-rewrite'), path).toBeNull()
+		}
+	})
+})

@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { buildCsp, makeNonce, reportingEndpoints } from '@/lib/csp'
+import { isProgramId } from '@/lib/program-id'
 
 /**
  * Enforces the Content-Security-Policy on every page with a per-request nonce. Next.js reads the
@@ -23,6 +24,20 @@ const cspVars = () => ({
 	CSP_REPORT_URI: process.env.CSP_REPORT_URI,
 })
 
+/**
+ * `/tokens/<id>`, `/tokens/<id>/send` and `/tokens/<id>/burn` with an id that is not a program id
+ * (audit re-check RCF-07). The pages refuse such an id before any indexer query, but their
+ * `notFound()` arrives after the root layout has started the response, so the status would be
+ * 200. Rewritten here to a path no route serves, the response is Next's not-found page with 404.
+ * `/tokens/create` and `/tokens/my` are routes of their own.
+ */
+const TOKEN_PAGE = /^\/tokens\/([^/]+)(?:\/(?:send|burn))?\/?$/
+export const NOT_A_TOKEN_PATH = '/_tokenator/not-a-token'
+export const isMalformedTokenPath = (pathname: string) => {
+	const m = TOKEN_PAGE.exec(pathname)
+	return !!m && m[1] !== 'create' && m[1] !== 'my' && !isProgramId(m[1])
+}
+
 export function proxy(request: NextRequest) {
 	const nonce = makeNonce()
 	const vars = cspVars()
@@ -32,7 +47,9 @@ export function proxy(request: NextRequest) {
 	requestHeaders.set('x-nonce', nonce)
 	requestHeaders.set('Content-Security-Policy', csp)
 
-	const response = NextResponse.next({ request: { headers: requestHeaders } })
+	const response = isMalformedTokenPath(request.nextUrl.pathname)
+		? NextResponse.rewrite(new URL(NOT_A_TOKEN_PATH, request.url), { request: { headers: requestHeaders } })
+		: NextResponse.next({ request: { headers: requestHeaders } })
 	response.headers.set('Content-Security-Policy', csp)
 	const endpoints = reportingEndpoints(vars)
 	if (endpoints) response.headers.set('Reporting-Endpoints', endpoints)
