@@ -27,6 +27,8 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	FirstBuySkipped: 'the first buy could not be made and was refunded',
 	LaunchFeeRequired:
 		'The launch did not carry the launch fee, so nothing was launched. The fee is shown on the launch screen and is paid from your wallet, even when gas is sponsored.',
+	LaunchTermsChanged:
+		'The launchpad’s terms or launch fee changed since you reviewed them, so nothing was launched and your VARA was returned. Check the new terms and confirm again.',
 	// Trading
 	BuysPaused: 'Buying is paused by the launchpad admin. Selling stays open.',
 	SnipeLimit:
@@ -41,6 +43,8 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	ZeroInput: 'Enter an amount.',
 	ZeroOutput: 'The amount is too small to get anything back.',
 	EscrowExhausted: 'The curve does not hold enough VARA for this sale.',
+	SellBelowExistentialDeposit:
+		'This sale would pay less than the network’s existential deposit (1 VARA). Sell a larger amount, or sell everything you hold: a full exit below 1 VARA is kept for you and can be claimed with your other small amounts.',
 	TransferFailed: 'The token transfer failed, so the trade was reverted. Check your balance and approval and try again.',
 	TradeStuck: 'The token transfer did not settle in time. The trade is marked stuck; anyone can resolve it from the token page.',
 	TransfersLocked: 'Curve tokens cannot be sent between wallets before the token graduates.',

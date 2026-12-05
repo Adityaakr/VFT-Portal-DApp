@@ -232,14 +232,29 @@ pub async fn vft_transfer(token: ActorId, to: ActorId, value: U256, g: &GasConfi
     call_typed(token, "Vft", "Transfer", (to, value), g.gas_for_token_ops, 0, g).await
 }
 
-pub async fn vft_transfer_from(
+/// A buy's transfer: the curve token records `seq` as its `LastAdminSeq` when the tokens move, so
+/// `Reconcile` can tell whether this exact trade landed (re-check of 2026-12-04, RCC-13).
+pub async fn vft_transfer_seq(token: ActorId, to: ActorId, value: U256, seq: u64, g: &GasConfig) -> Result<bool, CallError> {
+    call_typed(token, "Vft", "TransferSeq", (to, value, seq), g.gas_for_token_ops, 0, g).await
+}
+
+/// A sell's transfer, recorded like `vft_transfer_seq`. With `whole_balance` the token moves
+/// nothing (and answers `false`) unless `value` is everything `from` holds (RCB-02, OD-1).
+pub async fn vft_transfer_from_seq(
     token: ActorId,
     from: ActorId,
     to: ActorId,
     value: U256,
+    seq: u64,
+    whole_balance: bool,
     g: &GasConfig,
 ) -> Result<bool, CallError> {
-    call_typed(token, "Vft", "TransferFrom", (from, to, value), g.gas_for_token_ops, 0, g).await
+    call_typed(token, "Vft", "TransferFromSeq", (from, to, value, seq, whole_balance), g.gas_for_token_ops, 0, g).await
+}
+
+/// The sequence number of the last trade transfer that moved the token's tokens.
+pub async fn vft_last_admin_seq(token: ActorId, g: &GasConfig) -> Result<u64, CallError> {
+    call_typed(token, "Vft", "LastAdminSeq", (), g.gas_for_token_ops, 0, g).await
 }
 
 pub async fn vft_approve(token: ActorId, spender: ActorId, value: U256, g: &GasConfig) -> Result<bool, CallError> {

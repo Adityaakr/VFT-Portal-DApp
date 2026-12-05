@@ -52,6 +52,8 @@ async function main() {
 
 	// 2. Launches, each by a different creator with a small first buy.
 	const launched: Array<{ token: HexString; target: number; symbol: string }> = []
+	// RCF-03: every launch names the fee it accepts and the terms version it was shown.
+	const terms = Number(await L.queries.TermsVersion().call())
 	for (const [i, t] of TOKENS.entries()) {
 		const creator = traders[i % TRADERS]
 		const meta = {
@@ -66,7 +68,7 @@ async function main() {
 			tokenomics: null,
 		}
 		// The launch fee (M-05) plus a small first buy.
-		const res: any = await send(L.functions.Launch(meta, Array(32).fill(1), 0n), creator, launchFee + vara(rand(2, 10)))
+		const res: any = await send(L.functions.Launch(meta, Array(32).fill(1), 0n, launchFee, terms), creator, launchFee + vara(rand(2, 10)))
 		if (!res.ok) {
 			console.log(`launch ${t.name} failed: ${JSON.stringify(res)}`)
 			continue

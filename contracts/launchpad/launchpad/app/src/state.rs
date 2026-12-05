@@ -1,5 +1,5 @@
 use sails_rs::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     prelude::*,
 };
 
@@ -122,6 +122,11 @@ pub enum LaunchState {
     /// timeout `Unwind` takes back whatever RivrDEX returned and opens the exit (audit 2026-12-03,
     /// H-02).
     Stuck,
+    /// The token's spawn is in flight: the record holds the launch's slot in the tables while
+    /// `Launch` waits for the reply, so a second launch in flight never has to grow them after
+    /// its own spawn (re-check of 2026-12-04, RCB-09, RCC-11). It becomes `Trading`, or is
+    /// removed if the spawn fails. Nothing can trade it.
+    Spawning,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Encode, Decode, TypeInfo)]
@@ -204,19 +209,17 @@ impl PendingTrade {
         self.stuck || now >= self.expires_at
     }
 
-    /// Decides a stuck trade from the curve tokens the launchpad holds: `Some(true)` commits it,
-    /// `Some(false)` reverts it, `None` means the balance fits neither outcome.
-    ///
-    /// Anyone can send tokens to the launchpad, so `held` is only a lower bound and the surplus
-    /// is a donation (burned at Settle). When a donation makes both outcomes fit, the one that
-    /// cannot cost the trader wins: a buy is refunded, a sell is paid. Either way the launchpad
-    /// holds at least what its books then say it owns.
-    pub fn reconcile_outcome(&self, held: U256, committed: U256, reverted: U256) -> Option<bool> {
-        let (first, second) = match self.side {
-            Side::Buy => ((reverted, false), (committed, true)),
-            Side::Sell => ((committed, true), (reverted, false)),
-        };
-        [first, second].into_iter().find(|(expected, _)| held >= *expected).map(|(_, commit)| commit)
+    /// Decides a stuck trade from the token's `LastAdminSeq`: the trade's transfer records its
+    /// `seq` exactly when it moves the tokens, and the launchpad, the token's only admin before
+    /// graduation, sends one trade's transfer at a time. So the trade landed iff the token holds
+    /// its `seq`. Tokens sent to the launchpad change nothing (re-check of 2026-12-04, RCC-13).
+    /// `None` means the token reports a later number, which no trade of this launch can have sent.
+    pub fn reconcile_outcome(&self, last_admin_seq: u64) -> Option<bool> {
+        match last_admin_seq.cmp(&self.seq) {
+            core::cmp::Ordering::Equal => Some(true),
+            core::cmp::Ordering::Less => Some(false),
+            core::cmp::Ordering::Greater => None,
+        }
     }
 }
 
@@ -346,34 +349,61 @@ impl Launch {
     }
 }
 
+/// One account's payout book for one launch: VARA parked for it, and how many value sends to it
+/// still await their reply. An entry with both at zero is removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Payout {
+    pub parked: u128,
+    pub in_flight: u32,
+}
+
+impl Payout {
+    pub fn is_empty(&self) -> bool {
+        self.parked == 0 && self.in_flight == 0
+    }
+}
+
 #[derive(Debug)]
 pub struct State {
     pub config: Config,
     pub admin: ActorId,
     pub paused_buys: bool,
-    pub launches: HashMap<ActorId, Launch>,
+    /// Every launch, `Spawning` ones included. Ordered maps and sets throughout: a hash table
+    /// rebuilds itself when full, and an insert that has to rebuild it after an await can starve
+    /// a message whose tokens or VARA already moved (re-check of 2026-12-04, RCB-02, RCB-09).
+    pub launches: BTreeMap<ActorId, Launch>,
+    /// Launches that spawned, oldest first. `Launch` reserves room for every launch in flight
+    /// before its await, so the push after it never reallocates.
     pub launch_order: Vec<ActorId>,
-    pub names: HashSet<String>,
+    /// `Spawning` records in `launches`.
+    pub spawning: u32,
+    /// Bumped by every applied config change; `Launch` must name the current one (RCF-03).
+    pub config_version: u32,
+    pub names: BTreeSet<String>,
     /// Look-alike keys of every symbol launched (audit 2026-12-03, M-07).
-    pub symbols: HashSet<String>,
-    pub last_launch_by_creator: HashMap<ActorId, u32>,
-    /// Sell proceeds below the existential deposit, claimable once they add up to it.
-    pub pending_payouts: HashMap<(ActorId, ActorId), u128>,
+    pub symbols: BTreeSet<String>,
+    pub last_launch_by_creator: BTreeMap<ActorId, u32>,
+    /// Payout books, keyed (account, launch); launch zero holds refunds of launches that failed
+    /// to spawn. Account first, so one account's entries are one range (`ClaimAllPayouts`,
+    /// `PayoutsOf`). A trade creates its trader's entry before its first await and removes it
+    /// when it ends empty, so no continuation and no `handle_reply` ever adds a key (RCB-02).
+    pub payouts: BTreeMap<(ActorId, ActorId), Payout>,
     /// Everything the program owes: escrows + accrued fees + pending payouts.
     pub total_liabilities: u128,
     /// wVARA the program holds for launches that wrapped but have not added liquidity yet.
     pub wvara_expected: u128,
     /// Value sends awaiting their reply: (launch, recipient, amount). A bounce (error reply,
     /// value returned) re-credits the amount as a pending payout.
-    pub payouts_in_flight: HashMap<MessageId, (ActorId, ActorId, u128)>,
+    pub payouts_in_flight: BTreeMap<MessageId, (ActorId, ActorId, u128)>,
     /// wVARA mints and burns awaiting their reply: (launch, operation, amount). They are booked
     /// in `handle_reply`, which runs even when the sending continuation is starved of gas, so a
     /// mint can never sit unbooked in the shared wVARA balance.
     pub wvara_in_flight: HashMap<MessageId, (ActorId, WvaraOp, u128)>,
     /// Blocks of the launches accepted in the last `DAY_BLOCKS`, oldest first: a sliding
     /// window for `Config::max_launches_per_day`, so no boundary allows two quotas in a row
-    /// (audit 2026-12-03, P2C-14).
-    pub recent_launches: sails_rs::collections::VecDeque<u32>,
+    /// (audit 2026-12-03, P2C-14). A launch is counted here once its token spawned; one still
+    /// spawning is counted through `spawning` (RCB-03). Room is reserved like `launch_order`'s.
+    pub recent_launches: VecDeque<u32>,
     /// Launch whose message holds the program-wide wVARA lock (valid while that launch's own lock
     /// is held). Wrapping, depositing and unwrapping are serialised, so every read of the shared
     /// wVARA balance is exact: nobody else's mint, burn or deposit can be half done meanwhile
@@ -404,17 +434,19 @@ impl State {
             config,
             admin,
             paused_buys: false,
-            launches: HashMap::new(),
+            launches: BTreeMap::new(),
             launch_order: Vec::new(),
-            names: HashSet::new(),
-            symbols: HashSet::new(),
-            last_launch_by_creator: HashMap::new(),
-            pending_payouts: HashMap::new(),
+            spawning: 0,
+            config_version: 0,
+            names: BTreeSet::new(),
+            symbols: BTreeSet::new(),
+            last_launch_by_creator: BTreeMap::new(),
+            payouts: BTreeMap::new(),
             total_liabilities: 0,
             wvara_expected: 0,
-            payouts_in_flight: HashMap::new(),
+            payouts_in_flight: BTreeMap::new(),
             wvara_in_flight: HashMap::new(),
-            recent_launches: Default::default(),
+            recent_launches: VecDeque::new(),
             pending_admin: None,
             wvara_owner: None,
             deposit_outstanding: None,
@@ -455,26 +487,68 @@ impl State {
         self.wvara_in_flight.insert(id, (token, op, amount));
     }
 
-    /// Records a value send that was just made. Its `pending_payouts` key is created here, in
-    /// the message that sends (and pays for it), so a bounce re-credited in `handle_reply` only
-    /// updates an existing entry and never has to grow the table out of the reply deposit
-    /// (audit 2026-12-03, M-04).
+    /// Creates `to`'s payout entry for `token` if it has none. Called before a trade's or a
+    /// launch's first await, so its continuation only ever updates an existing entry (RCB-02).
+    pub fn open_payout(&mut self, token: ActorId, to: ActorId) {
+        self.payouts.entry((to, token)).or_default();
+    }
+
+    /// Removes `to`'s entry for `token` if it holds nothing, awaits nothing and `to` has no
+    /// trade in flight on `token` (that trade's continuation or `Reconcile` will use it). Removal
+    /// never allocates.
+    pub fn close_payout(&mut self, token: ActorId, to: ActorId) {
+        let trading = self.launches.get(&token).and_then(|l| l.busy.as_ref()).is_some_and(|p| p.trader == to);
+        if !trading && self.payouts.get(&(to, token)).is_some_and(Payout::is_empty) {
+            self.payouts.remove(&(to, token));
+        }
+    }
+
+    /// VARA parked for `to` under `token`.
+    pub fn parked(&self, token: ActorId, to: ActorId) -> u128 {
+        self.payouts.get(&(to, token)).map_or(0, |p| p.parked)
+    }
+
+    /// Records a value send that was just made, in the message that sends (and pays for) it: the
+    /// entry counts it in flight, so a bounce re-credited in `handle_reply` only updates an
+    /// existing entry (audit 2026-12-03, M-04).
     pub fn track_payout_sent(&mut self, id: MessageId, token: ActorId, to: ActorId, amount: u128) {
-        self.pending_payouts.entry((token, to)).or_default();
+        let entry = self.payouts.entry((to, token)).or_default();
+        entry.in_flight = entry.in_flight.saturating_add(1);
         self.payouts_in_flight.insert(id, (token, to, amount));
     }
 
     /// Whether a value send to `to` for `token` still awaits its reply.
     pub fn payout_in_flight(&self, token: ActorId, to: ActorId) -> bool {
-        self.payouts_in_flight.values().any(|(t, w, _)| (*t, *w) == (token, to))
+        self.payouts.get(&(to, token)).is_some_and(|p| p.in_flight > 0)
     }
 
     /// Books `amount` (held by the program, no longer owed elsewhere) as claimable by `to`.
     /// `token` is the launch it came from, or zero for a refund before any launch existed.
     pub fn credit_payout(&mut self, token: ActorId, to: ActorId, amount: u128) {
-        let pending = self.pending_payouts.entry((token, to)).or_default();
-        *pending = pending.checked_add(amount).unwrap_or_else(|| panic!("LiabilityOverflow"));
+        let entry = self.payouts.entry((to, token)).or_default();
+        entry.parked = entry.parked.checked_add(amount).unwrap_or_else(|| panic!("LiabilityOverflow"));
         self.owe(amount);
+    }
+
+    /// Takes everything parked for `to` under `token` off the books and returns it; the entry
+    /// stays only while a send to `to` is in flight.
+    pub fn take_parked(&mut self, token: ActorId, to: ActorId) -> u128 {
+        let Some(entry) = self.payouts.get_mut(&(to, token)) else {
+            return 0;
+        };
+        let amount = core::mem::take(&mut entry.parked);
+        self.close_payout(token, to);
+        self.settle(amount);
+        amount
+    }
+
+    /// Every launch under which something is parked for `to`, with the amount.
+    pub fn payouts_of(&self, to: ActorId) -> Vec<(ActorId, u128)> {
+        self.payouts
+            .range((to, ActorId::zero())..=(to, ActorId::from([u8::MAX; 32])))
+            .filter(|(_, p)| p.parked > 0)
+            .map(|((_, token), p)| (*token, p.parked))
+            .collect()
     }
 
     /// Called from `handle_reply`: settles a tracked value send or wVARA operation. An error
@@ -482,12 +556,16 @@ impl State {
     /// `value` is the native value the reply carried.
     pub fn on_reply(&mut self, reply_to: MessageId, is_error: bool, value: u128) {
         if let Some((token, to, amount)) = self.payouts_in_flight.remove(&reply_to) {
+            // The entry exists while its send is in flight (see `track_payout_sent`): nothing
+            // here allocates.
+            if let Some(entry) = self.payouts.get_mut(&(to, token)) {
+                entry.in_flight = entry.in_flight.saturating_sub(1);
+            }
             if is_error {
-                // The key exists (see `track_payout_sent`): no allocation here.
                 self.credit_payout(token, to, amount);
-            } else if self.pending_payouts.get(&(token, to)) == Some(&0) && !self.payout_in_flight(token, to) {
-                // Delivered: drop the empty key created for it (removal never allocates).
-                self.pending_payouts.remove(&(token, to));
+            } else {
+                // Delivered: drop the entry if it is now empty (removal never allocates).
+                self.close_payout(token, to);
             }
         }
         if let Some((token, op, amount)) = self.wvara_in_flight.remove(&reply_to) {
@@ -609,6 +687,10 @@ pub enum LaunchpadError {
     NotUnwindable,
     NothingToClaim,
     BelowExistentialDeposit,
+    /// A sell whose proceeds are below the existential deposit is taken only as a full exit.
+    /// `min_amount` is the fewest tokens whose sale reaches it now (`U256::MAX` if none does);
+    /// sell at least that, or everything held (owners' decision OD-1, RCB-02).
+    SellBelowExistentialDeposit { min_amount: U256 },
 }
 
 #[cfg(test)]
@@ -736,39 +818,77 @@ mod tests {
         assert_eq!(st.wvara_expected, 10);
     }
 
-    /// M-04: a bounce re-credited in `handle_reply` must not grow `pending_payouts` (the reply
-    /// deposit cannot pay for a resize, and a failed handler drops the credit for good).
+    /// M-04: a bounce re-credited in `handle_reply` only updates the entry its send created, and
+    /// a delivered payout leaves no empty entry behind.
     #[test]
-    fn m04_a_bounced_payout_never_grows_the_payout_table_in_handle_reply() {
+    fn m04_a_bounced_payout_is_credited_to_the_entry_its_send_created() {
         let token = ActorId::from(7u64);
         let mut st = State::new(zeroed(), ActorId::zero());
-        // Fill the table to its capacity: the next new key would resize it.
-        let mut i = 1_000u64;
-        while st.pending_payouts.len() < st.pending_payouts.capacity() || st.pending_payouts.is_empty() {
-            st.credit_payout(token, ActorId::from(i), 1);
-            i += 1;
-        }
         let to = ActorId::from(1u64);
         let send = MessageId::from(5u64);
-        st.track_payout_sent(send, token, to, 700); // the paying message may resize
-        // Fill again up to capacity, so any new key from here on would resize.
-        while st.pending_payouts.len() < st.pending_payouts.capacity() {
-            st.credit_payout(token, ActorId::from(i), 1);
-            i += 1;
-        }
-        let (len, cap, owed) = (st.pending_payouts.len(), st.pending_payouts.capacity(), st.total_liabilities);
+        st.track_payout_sent(send, token, to, 700);
+        assert!(st.payout_in_flight(token, to));
+        let (len, owed) = (st.payouts.len(), st.total_liabilities);
         st.on_reply(send, true, 0);
-        assert_eq!(st.pending_payouts.capacity(), cap, "handle_reply grew the table");
-        assert_eq!(st.pending_payouts.len(), len);
-        assert_eq!(st.pending_payouts[&(token, to)], 700, "the bounce is claimable");
+        assert_eq!(st.payouts.len(), len, "handle_reply added no entry");
+        assert_eq!(st.parked(token, to), 700, "the bounce is claimable");
+        assert!(!st.payout_in_flight(token, to));
         assert_eq!(st.total_liabilities, owed + 700);
 
-        // A delivered payout leaves no empty key behind.
+        // A delivered payout leaves no empty entry behind.
         let other = ActorId::from(2u64);
         let send2 = MessageId::from(6u64);
         st.track_payout_sent(send2, token, other, 900);
         st.on_reply(send2, false, 0);
-        assert!(!st.pending_payouts.contains_key(&(token, other)));
+        assert!(!st.payouts.contains_key(&(other, token)));
+        assert!(st.payouts_in_flight.is_empty());
+    }
+
+    /// RCB-02: the in-flight count replaces the linear scan of every send; two sends to one
+    /// account keep its entry until both are answered, and a claim in between keeps it too.
+    #[test]
+    fn rcb02_an_entry_lives_while_any_send_to_it_is_in_flight() {
+        let token = ActorId::from(7u64);
+        let to = ActorId::from(3u64);
+        let mut st = State::new(zeroed(), ActorId::zero());
+        st.open_payout(token, to);
+        st.credit_payout(token, to, 50);
+        let (a, b) = (MessageId::from(1u64), MessageId::from(2u64));
+        st.track_payout_sent(a, token, to, 10);
+        st.track_payout_sent(b, token, to, 20);
+        assert_eq!(st.payouts[&(to, token)], Payout { parked: 50, in_flight: 2 });
+        assert_eq!(st.take_parked(token, to), 50);
+        assert_eq!(st.payouts[&(to, token)], Payout { parked: 0, in_flight: 2 }, "a send is still in flight");
+        st.on_reply(a, false, 0);
+        assert!(st.payouts.contains_key(&(to, token)));
+        st.on_reply(b, true, 0);
+        assert_eq!(st.payouts[&(to, token)], Payout { parked: 20, in_flight: 0 });
+        assert_eq!(st.take_parked(token, to), 20);
+        assert!(st.payouts.is_empty(), "an empty entry is removed");
+        assert_eq!(st.total_liabilities, 0);
+        st.open_payout(token, to);
+        st.close_payout(token, to);
+        assert!(st.payouts.is_empty());
+    }
+
+    /// RCB-02: one account's entries form one range, whatever other accounts hold.
+    #[test]
+    fn rcb02_payouts_of_lists_one_account_across_launches() {
+        let mut st = State::new(zeroed(), ActorId::zero());
+        let (me, other) = (ActorId::from(5u64), ActorId::from(6u64));
+        for t in 1..=3u64 {
+            st.credit_payout(ActorId::from(t), me, t as u128 * 10);
+            st.credit_payout(ActorId::from(t), other, 1);
+        }
+        st.credit_payout(ActorId::zero(), me, 4);
+        st.open_payout(ActorId::from(9u64), me);
+        let mut got = st.payouts_of(me);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![(ActorId::zero(), 4), (ActorId::from(1u64), 10), (ActorId::from(2u64), 20), (ActorId::from(3u64), 30)],
+            "every launch with something parked, and nothing else"
+        );
     }
 
     #[test]
@@ -782,22 +902,17 @@ mod tests {
         assert!(t.reconcilable(0), "a timed-out trade is reconcilable at once");
     }
 
+    /// RCC-13: a stuck trade is decided by the token's record of the trade's own transfer, for
+    /// both sides; no balance enters into it.
     #[test]
-    fn reconcile_tolerates_donations_and_favours_the_trader() {
-        let u = |v: u32| U256::from(v);
-        // Buy: the transfer out leaves 900, no transfer leaves 1000.
-        let buy = trade(Side::Buy);
-        assert_eq!(buy.reconcile_outcome(u(900), u(900), u(1_000)), Some(true));
-        assert_eq!(buy.reconcile_outcome(u(1_000), u(900), u(1_000)), Some(false));
-        assert_eq!(buy.reconcile_outcome(u(950), u(900), u(1_000)), Some(true), "donation of 50");
-        assert_eq!(buy.reconcile_outcome(u(1_200), u(900), u(1_000)), Some(false), "refund when ambiguous");
-        assert_eq!(buy.reconcile_outcome(u(899), u(900), u(1_000)), None);
-        // Sell: the transfer in leaves 1100, no transfer leaves 1000.
-        let sell = trade(Side::Sell);
-        assert_eq!(sell.reconcile_outcome(u(1_100), u(1_100), u(1_000)), Some(true));
-        assert_eq!(sell.reconcile_outcome(u(1_000), u(1_100), u(1_000)), Some(false));
-        assert_eq!(sell.reconcile_outcome(u(1_050), u(1_100), u(1_000)), Some(false), "donation of 50");
-        assert_eq!(sell.reconcile_outcome(u(1_300), u(1_100), u(1_000)), Some(true), "pay when ambiguous");
-        assert_eq!(sell.reconcile_outcome(u(999), u(1_100), u(1_000)), None);
+    fn rcc13_reconcile_follows_the_tokens_last_admin_seq() {
+        for side in [Side::Buy, Side::Sell] {
+            let mut t = trade(side);
+            t.seq = 5;
+            assert_eq!(t.reconcile_outcome(5), Some(true), "{side:?}: the transfer landed");
+            assert_eq!(t.reconcile_outcome(4), Some(false), "{side:?}: it did not");
+            assert_eq!(t.reconcile_outcome(0), Some(false), "{side:?}: no trade ever landed");
+            assert_eq!(t.reconcile_outcome(6), None, "{side:?}: a later trade cannot have landed");
+        }
     }
 }

@@ -71,7 +71,9 @@ async function main() {
 		discord: null,
 		tokenomics: null,
 	}
-	const tx = L.functions.Launch(meta, Array(32).fill(1), 0n)
+	// RCF-03: the launch names the fee it accepts and the terms version it was shown.
+	const terms = Number(await L.queries.TermsVersion().call())
+	const tx = L.functions.Launch(meta, Array(32).fill(1), 0n, fee, terms)
 	tx.withAccount(fresh)
 	if (fee > 0n) tx.withValue(fee)
 	tx.withVoucher(voucherId)

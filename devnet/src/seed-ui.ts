@@ -15,7 +15,9 @@ const meta = {
 }
 // The launch fee, then a 20 VARA first buy; larger buys wait for the anti-snipe window (M-05, M-09).
 const fee = BigInt(((await L.queries.Config().call()) as any).launch_fee_vara)
-const res: any = await send(L.functions.Launch(meta, Array(32).fill(7), 0n), creator, fee + 20n * UNITS)
+// RCF-03: the launch names the fee it accepts and the terms version it was shown.
+const terms = Number(await L.queries.TermsVersion().call())
+const res: any = await send(L.functions.Launch(meta, Array(32).fill(7), 0n, fee, terms), creator, fee + 20n * UNITS)
 const token = res.ok as HexString
 await waitForBlock(api, Number(((await L.queries.LaunchInfo(token).call()) as any).snipe_until))
 await ensureFunded(api, creator, await charlie(), 500n * UNITS)

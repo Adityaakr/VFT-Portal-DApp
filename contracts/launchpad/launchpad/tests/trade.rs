@@ -238,45 +238,74 @@ async fn failed_transfer_reverts_curve_and_refunds_buyer() {
     h.buy(token, BUYER, vara(40)).await;
 }
 
+/// Owners' decision OD-1 (re-check of 2026-12-04, RCB-02): a sell whose proceeds are below the
+/// existential deposit is taken only as a full exit, and parked; a partial one is refused with
+/// the fewest tokens that would reach the deposit. Parked dust from several launches adds up in
+/// `ClaimAllPayouts`. (Until then any dust sell was parked: `dust_sells_are_deferred_until_they_
+/// reach_the_existential_deposit` asserted that.)
 #[tokio::test]
-async fn dust_sells_are_deferred_until_they_reach_the_existential_deposit() {
+async fn dust_sells_are_full_exits_and_parked_dust_adds_up_across_launches() {
+    use launchpad_client::LaunchpadError;
     let h = setup().await;
     let token = h.launch("Trade Nine", "T9").await;
+    let other = h.launch("Trade Nine B", "T9B").await;
     h.buy(token, BUYER, vara(100)).await;
     let dust = tokens(1_000_000); // ~0.2 VARA at the opening price
     let quote = h.svc().quote_sell(token, dust).await.unwrap();
     assert!(quote.amount_out < U256::from(vara(1)), "below ED");
-    let before = h.balance(BUYER);
-    let receipt = h.sell(token, BUYER, dust).await;
-    assert!(receipt.vara > 0);
-    assert!(h.balance(BUYER) < before, "nothing was paid out yet (only gas spent)");
-    let pending = h.svc().pending_payout(token, actor(BUYER)).await.unwrap();
-    assert_eq!(pending, receipt.vara);
-    let early = h
-        .svc()
-        .claim_payout(token)
-        .with_params(|p| p.with_actor_id(actor(BUYER)))
-        .await
-        .unwrap();
-    assert_eq!(early, Err(launchpad_client::LaunchpadError::BelowExistentialDeposit));
-    let mut total = pending;
-    while total < vara(1) {
-        total += h.sell(token, BUYER, dust).await.vara;
-    }
-    assert_eq!(h.svc().pending_payout(token, actor(BUYER)).await.unwrap(), total);
-    let before = h.balance(BUYER);
-    let paid = h
-        .svc()
-        .claim_payout(token)
-        .with_params(|p| p.with_actor_id(actor(BUYER)))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(paid, total);
-    assert!(h.balance(BUYER) > before);
-    assert_eq!(h.svc().pending_payout(token, actor(BUYER)).await.unwrap(), 0);
+    let (info0, owed0, held0) = (h.info(token).await, h.liabilities().await, vft_balance(h.system(), token, actor(BUYER)));
+
+    // A partial dust sell: refused, nothing moved, nothing parked.
+    let partial = h.svc().sell(token, dust, 0, u32::MAX).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap();
+    let Err(LaunchpadError::SellBelowExistentialDeposit { min_amount }) = partial else {
+        core::panic!("partial dust sell: {partial:?}")
+    };
+    assert_eq!(vft_balance(h.system(), token, actor(BUYER)), held0, "no token moved");
     let info = h.info(token).await;
-    assert_eq!(h.liabilities().await, info.escrow + info.creator_fees + info.protocol_fees);
+    assert_eq!((info.escrow, info.real_remaining, info.busy.is_none()), (info0.escrow, info0.real_remaining, true));
+    assert_eq!(h.liabilities().await, owed0);
+    assert_eq!(h.svc().pending_payout(token, actor(BUYER)).await.unwrap(), 0);
+    // The named minimum is exact: one token less nets below the deposit, it reaches it.
+    assert!(h.svc().quote_sell(token, min_amount).await.unwrap().amount_out >= U256::from(vara(1)));
+    assert!(h.svc().quote_sell(token, min_amount - 1).await.unwrap().amount_out < U256::from(vara(1)));
+    let before = h.program_balance();
+    let paid = h.sell(token, BUYER, min_amount).await;
+    assert!(paid.vara >= vara(1));
+    assert_eq!(before - h.program_balance(), paid.vara, "paid out at once");
+    assert_eq!(h.svc().pending_payout(token, actor(BUYER)).await.unwrap(), 0);
+
+    // Full exits below the deposit are parked: BUYER2 buys the minimum on two launches and
+    // sells everything on both.
+    let mut parked = 0;
+    for t in [token, other] {
+        h.buy(t, BUYER2, vara(1)).await;
+        let all = vft_balance(h.system(), t, actor(BUYER2));
+        let r = h.sell(t, BUYER2, all).await;
+        assert!(r.vara < vara(1), "a dust exit");
+        assert_eq!(h.svc().pending_payout(t, actor(BUYER2)).await.unwrap(), r.vara, "parked");
+        parked += r.vara;
+    }
+    // One launch alone cannot be claimed; together they reach the deposit.
+    let one = h.svc().claim_payout(token).with_params(|p| p.with_actor_id(actor(BUYER2))).await.unwrap();
+    assert_eq!(one, Err(LaunchpadError::BelowExistentialDeposit));
+    let mut listed = h.svc().payouts_of(actor(BUYER2)).await.unwrap();
+    listed.sort();
+    let mut expected = vec![
+        (token, h.svc().pending_payout(token, actor(BUYER2)).await.unwrap()),
+        (other, h.svc().pending_payout(other, actor(BUYER2)).await.unwrap()),
+    ];
+    expected.sort();
+    assert_eq!(listed, expected);
+    assert!(parked >= vara(1));
+    let before = h.balance(BUYER2);
+    let all = h.svc().claim_all_payouts().with_params(|p| p.with_actor_id(actor(BUYER2))).await.unwrap().unwrap();
+    assert_eq!(all, parked);
+    assert!(h.balance(BUYER2) > before);
+    assert!(h.svc().payouts_of(actor(BUYER2)).await.unwrap().is_empty());
+    let again = h.svc().claim_all_payouts().with_params(|p| p.with_actor_id(actor(BUYER2))).await.unwrap();
+    assert_eq!(again, Err(LaunchpadError::NothingToClaim));
+    let (a, b) = (h.info(token).await, h.info(other).await);
+    assert_eq!(h.liabilities().await, a.escrow + a.creator_fees + a.protocol_fees + b.escrow + b.creator_fees + b.protocol_fees);
     assert!(h.program_balance() >= h.liabilities().await);
 }
 

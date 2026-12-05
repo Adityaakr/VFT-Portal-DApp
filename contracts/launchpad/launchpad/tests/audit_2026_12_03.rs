@@ -183,7 +183,8 @@ async fn c03_dependencies_are_immutable_and_changes_are_announced() {
     assert_eq!((config.addrs.wvara, config.addrs.rivr_factory, config.vft_code_id), (h.wvara, h.factory, h.vft_code));
     assert_eq!(h.info(live).await.addrs, frozen, "a live launch keeps its treasury");
 
-    let events = call_events(&h, CREATOR, "Launch", (meta("Later Terms", "LT"), [7u8; 32], U256::zero()), 0, 4);
+    let terms = h.refresh_terms().await;
+    let events = call_events(&h, CREATOR, "Launch", (meta("Later Terms", "LT"), [7u8; 32], U256::zero(), u128::MAX, terms), 0, 4);
     let (token, addrs, code) = events
         .into_iter()
         .find_map(|e| match e {
@@ -439,7 +440,7 @@ struct StallOutcome {
     final_state: LaunchState,
 }
 
-/// Sends the deposit step through a slow queue (`msgs` messages at 3 Ggas per block), then 101
+/// Sends the deposit step through a slow queue (`msgs` messages at 4 Ggas per block), then 101
 /// blocks in which nothing runs: longer than the pair's own 100-block reply timeout, so the
 /// pair's handler can time out after it pulled the pool's wVARA.
 async fn stall_the_deposit(msgs: u32) -> StallOutcome {
@@ -453,7 +454,9 @@ async fn stall_the_deposit(msgs: u32) -> StallOutcome {
     program.send_bytes_with_gas(KEEPER, encode_call("Launchpad", "Graduate", (token,)), 700 * GIGA, 0);
     let (mut processed, mut blocks) = (0u32, 0u32);
     while processed < msgs && blocks < 90 {
-        processed += system.run_next_block_with_allowance(3 * GIGA).total_processed;
+        // 4 Ggas a block: every launchpad message must fit in one block's allowance (the
+        // ordered tables of the re-check of 2026-12-04 made each about 0.25 Ggas dearer).
+        processed += system.run_next_block_with_allowance(4 * GIGA).total_processed;
         blocks += 1;
     }
     for _ in 0..101 {
@@ -613,7 +616,7 @@ async fn m08_the_reserve_floor_covers_a_spawn() {
         let name = format!("Floor {tag}");
         let res = h
             .svc()
-            .launch(meta(&name, &format!("F{}", tag.to_ascii_uppercase())), [i as u8; 32], U256::zero())
+            .launch(meta(&name, &format!("F{}", tag.to_ascii_uppercase())), [i as u8; 32], U256::zero(), u128::MAX, h.terms().await)
             .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(vara(10)))
             .await;
         if err_text(&res).contains("LowReserve") {
@@ -652,7 +655,7 @@ async fn m06_fee_terms_are_capped() {
 // ------------------------------------------------------------------------------- M-07
 
 async fn try_launch(h: &Harness, m: launchpad_client::TokenMeta) -> String {
-    let res = h.svc().launch(m, [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
+    let res = h.svc().launch(m, [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
     if matches!(res, Ok(Ok(_))) { String::from("accepted") } else { err_text(&res) }
 }
 
@@ -757,7 +760,7 @@ async fn p2c11_12_links_and_descriptions_are_plain() {
 fn launch_with_gas(h: &Harness, name: &str, symbol: &str, gas: u64) -> bool {
     let system = h.system();
     let program = system.get_program(h.launchpad_id).unwrap();
-    let payload = encode_call("Launchpad", "Launch", (meta(name, symbol), [0u8; 32], U256::zero()));
+    let payload = encode_call("Launchpad", "Launch", (meta(name, symbol), [0u8; 32], U256::zero(), u128::MAX, h.terms_version.get()));
     program.send_bytes_with_gas(CREATOR, payload, gas, 0);
     system.run_to_block(system.block_height() + 3);
     false

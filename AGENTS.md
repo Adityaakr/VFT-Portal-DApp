@@ -100,7 +100,7 @@ Invariants that must always hold:
 # with --manifest-path, or the wasm link fails with undefined gr_* symbols.
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
-cargo test --release                    # expect 116 tests, 0 failed
+cargo test --release                    # expect 139 passed, 0 failed, 7 ignored (slow scale runs)
 # Same suite against the code that runs on Vara mainnet (RivrDEX factory and pair, wVARA).
 # Read-only fetch, no key: writes tests-wasm/mainnet_*.wasm after checking the code ids.
 pnpm -C ../../devnet install && pnpm -C ../../devnet fetch:mainnet-wasm
@@ -109,8 +109,8 @@ cargo clippy --release --all-targets    # expect no warnings
 ./scripts/wasm-hashes.sh --check        # needs binaryen 132, python3, rsync; builds in /tmp/tokenator-wasm-build;
                                         # the wasm lands in target/deploy/ and matches wasm-hashes.txt
 
-cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 101 pass
-cd ../indexer && npm ci && npm test                                      # 95 pass
+cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 109 pass
+cd ../indexer && npm ci && npm test                                      # 99 pass
 cd ../pinata-proxy && npm ci && npm run build && npm test                # 64 pass
 cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 163 pass
 ```

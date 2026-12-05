@@ -363,7 +363,8 @@ test('the indexer timelock constants match the program (service.rs)', (t) => {
   assert.match(src, /pub const DAY_BLOCKS: u32 = 28_800;/)
   assert.match(src, /pub const ADMIN_GRACE_BLOCKS: u32 = 14 \* DAY_BLOCKS;/)
   assert.match(src, /expires_at: eta\.saturating_add\(ADMIN_GRACE_BLOCKS\)/)
-  assert.match(src, /snipe_until: created_at\.saturating_add\(config\.snipe_window_blocks\)/)
+  // Set when the spawn succeeds (the record exists from before the spawn, RCB-09).
+  assert.match(src, /snipe_until(: | = )created_at\.saturating_add\(config\.snipe_window_blocks\)/)
   assert.match(src, /supply \* U256::from\(bps\) \/ U256::from\(curve::BPS\)/)
   assert.equal(ADMIN_GRACE_BLOCKS, 14 * 28_800)
 })

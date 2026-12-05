@@ -53,6 +53,9 @@ pub struct Harness {
     pub vft_code: CodeId,
     /// The code the RivrDEX factory instantiates for every pair.
     pub pair_code: CodeId,
+    /// The launchpad's `TermsVersion` as the harness last knew it: `admin_change` keeps it up to
+    /// date, `refresh_terms` reads it. A query costs a block in gtest, so launches do not ask.
+    pub terms_version: std::cell::Cell<u32>,
 }
 
 fn wasm_dir() -> PathBuf {
@@ -373,6 +376,7 @@ pub async fn setup_full(edit: impl FnOnce(&mut Config), admin_nominee: Option<Ac
         wvara: wvara_id,
         vft_code,
         pair_code,
+        terms_version: std::cell::Cell::new(0),
     }
 }
 
@@ -460,9 +464,21 @@ impl Harness {
         self.launchpad.launchpad()
     }
 
+    /// The `TermsVersion` a launch names (RCF-03), as last known (see `terms_version`).
+    pub async fn terms(&self) -> u32 {
+        self.terms_version.get()
+    }
+
+    /// Reads the launchpad's `TermsVersion` (one block in gtest) and remembers it.
+    pub async fn refresh_terms(&self) -> u32 {
+        let v = self.svc().terms_version().await.unwrap();
+        self.terms_version.set(v);
+        v
+    }
+
     pub async fn launch(&self, name: &str, symbol: &str) -> ActorId {
         self.svc()
-            .launch(meta(name, symbol), [7u8; 32], U256::zero())
+            .launch(meta(name, symbol), [7u8; 32], U256::zero(), u128::MAX, self.terms().await)
             .with_params(|p| p.with_actor_id(actor(CREATOR)))
             .await
             .expect("launch call")
@@ -525,18 +541,20 @@ pub fn err_text<T: core::fmt::Debug>(res: &Result<T, impl core::fmt::Debug>) -> 
 impl Harness {
     /// Queues an admin change, waits out the timelock and applies it (H-03).
     pub async fn admin_change(&self, change: AdminChange) {
-        let admin = |p: GtestParams| p.with_actor_id(actor(ADMIN));
-        let id = self.svc().queue_change(change).with_params(admin).await.expect("queue_change");
-        self.system().run_to_block(self.system().block_height() + ADMIN_DELAY);
-        self.svc().apply_change(id).with_params(admin).await.expect("apply_change");
+        self.admin_change_as(ADMIN, change).await
     }
 
     /// `admin_change` sent by `who` (after a handover).
     pub async fn admin_change_as(&self, who: u64, change: AdminChange) {
         let by = |p: GtestParams| p.with_actor_id(actor(who));
+        let bumps = !matches!(change, AdminChange::Admin(_));
         let id = self.svc().queue_change(change).with_params(by).await.expect("queue_change");
         self.system().run_to_block(self.system().block_height() + ADMIN_DELAY);
         self.svc().apply_change(id).with_params(by).await.expect("apply_change");
+        // Every applied config change moves `TermsVersion` on by one.
+        if bumps {
+            self.terms_version.set(self.terms_version.get() + 1);
+        }
     }
 
     pub async fn set_gas(&self, gas: GasConfig) {

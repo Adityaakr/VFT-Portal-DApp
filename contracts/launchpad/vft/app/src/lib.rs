@@ -12,11 +12,21 @@
 //! locked, a transfer must have an admin (the launchpad) as sender or recipient, so the token can
 //! only move between a holder and the launchpad. Nobody can seed a DEX pool before the launchpad
 //! lists the token; the launchpad calls `UnlockTransfers` once its liquidity is in.
+//!
+//! Balances and allowances are ordered maps (re-check of 2026-12-04, RCB-01, RCG-01/02): a hash
+//! table rebuilds itself when it is full (448 x 2^k holders), and every transfer the launchpad, the
+//! RivrDEX pair or anyone else sends with a fixed gas budget would then have to pay for that
+//! rebuild. An ordered map grows one node at a time, so no transfer costs much more than the last.
+//!
+//! The launchpad moves a trade's tokens with `TransferSeq` / `TransferFromSeq`, which record the
+//! trade's sequence number when they move tokens (`LastAdminSeq`). A trade whose reply was lost is
+//! then decided from that number, not from a balance that anyone can raise by sending tokens to the
+//! launchpad (RCC-13).
 #![no_std]
 
 use sails_rs::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     gstd::{exec, msg},
     prelude::*,
 };
@@ -79,8 +89,8 @@ const VFT_ROUTE: &[u8] = &[12, b'V', b'f', b't'];
 
 #[derive(Debug)]
 pub struct State {
-    balances: HashMap<ActorId, U256>,
-    allowances: HashMap<(ActorId, ActorId), U256>,
+    balances: BTreeMap<ActorId, U256>,
+    allowances: BTreeMap<(ActorId, ActorId), U256>,
     name: String,
     symbol: String,
     decimals: u8,
@@ -92,6 +102,9 @@ pub struct State {
     burners: HashSet<ActorId>,
     admins: HashSet<ActorId>,
     transfers_locked: bool,
+    /// Sequence number of the last `TransferSeq` / `TransferFromSeq` that moved tokens. Only an
+    /// admin sends them; they must come in increasing order.
+    last_admin_seq: u64,
 }
 
 impl State {
@@ -102,7 +115,7 @@ impl State {
         if init.description.chars().count() > 500 {
             panic!("DescriptionError");
         }
-        let mut balances = HashMap::new();
+        let mut balances = BTreeMap::new();
         let mut total_supply = U256::zero();
         if !init.initial_supply.is_zero() {
             balances.insert(init.admin_id, init.initial_supply);
@@ -110,7 +123,7 @@ impl State {
         }
         Self {
             balances,
-            allowances: HashMap::new(),
+            allowances: BTreeMap::new(),
             name: init.name,
             symbol: init.symbol,
             decimals: init.decimals,
@@ -122,6 +135,7 @@ impl State {
             burners: [init.admin_id].into(),
             admins: [init.admin_id].into(),
             transfers_locked,
+            last_admin_seq: 0,
         }
     }
 
@@ -169,6 +183,33 @@ impl State {
         self.set_balance(from, new_from);
         self.set_balance(to, new_to);
         true
+    }
+
+    /// `transfer_from` by `spender`, exactly as the `TransferFrom` route does it.
+    fn transfer_from(&mut self, spender: ActorId, from: ActorId, to: ActorId, value: U256) -> bool {
+        if spender == from {
+            self.transfer(from, to, value)
+        } else if from == to || value.is_zero() {
+            false
+        } else {
+            let new_allowance = self
+                .allowance(from, spender)
+                .checked_sub(value)
+                .unwrap_or_else(|| panic!("InsufficientAllowance"));
+            self.transfer(from, to, value);
+            self.set_allowance(from, spender, new_allowance);
+            true
+        }
+    }
+
+    /// Checks that the caller is an admin and that `seq` comes after the last one recorded.
+    fn check_seq(&self, caller: ActorId, seq: u64) {
+        if !self.admins.contains(&caller) {
+            panic!("Not admin")
+        }
+        if seq <= self.last_admin_seq {
+            panic!("StaleSeq")
+        }
     }
 }
 
@@ -420,26 +461,64 @@ impl<'a> VftService<'a> {
     #[export]
     pub fn transfer_from(&mut self, from: ActorId, to: ActorId, value: U256) -> bool {
         let spender = msg::source();
+        let mutated = self.state.borrow_mut().transfer_from(spender, from, to, value);
+        if mutated {
+            self.emit_event(Event::Transfer { from, to, value }).expect("event");
+        }
+        mutated
+    }
+
+    /// `Transfer` for an admin (the launchpad) that records `seq` as `LastAdminSeq` when it moves
+    /// tokens. `seq` must be above the last one recorded (RCC-13).
+    #[export]
+    pub fn transfer_seq(&mut self, to: ActorId, value: U256, seq: u64) -> bool {
+        let from = msg::source();
         let mutated = {
             let mut st = self.state.borrow_mut();
-            if spender == from {
-                st.transfer(from, to, value)
-            } else if from == to || value.is_zero() {
+            st.check_seq(from, seq);
+            let mutated = st.transfer(from, to, value);
+            if mutated {
+                st.last_admin_seq = seq;
+            }
+            mutated
+        };
+        if mutated {
+            self.emit_event(Event::Transfer { from, to, value }).expect("event");
+        }
+        mutated
+    }
+
+    /// `TransferFrom` for an admin (the launchpad) that records `seq` as `LastAdminSeq` when it
+    /// moves tokens. With `whole_balance` it moves nothing, and returns `false`, unless `value` is
+    /// all `from` holds: the launchpad uses it for a sell whose proceeds are below the existential
+    /// deposit, which it accepts only as a full exit (RCB-02, owners' decision OD-1).
+    #[export]
+    pub fn transfer_from_seq(&mut self, from: ActorId, to: ActorId, value: U256, seq: u64, whole_balance: bool) -> bool {
+        let spender = msg::source();
+        let mutated = {
+            let mut st = self.state.borrow_mut();
+            st.check_seq(spender, seq);
+            if whole_balance && st.balance_of(from) != value {
                 false
             } else {
-                let new_allowance = st
-                    .allowance(from, spender)
-                    .checked_sub(value)
-                    .unwrap_or_else(|| panic!("InsufficientAllowance"));
-                st.transfer(from, to, value);
-                st.set_allowance(from, spender, new_allowance);
-                true
+                let mutated = st.transfer_from(spender, from, to, value);
+                if mutated {
+                    st.last_admin_seq = seq;
+                }
+                mutated
             }
         };
         if mutated {
             self.emit_event(Event::Transfer { from, to, value }).expect("event");
         }
         mutated
+    }
+
+    /// Sequence number of the last `TransferSeq` / `TransferFromSeq` that moved tokens (0 before
+    /// the first).
+    #[export]
+    pub fn last_admin_seq(&self) -> u64 {
+        self.state.borrow().last_admin_seq
     }
 
     #[export]

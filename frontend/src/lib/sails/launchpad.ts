@@ -128,7 +128,13 @@ export type LaunchpadError =
   | { FirstBuySkipped: string }
   | { NotUnwindable: null }
   | { NothingToClaim: null }
-  | { BelowExistentialDeposit: null };
+  | { BelowExistentialDeposit: null }
+  /**
+   * A sell whose proceeds are below the existential deposit is taken only as a full exit.
+   * `min_amount` is the fewest tokens whose sale reaches it now (`U256::MAX` if none does);
+   * sell at least that, or everything held (owners' decision OD-1, RCB-02).
+  */
+  | { SellBelowExistentialDeposit: { min_amount: number | string | bigint } };
 
 export type GradStep = "WrapVara" | "FindOrCreatePair" | "ApproveToken" | "ApproveWvara" | "AddLiquidity" | "BurnLp" | "UnlockTransfers" | "RevokeMinter" | "RevokeBurner" | "RevokeAdmin" | "Settle" | "Done";
 
@@ -281,7 +287,7 @@ export interface Launch {
   lp_burn_deferred: boolean;
 }
 
-export type LaunchState = "Trading" | "Ready" | "Graduating" | "Graduated" | "Failed" | "Aborted" | "Stuck";
+export type LaunchState = "Trading" | "Ready" | "Graduating" | "Graduated" | "Failed" | "Aborted" | "Stuck" | "Spawning";
 
 /**
  * A trade whose VFT transfer is in flight. The curve state has already been moved; the
@@ -341,14 +347,14 @@ export class LaunchpadProgram {
       Config: {"vft_code_id":"[u8;32]","addrs":"Addrs","raise_target_vara":"u128","graduation_fee_vara":"u128","pair_creation_fee_vara":"u128","total_supply":"U256","curve_supply":"U256","token_decimals":"u8","fee_bps":"u16","creator_fee_bps":"u16","min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32","graduation_creator_share_bps":"u16","max_launches_per_day":"u32","launch_fee_vara":"u128","snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16","gas":"GasConfig"},
       Addrs: {"rivr_factory":"[u8;32]","wvara":"[u8;32]","lp_dead":"[u8;32]","treasury":"[u8;32]"},
       GasConfig: {"gas_for_vft_init":"u64","gas_for_token_ops":"u64","gas_for_reply_deposit":"u64","reply_timeout":"u32","gas_for_create_pair":"u64","gas_for_add_liquidity":"u64"},
-      LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null"}},
+      LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null","SellBelowExistentialDeposit":{"min_amount":"U256"}}},
       GradStep: {"_enum":["WrapVara","FindOrCreatePair","ApproveToken","ApproveWvara","AddLiquidity","BurnLp","UnlockTransfers","RevokeMinter","RevokeBurner","RevokeAdmin","Settle","Done"]},
       TradeReceipt: {"seq":"u64","side":"Side","vara":"u128","tokens":"U256","fee":"u128","price_after_e18":"U256","completed_curve":"bool"},
       Side: {"_enum":["Buy","Sell"]},
       TokenMeta: {"name":"String","symbol":"String","description":"String","image":"String","website":"Option<String>","telegram":"Option<String>","twitter":"Option<String>","discord":"Option<String>","tokenomics":"Option<String>"},
       AdminChange: {"_enum":{"RaiseTarget":"u128","Treasury":"[u8;32]","Gas":"GasConfig","Fees":{"fee_bps":"u16","creator_fee_bps":"u16","graduation_fee_vara":"u128"},"Limits":{"min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32"},"LaunchPolicy":{"graduation_creator_share_bps":"u16","max_launches_per_day":"u32"},"LaunchFee":"u128","AntiSnipe":{"snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16"},"Admin":"[u8;32]"}},
       Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","lock_owner":"Option<[u8;32]>","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","deposit_sent_at":"u32","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16","launch_fee":"u128","snipe_until":"u32","snipe_max_tokens":"U256","creator_max_tokens":"U256","creator_bought":"U256","lp_burn_deferred":"bool"},
-      LaunchState: {"_enum":["Trading","Ready","Graduating","Graduated","Failed","Aborted","Stuck"]},
+      LaunchState: {"_enum":["Trading","Ready","Graduating","Graduated","Failed","Aborted","Stuck","Spawning"]},
       PendingTrade: {"side":"Side","trader":"[u8;32]","seq":"u64","vara_gross":"u128","vara_net":"u128","fee_creator":"u128","fee_protocol":"u128","tokens":"U256","prev_virtual_vara":"U256","prev_virtual_tokens":"U256","prev_real_remaining":"U256","prev_escrow":"u128","stuck":"bool","expires_at":"u32"},
       QueuedChange: {"id":"u64","change":"AdminChange","eta":"u32","expires_at":"u32"},
       Quote: {"side":"Side","amount_in":"U256","amount_out":"U256","fee_vara":"u128","price_after_e18":"U256","completes_curve":"bool","refund_vara":"u128"},
@@ -512,6 +518,26 @@ export class LaunchpadService {
   }
 
   /**
+   * Pays out everything parked for the caller under every launch, in the reply, once the sum
+   * reaches the existential deposit: amounts too small to claim one by one add up here
+   * (re-check of 2026-12-04, RCB-02, OD-1). Emits `PayoutClaimed` per launch.
+  */
+  public claimAllPayouts(): TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }> {
+    if (!this._program.programId) throw new Error('Program ID is not set');
+    return new TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }>(
+      this._program.api,
+      this._program.registry,
+      'send_message',
+      'Launchpad',
+      'ClaimAllPayouts',
+      null,
+      null,
+      'Result<u128, LaunchpadError>',
+      this._program.programId,
+    );
+  }
+
+  /**
    * Pays the creator in the reply itself, which reaches a program caller too.
   */
   public claimCreatorFees(token: ActorId): TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }> {
@@ -610,8 +636,13 @@ export class LaunchpadService {
    * Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
    * curve. The attached value pays the launch fee (`Config::launch_fee_vara`, M-05); anything
    * above it is the creator's first buy (the voucher only covers gas).
+   * 
+   * `max_launch_fee` and `terms_version` bind the terms the creator was shown: the launch is
+   * refused (`LaunchTermsChanged`, value returned) if the fee is above `max_launch_fee` or a
+   * config change was applied since `TermsVersion` returned `terms_version` (re-check of
+   * 2026-12-04, RCF-03).
   */
-  public launch(meta: TokenMeta, terms_hash: Array<number>, first_buy_min_tokens_out: number | string | bigint): TransactionBuilder<{ ok: ActorId } | { err: LaunchpadError }> {
+  public launch(meta: TokenMeta, terms_hash: Array<number>, first_buy_min_tokens_out: number | string | bigint, max_launch_fee: number | string | bigint, terms_version: number): TransactionBuilder<{ ok: ActorId } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
     return new TransactionBuilder<{ ok: ActorId } | { err: LaunchpadError }>(
       this._program.api,
@@ -619,8 +650,8 @@ export class LaunchpadService {
       'send_message',
       'Launchpad',
       'Launch',
-      [meta, terms_hash, first_buy_min_tokens_out],
-      '(TokenMeta, [u8; 32], U256)',
+      [meta, terms_hash, first_buy_min_tokens_out, max_launch_fee, terms_version],
+      '(TokenMeta, [u8; 32], U256, u128, u32)',
       'Result<[u8;32], LaunchpadError>',
       this._program.programId,
     );
@@ -650,8 +681,10 @@ export class LaunchpadService {
   }
 
   /**
-   * Resolves a trade whose transfer reply timed out by reading the VFT balance the launchpad
-   * actually holds. Anyone may call it.
+   * Resolves a trade whose transfer reply timed out from the token's `LastAdminSeq`: the
+   * trade's transfer records its sequence number exactly when it moves tokens, so tokens sent
+   * to the launchpad cannot change the outcome (re-check of 2026-12-04, RCC-13). Anyone may
+   * call it.
   */
   public reconcile(token: ActorId): TransactionBuilder<{ ok: boolean } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -791,6 +824,9 @@ export class LaunchpadService {
     );
   }
 
+  /**
+   * A launch whose token is still spawning is not shown.
+  */
   public launchInfo(token: ActorId): QueryBuilder<Launch | null> {
     return new QueryBuilder<Launch | null>(
       this._program.api,
@@ -859,6 +895,23 @@ export class LaunchpadService {
       null,
       null,
       'bool',
+    );
+  }
+
+  /**
+   * Every launch under which something is parked for `who`, with the amount (zero is the
+   * launch of refunds for launches that failed to spawn). `ClaimAllPayouts` pays the sum.
+  */
+  public payoutsOf(who: ActorId): QueryBuilder<Array<[ActorId, number | string | bigint]>> {
+    return new QueryBuilder<Array<[ActorId, number | string | bigint]>>(
+      this._program.api,
+      this._program.registry,
+      this._program.programId,
+      'Launchpad',
+      'PayoutsOf',
+      who,
+      '[u8;32]',
+      'Vec<([u8;32], u128)>',
     );
   }
 
@@ -944,6 +997,23 @@ export class LaunchpadService {
       $symbol,
       'String',
       'bool',
+    );
+  }
+
+  /**
+   * Version of the launch terms: it changes with every applied config change. `Launch`
+   * refuses a version that is no longer current (RCF-03).
+  */
+  public termsVersion(): QueryBuilder<number> {
+    return new QueryBuilder<number>(
+      this._program.api,
+      this._program.registry,
+      this._program.programId,
+      'Launchpad',
+      'TermsVersion',
+      null,
+      null,
+      'u32',
     );
   }
 
