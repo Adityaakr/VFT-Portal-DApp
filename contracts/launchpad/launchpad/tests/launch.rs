@@ -36,7 +36,7 @@ async fn launch_rejects_duplicate_names_case_insensitively() {
     assert!(h.svc().name_taken("  beta ".into()).await.unwrap());
     let dup = h
         .svc()
-        .launch(meta("BETA", "B2"), [0u8; 32], U256::zero())
+        .launch(meta("BETA", "B2"), [0u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)))
         .await;
     assert!(dup.is_err(), "duplicate name must be rejected");
@@ -53,7 +53,7 @@ async fn launch_with_first_buy_gives_creator_tokens_at_floor_price() {
     let before = h.balance(CREATOR);
     let token = h
         .svc()
-        .launch(meta("Gamma", "GAM"), [1u8; 32], U256::zero())
+        .launch(meta("Gamma", "GAM"), [1u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(first_buy))
         .await
         .unwrap()
@@ -72,10 +72,10 @@ async fn launch_with_first_buy_gives_creator_tokens_at_floor_price() {
 async fn launch_refuses_when_operating_reserve_is_too_low() {
     let h = setup().await;
     // Drain the reserve requirement by raising the minimum far above what the program holds.
-    h.set_limits(vara(1), vara(1_000_000), 1_000, 0).await;
+    h.set_limits(vara(1), launchpad_app::service::MAX_MIN_FREE_BALANCE, 1_000, 0).await;
     let res = h
         .svc()
-        .launch(meta("Delta", "DEL"), [0u8; 32], U256::zero())
+        .launch(meta("Delta", "DEL"), [0u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)))
         .await;
     assert!(res.is_err(), "LowReserve must reject the launch");
@@ -89,7 +89,7 @@ async fn spawn_failure_releases_the_name_and_refunds_the_first_buy() {
     let before = h.balance(CREATOR);
     let res = h
         .svc()
-        .launch(meta("Epsilon", "EPS"), [0u8; 32], U256::zero())
+        .launch(meta("Epsilon", "EPS"), [0u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(vara(10)))
         .await
         .unwrap();
@@ -108,7 +108,7 @@ async fn first_buy_slippage_is_rejected_before_the_spawn() {
     let before = h.balance(CREATOR);
     let res = h
         .svc()
-        .launch(meta("Zeta", "ZET"), [0u8; 32], U256::MAX)
+        .launch(meta("Zeta", "ZET"), [0u8; 32], U256::MAX, u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(vara(10)))
         .await;
     assert!(err_text(&res).contains("Slippage"), "{}", err_text(&res));
@@ -123,13 +123,13 @@ async fn launch_cooldown_limits_one_creator() {
     h.launch("Cool One", "C1").await;
     let again = h
         .svc()
-        .launch(meta("Cool Two", "C2"), [0u8; 32], U256::zero())
+        .launch(meta("Cool Two", "C2"), [0u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)))
         .await;
     assert!(err_text(&again).contains("LaunchCooldown"), "{}", err_text(&again));
     // A different creator is unaffected, and the first creator may launch again after the cooldown.
     h.svc()
-        .launch(meta("Other Creator", "OC"), [0u8; 32], U256::zero())
+        .launch(meta("Other Creator", "OC"), [0u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(BUYER)))
         .await
         .unwrap()

@@ -53,7 +53,7 @@ enum Role {
 #[tokio::test]
 async fn p3_14_curve_token_announces_its_initial_mint_and_role_changes() {
     let h = setup().await;
-    let (_, results) = run_call(&h, CREATOR, "Launch", (meta("Event Token", "EVT"), [7u8; 32], U256::zero()), 0, 3);
+    let (_, results) = run_call(&h, CREATOR, "Launch", (meta("Event Token", "EVT"), [7u8; 32], U256::zero(), u128::MAX, h.terms_version.get()), 0, 3);
     let token = *h.svc().launches().await.unwrap().last().expect("launched");
     let init = events_named(&results, token, "Vft", "Initialized");
     assert_eq!(init.len(), 1, "one Initialized event from the constructor");
@@ -91,7 +91,7 @@ async fn m07_bridged_tokens_and_organisations_are_reserved() {
     for (name, symbol) in [("Wrapped Coin", "WUSDC"), ("Bridged", "W3TH"), ("Gear Foundation Fan", "GFF"), ("Supporters DAO Club", "SDC"), ("Ninth", "9EAR")] {
         let res = h
             .svc()
-            .launch(meta(name, symbol), [7u8; 32], U256::zero())
+            .launch(meta(name, symbol), [7u8; 32], U256::zero(), u128::MAX, h.terms().await)
             .with_params(|p| p.with_actor_id(actor(CREATOR)))
             .await;
         assert!(err_text(&res).contains("ReservedName"), "{name} / {symbol}: {}", err_text(&res));
@@ -222,7 +222,7 @@ async fn m05_launches_pay_a_capped_fee() {
     let before = h.balance(CREATOR);
     let short = h
         .svc()
-        .launch(meta("Fee Short", "FSH"), [7u8; 32], U256::zero())
+        .launch(meta("Fee Short", "FSH"), [7u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(fee - 1))
         .await;
     assert!(err_text(&short).contains("LaunchFeeRequired"), "{}", err_text(&short));
@@ -231,7 +231,7 @@ async fn m05_launches_pay_a_capped_fee() {
     let liabilities = h.liabilities().await;
     let token = h
         .svc()
-        .launch(meta("Fee Paid", "FPD"), [7u8; 32], U256::zero())
+        .launch(meta("Fee Paid", "FPD"), [7u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(fee))
         .await
         .unwrap()
@@ -244,7 +244,7 @@ async fn m05_launches_pay_a_capped_fee() {
     // Value above the fee is the first buy.
     let token2 = h
         .svc()
-        .launch(meta("Fee And Buy", "FAB"), [7u8; 32], U256::zero())
+        .launch(meta("Fee And Buy", "FAB"), [7u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(fee + vara(20)))
         .await
         .unwrap()
@@ -312,7 +312,12 @@ async fn m09_large_buys_wait_for_the_anti_snipe_window() {
 /// included; selling makes room again. Other wallets are not limited by it.
 #[tokio::test]
 async fn m09_the_creator_buys_at_most_its_cap() {
-    let h = setup_with(|c| c.creator_max_bps = 500).await; // 5 % of the curve
+    // 5 % of the curve. The anti-snipe cap (window off) may not exceed the creator cap (RCB-05).
+    let h = setup_with(|c| {
+        c.creator_max_bps = 500;
+        c.snipe_max_buy_bps = 500;
+    })
+    .await;
     let cap = tokens(CURVE_SUPPLY_TOKENS) * 5 / 100;
     // Every fresh curve is the same: find a first buy well inside the cap.
     let probe = h.launch("Probe Curve", "PRB").await;
@@ -322,14 +327,14 @@ async fn m09_the_creator_buys_at_most_its_cap() {
     }
     let greedy = h
         .svc()
-        .launch(meta("Greedy Dev", "GRD"), [7u8; 32], U256::zero())
+        .launch(meta("Greedy Dev", "GRD"), [7u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(vara(300)))
         .await;
     assert!(err_text(&greedy).contains("CreatorCap"), "first buy over the cap: {}", err_text(&greedy));
 
     let token = h
         .svc()
-        .launch(meta("Modest Dev", "MDV"), [7u8; 32], U256::zero())
+        .launch(meta("Modest Dev", "MDV"), [7u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(first))
         .await
         .unwrap()

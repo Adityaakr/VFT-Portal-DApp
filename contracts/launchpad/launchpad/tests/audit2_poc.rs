@@ -131,7 +131,7 @@ async fn launches_are_limited_per_day() {
     h.set_launch_policy(5_000, 2).await;
     h.launch("Day One A", "DA").await;
     h.launch("Day One B", "DB").await;
-    let third = h.svc().launch(meta("Day One C", "DC"), [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
+    let third = h.svc().launch(meta("Day One C", "DC"), [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
     assert!(err_text(&third).contains("DailyLaunchLimit"), "{}", err_text(&third));
     h.system().run_to_block(h.system().block_height() + 28_800);
     h.launch("Day Two A", "DC").await;
@@ -155,11 +155,11 @@ async fn hostile_metadata_is_rejected() {
     let h = setup().await;
     let mut nul = meta("Nul Byte", "NB");
     nul.description = "hello\u{0}world".into();
-    let res = h.svc().launch(nul, [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
+    let res = h.svc().launch(nul, [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
     assert!(err_text(&res).contains("BadDescription"), "{}", err_text(&res));
     let mut link = meta("Bad Link", "BL");
     link.website = Some("javascript:alert(1)".into());
-    let res = h.svc().launch(link, [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
+    let res = h.svc().launch(link, [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
     assert!(err_text(&res).contains("BadLink"), "{}", err_text(&res));
 }
 
@@ -384,7 +384,7 @@ async fn launches_that_cannot_spawn_do_not_use_the_daily_limit() {
         let name = format!("Cheap {}", ["A", "B", "C", "D", "E", "F"][i]);
         let mid = program.send_bytes_with_gas(
             BUYER2,
-            encode_call("Launchpad", "Launch", (meta(&name, "CH"), [0u8; 32], U256::zero())),
+            encode_call("Launchpad", "Launch", (meta(&name, "CH"), [0u8; 32], U256::zero(), u128::MAX, h.terms_version.get())),
             20 * REVIEW_GIGA,
             0,
         );
@@ -398,9 +398,9 @@ async fn launches_that_cannot_spawn_do_not_use_the_daily_limit() {
     assert_eq!(h.svc().launch_count().await.unwrap(), 0);
     // All three slots of the day are still there, and the fourth launch is refused.
     for (name, symbol, who) in [("Honest A", "HA", CREATOR), ("Honest B", "HB", BUYER), ("Honest C", "HC", KEEPER)] {
-        let res = h.svc().launch(meta(name, symbol), [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(who))).await;
+        let res = h.svc().launch(meta(name, symbol), [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(who))).await;
         assert!(matches!(res, Ok(Ok(_))), "{}", err_text(&res));
     }
-    let fourth = h.svc().launch(meta("Honest D", "HD"), [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(ADMIN))).await;
+    let fourth = h.svc().launch(meta("Honest D", "HD"), [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(ADMIN))).await;
     assert!(err_text(&fourth).contains("DailyLaunchLimit"), "{}", err_text(&fourth));
 }

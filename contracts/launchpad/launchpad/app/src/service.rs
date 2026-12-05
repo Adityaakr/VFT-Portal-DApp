@@ -257,6 +257,39 @@ fn sell_payout(launch: &Launch, amount: U256) -> Result<(u128, curve::FeeSplit),
     Ok((gross, curve::split_fee(gross, launch.fee_bps, launch.creator_fee_bps)))
 }
 
+/// Removes `token`'s `Spawning` record, if it still has one.
+fn drop_spawning(st: &mut State, token: ActorId) {
+    if st.launches.get(&token).is_some_and(|l| l.state == LaunchState::Spawning) {
+        st.launches.remove(&token);
+        st.spawning = st.spawning.saturating_sub(1);
+    }
+}
+
+/// Fewest tokens whose sale nets at least `net` on `launch` as it stands, or `None` when no
+/// amount the launch can buy back does (re-check of 2026-12-04, RCB-02, OD-1).
+fn min_sell_for_net(launch: &Launch, net: u128) -> Option<U256> {
+    let net = U256::from(net);
+    if launch.state == LaunchState::Aborted {
+        // floor(escrow * amount / sold) >= net, without a fee.
+        let (escrow, sold) = (U256::from(launch.escrow), launch.sold());
+        if escrow.is_zero() {
+            return None;
+        }
+        let (q, r) = (net * sold).div_mod(escrow);
+        let amount = if r.is_zero() { q } else { q + U256::one() };
+        return (amount <= sold).then_some(amount);
+    }
+    // floor(vs * dt / (vt + dt)) >= gross  <=>  dt * (vs - gross) >= gross * vt.
+    let gross = U256::from(curve::gross_for_net(net.low_u128(), launch.fee_bps));
+    let (vs, vt) = (launch.virtual_vara, launch.virtual_tokens);
+    if gross > U256::from(launch.escrow) || vs <= gross {
+        return None;
+    }
+    let (q, r) = (gross * vt).div_mod(vs - gross);
+    let amount = if r.is_zero() { q } else { q + U256::one() };
+    (amount <= launch.sold()).then_some(amount)
+}
+
 fn revert_trade(st: &mut State, token: ActorId, pending: &PendingTrade) {
     let launch = st.launch_mut(&token);
     launch.virtual_vara = pending.prev_virtual_vara;
@@ -402,11 +435,11 @@ fn gas_needed(g: &GasConfig, calls: &[u64]) -> u64 {
     })
 }
 
-/// Launches one program will hold. Each costs about 1.4 KB of the 32 MiB a Gear program may
-/// use (state, map overhead, name and order entries); past the memory limit every allocating
-/// message would trap, sells and claims included. The cap keeps well clear of that; later
-/// launches go to a successor launchpad. Growing the tables also costs gas at each doubling
-/// (about 302 Ggas at launch #7 169); `launch` pays it before its spawn await (P2C-09, P2C-19).
+/// Launches one program will hold, spawning ones included; later launches go to a successor
+/// launchpad. The launch tables are ordered maps, which grow a node at a time, and `Launch`
+/// reserves room in the order list and the daily window for every launch in flight before its
+/// await, so no launch pays for a table rebuild after its spawn (P2C-09, P2C-19; re-check of
+/// 2026-12-04, RCB-09, RCC-11).
 pub const MAX_LAUNCHES: usize = 10_000;
 pub const MAX_PAGE: u32 = 100;
 /// Blocks in a day at 3 s blocks; the window of `Config::max_launches_per_day`.
@@ -414,15 +447,6 @@ pub const DAY_BLOCKS: u32 = 28_800;
 
 /// Most gas one message may carry on Vara (the per-block limit).
 pub const MAX_MESSAGE_GAS: u64 = 750_000_000_000;
-/// Lowest accepted gas budgets (audit 2026-12-03, H-03 and M-03). With less, every sell, buy,
-/// graduation step and unwind would fail at once, so not even the admin may set less. Measured
-/// in gtest 1.10 against the RivrDEX, wVARA and token programs this repository tests with
-/// (`docs/audit-2026-12-03-fixes.md`): a token operation needs 3 Ggas, a token constructor less
-/// than 5 Ggas, `handle_reply` 2 Ggas to book a wVARA mint or re-credit a bounced payout. The
-/// floors keep at least twice that. The two RivrDEX calls are bounded by what the factory and the
-/// pair themselves demand (200 Ggas to spawn a pair and a 100 Ggas `gas_for_full_tx` in the
-/// shipped factory config; measured 220 and 120 Ggas): re-check them against the factory a
-/// deployment uses.
 /// LP a RivrDEX pair mints to the dead address on its first deposit (Uniswap V2's
 /// `MINIMUM_LIQUIDITY`).
 pub const RIVR_MINIMUM_LIQUIDITY: u32 = 1_000;
@@ -431,9 +455,34 @@ pub const MIN_RAISE_VARA: u128 = 100_000_000_000_000;
 /// Highest trade fee (3 %) and graduation fee (25 % of the raise) a config may set (M-06).
 pub const MAX_FEE_BPS: u16 = 300;
 pub const MAX_GRADUATION_FEE_BPS: u16 = 2_500;
+/// Lowest accepted gas budgets (audit 2026-12-03, H-03 and M-03). With less, every sell, buy,
+/// graduation step and unwind would fail at once, so not even the admin may set less. Each keeps
+/// 1.5 times the worst case measured in gtest 1.10 against the RivrDEX, wVARA and token programs
+/// this repository tests with (re-check of 2026-12-04, RCG-05 and RCB-03; `tests/recheck_s1.rs`):
+/// - a token operation burns at most 6.63 Ggas over 100 000 holders arriving one by one, 10 000
+///   allowances and 2 000 full exits (typically 1.5 to 2.5 Ggas; a few calls, every few hundred,
+///   cost up to about 4.6 Ggas more, and that excess grows slowly with the tables), so the floor
+///   keeps 1.5 times the worst case at that size and little more: re-measure before relying on
+///   it with larger tables;
+/// - `handle_reply` burns 2.5 Ggas to re-credit a bounced payout with 3 600 parked payouts, and
+///   runs on this floor with 300 000;
+/// - the token constructor and the launch continuation: see `LAUNCH_SPARE_GAS`.
+///
+/// The two RivrDEX calls are bounded by what the factory and the pair themselves demand
+/// (200 Ggas to spawn a pair and a 100 Ggas `gas_for_full_tx` in the shipped factory config;
+/// measured 220 and 120 Ggas): re-check them against the factory a deployment uses.
 pub const MIN_GAS_FOR_TOKEN_OPS: u64 = 10_000_000_000;
-pub const MIN_GAS_FOR_VFT_INIT: u64 = 10_000_000_000;
 pub const MIN_REPLY_DEPOSIT: u64 = 10_000_000_000;
+/// What a `Launch` continuation needs beyond the first buy's token call and reply deposit: the
+/// gas the token's constructor burns and the continuation's own work. The waiting launch is
+/// refunded the unused part of `gas_for_vft_init`, and that refund is what its continuation runs
+/// on, so a smaller init budget let a gas limit spawn the token and then starve the launch
+/// (re-check of 2026-12-04, RCB-03). Measured in gtest 1.10 with the largest metadata the rules
+/// allow: a starved window exists up to `gas_for_token_ops + gas_for_reply_deposit + 6 Ggas`
+/// (10/10: 25, 20/20: 44, 10/20: 35 Ggas) and none above it. This keeps 1.5 times that.
+pub const LAUNCH_SPARE_GAS: u64 = 9_000_000_000;
+/// The init floor follows from the rule above with the other two budgets at their floors.
+pub const MIN_GAS_FOR_VFT_INIT: u64 = MIN_GAS_FOR_TOKEN_OPS + MIN_REPLY_DEPOSIT + LAUNCH_SPARE_GAS;
 pub const MIN_GAS_FOR_CREATE_PAIR: u64 = 240_000_000_000;
 pub const MIN_GAS_FOR_ADD_LIQUIDITY: u64 = 140_000_000_000;
 pub const REPLY_TIMEOUT_BLOCKS: core::ops::RangeInclusive<u32> = 10..=1_000;
@@ -452,6 +501,14 @@ pub const ADMIN_GRACE_BLOCKS: u32 = 14 * DAY_BLOCKS;
 pub const MAX_QUEUED_CHANGES: usize = 16;
 /// Highest launch fee a config may set: 100 VARA (M-05).
 pub const MAX_LAUNCH_FEE_VARA: u128 = 100_000_000_000_000;
+/// Highest minimum trade a config may set: 100 VARA. A higher one would stop buys like a pause
+/// that `PausedBuys` does not show (re-check of 2026-12-04, RCB-05).
+pub const MAX_MIN_TRADE_VARA: u128 = 100_000_000_000_000;
+/// Highest operating-reserve floor a config may set: 1 000 VARA (RCB-05). Above what the program
+/// holds, it refuses every launch.
+pub const MAX_MIN_FREE_BALANCE: u128 = 1_000_000_000_000_000;
+/// Longest per-creator launch cooldown: 7 days at 3 s blocks (RCB-05).
+pub const MAX_LAUNCH_COOLDOWN_BLOCKS: u32 = 7 * DAY_BLOCKS;
 /// Longest anti-snipe window: 1 hour at 3 s blocks (M-09).
 pub const MAX_SNIPE_WINDOW_BLOCKS: u32 = 1_200;
 /// Smallest per-buy cap during the anti-snipe window: 0.1 % of the curve supply, so a window
@@ -506,7 +563,9 @@ pub fn validate_config(c: &Config) {
     // would be paid out of buyers' escrow (audit 2026-12-03, M-08, P2C-08).
     check(c.min_free_balance >= wire::existential_deposit(), "reserve floor below the existential deposit");
     check(!c.curve_supply.is_zero() && c.curve_supply < c.total_supply, "supplies");
-    check(c.min_trade_vara > 0, "min trade");
+    check(c.min_trade_vara > 0 && c.min_trade_vara <= MAX_MIN_TRADE_VARA, "min trade");
+    check(c.min_free_balance <= MAX_MIN_FREE_BALANCE, "reserve floor above its cap");
+    check(c.launch_cooldown_blocks <= MAX_LAUNCH_COOLDOWN_BLOCKS, "launch cooldown");
     check(c.graduation_creator_share_bps as u128 <= curve::BPS, "creator share");
     check(c.max_launches_per_day > 0 && c.max_launches_per_day <= MAX_LAUNCHES as u32, "launches per day");
     // A raise of a few planck makes `v0` zero and hands the whole curve to the first buyer, and
@@ -515,12 +574,20 @@ pub fn validate_config(c: &Config) {
     check(c.pair_creation_fee_vara > 0, "pair fee");
     check(GRADUATION_TIMEOUT_BLOCKS.contains(&c.graduation_timeout_blocks), "graduation timeout");
     check(c.launch_fee_vara <= MAX_LAUNCH_FEE_VARA, "launch fee above its cap");
+    // A launch fee below the existential deposit could never be claimed on its own (re-check of
+    // 2026-12-04, RCB-07).
+    check(
+        c.launch_fee_vara == 0 || c.launch_fee_vara >= wire::existential_deposit(),
+        "launch fee below the existential deposit",
+    );
     check(c.snipe_window_blocks <= MAX_SNIPE_WINDOW_BLOCKS, "anti-snipe window");
     check(
         (MIN_SNIPE_MAX_BUY_BPS..=curve::BPS as u16).contains(&c.snipe_max_buy_bps),
         "anti-snipe buy cap",
     );
     check(c.creator_max_bps as u128 <= curve::BPS, "creator cap");
+    // The creator may always buy at least what the anti-snipe cap lets anyone buy (RCB-05).
+    check(c.creator_max_bps >= c.snipe_max_buy_bps, "creator cap below the anti-snipe cap");
     let a = &c.addrs;
     check(
         ![a.rivr_factory, a.wvara, a.lp_dead, a.treasury].iter().any(|x| x.is_zero()),
@@ -531,6 +598,11 @@ pub fn validate_config(c: &Config) {
     check(g.gas_for_reply_deposit >= MIN_REPLY_DEPOSIT, "reply deposit");
     check(g.gas_for_token_ops >= MIN_GAS_FOR_TOKEN_OPS, "token ops gas");
     check(g.gas_for_vft_init >= MIN_GAS_FOR_VFT_INIT, "token init gas");
+    // A launch's continuation runs on the init budget's refund (RCB-03).
+    check(
+        g.gas_for_vft_init >= g.gas_for_token_ops.saturating_add(g.gas_for_reply_deposit).saturating_add(LAUNCH_SPARE_GAS),
+        "token init gas below the first buy's",
+    );
     check(g.gas_for_create_pair >= MIN_GAS_FOR_CREATE_PAIR, "create pair gas");
     check(g.gas_for_add_liquidity >= MIN_GAS_FOR_ADD_LIQUIDITY, "add liquidity gas");
     let launch = [g.gas_for_vft_init, g.gas_for_token_ops, VALUE_SEND, VALUE_SEND];
@@ -543,16 +615,24 @@ pub fn validate_config(c: &Config) {
     check(costliest <= MAX_MESSAGE_GAS, "gas exceeds the block limit");
     // The curve must derive (raise covers fees, pool opens at or above the curve's last price).
     let net = curve::split_fee(c.raise_target_vara, c.fee_bps, c.creator_fee_bps).net;
-    let ok = net.checked_sub(c.graduation_fee_vara).is_some_and(|pool_vara| {
+    let params = net.checked_sub(c.graduation_fee_vara).and_then(|pool_vara| {
         curve::derive_params(
             U256::from(net),
             U256::from(pool_vara),
             c.curve_supply,
             c.total_supply - c.curve_supply,
         )
-        .is_some()
     });
-    check(ok, "curve");
+    let Some(params) = params else {
+        return check(false, "curve");
+    };
+    // The minimum trade must fit under the anti-snipe cap where tokens are cheapest, at the start
+    // of a fresh curve; otherwise nobody could buy during the window (RCB-05).
+    let min_trade_net = curve::split_fee(c.min_trade_vara, c.fee_bps, c.creator_fee_bps).net;
+    check(
+        curve::buy_tokens_out(params.v0, params.t0, U256::from(min_trade_net)) <= bps_of(c.curve_supply, c.snipe_max_buy_bps),
+        "minimum trade above the anti-snipe cap",
+    );
 }
 
 /// Writes a config change into `c` (an `AdminChange::Admin` changes nothing here).
@@ -709,16 +789,26 @@ impl<'a> LaunchpadService<'a> {
     /// Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
     /// curve. The attached value pays the launch fee (`Config::launch_fee_vara`, M-05); anything
     /// above it is the creator's first buy (the voucher only covers gas).
+    ///
+    /// `max_launch_fee` and `terms_version` bind the terms the creator was shown: the launch is
+    /// refused (`LaunchTermsChanged`, value returned) if the fee is above `max_launch_fee` or a
+    /// config change was applied since `TermsVersion` returned `terms_version` (re-check of
+    /// 2026-12-04, RCF-03).
     #[export]
     pub async fn launch(
         &mut self,
         meta: TokenMeta,
         terms_hash: [u8; 32],
         first_buy_min_tokens_out: U256,
+        max_launch_fee: u128,
+        terms_version: u32,
     ) -> Result<ActorId, LaunchpadError> {
         let creator = msg::source();
         let value = msg::value();
         let (payload, gas, config, name_key, symbol_key, fee, buy_value) = self.with_state_mut(|st| {
+            if st.config.launch_fee_vara > max_launch_fee || terms_version != st.config_version {
+                panic!("LaunchTermsChanged")
+            }
             // Every launch pays the fee (M-05); the rest of the value is the first buy.
             let fee = st.config.launch_fee_vara;
             let buy_value = value.checked_sub(fee).unwrap_or_else(|| panic!("LaunchFeeRequired"));
@@ -750,7 +840,8 @@ impl<'a> LaunchpadService<'a> {
             if st.symbols.contains(&symbol_key) {
                 panic!("SymbolTaken")
             }
-            if st.launch_order.len() >= MAX_LAUNCHES {
+            // Spawning launches hold their slot in `launches` (RCB-09, RCC-11).
+            if st.launches.len() >= MAX_LAUNCHES {
                 panic!("LaunchCapReached")
             }
             let now = exec::block_height();
@@ -762,10 +853,12 @@ impl<'a> LaunchpadService<'a> {
             while st.recent_launches.front().is_some_and(|at| at.saturating_add(DAY_BLOCKS) <= now) {
                 st.recent_launches.pop_front();
             }
-            if st.recent_launches.len() >= st.config.max_launches_per_day as usize {
+            // A launch uses the day's slot once its token spawned; until then it is counted through
+            // `spawning`, and a launch whose spawn fails, or that runs out of gas after it, gives
+            // the slot back (re-check of 2026-12-04, RCB-03).
+            if st.recent_launches.len() + st.spawning as usize >= st.config.max_launches_per_day as usize {
                 panic!("DailyLaunchLimit")
             }
-            st.recent_launches.push_back(now);
             st.last_launch_by_creator.insert(creator, now);
             if buy_value != 0 {
                 if st.paused_buys {
@@ -803,11 +896,9 @@ impl<'a> LaunchpadService<'a> {
             }
             st.names.insert(name_key.clone());
             st.symbols.insert(symbol_key.clone());
-            // Grow the launch tables now, in the part of the message that is paid before the
-            // spawn: an insert after the await that has to rehash could starve a normal launch
-            // after its token was spawned (audit 2026-12-03, P2C-09).
-            st.launches.reserve(1);
-            st.launch_order.reserve(1);
+            // The creator's refund entry exists before the await, so a refund after it, or the
+            // trap hook, only updates it (RCB-02).
+            st.open_payout(ActorId::zero(), creator);
             let init = wire::VftInit {
                 name: meta.name.clone(),
                 symbol: meta.symbol.clone(),
@@ -836,68 +927,40 @@ impl<'a> LaunchpadService<'a> {
             )
         });
 
-        // A trap after the spawn await (before the launch is recorded) frees the name and makes
-        // the creator's VARA claimable again. The cooldown stays: the spawn may have happened
-        // and cost the reserve its existential deposit, so starving it must not be repeatable.
-        let (hook_name, hook_symbol, hook_creator) = (name_key.clone(), symbol_key.clone(), creator);
-        self.on_trap(move |st| {
-            st.names.remove(&hook_name);
-            st.symbols.remove(&hook_symbol);
-            if value > 0 {
-                st.credit_payout(ActorId::zero(), hook_creator, value);
-            }
-        });
         // Same rule as `wire::call`: only a failure before the spawn is queued may refund.
-        let spawned: Result<ActorId, String> = match ProgramGenerator::create_program_bytes_with_gas_for_reply(
+        let future = match ProgramGenerator::create_program_bytes_with_gas_for_reply(
             config.vft_code_id,
             payload,
             gas.gas_for_vft_init,
             0,
             0,
         ) {
+            Ok(future) => future,
             Err(e) => {
-                // Nothing was sent (typically too little gas), so the day's slot is given back:
-                // otherwise cheap failing calls could use up the daily limit.
-                self.with_state_mut(|st| {
-                    st.recent_launches.pop_back();
-                });
-                Err(format!("{e:?}"))
-            }
-            Ok(future) => {
-                if gas.gas_for_reply_deposit != 0 {
-                    exec::reply_deposit(future.waiting_reply_to, gas.gas_for_reply_deposit)
-                        .unwrap_or_else(|_| panic!("ReplyDepositFailed"));
-                }
-                future
-                    .up_to(Some(gas.reply_timeout))
-                    .unwrap_or_else(|_| panic!("ReplyWaitFailed"))
-                    .await
-                    .map(|(token, _)| token)
-                    .map_err(|e| format!("{e:?}"))
-            }
-        };
-        let token = match spawned {
-            Ok(token) => token,
-            Err(reason) => {
+                // Nothing was sent (typically too little gas): the name and the cooldown are
+                // given back, and the slot was never taken.
                 self.with_state_mut(|st| {
                     st.names.remove(&name_key);
                     st.symbols.remove(&symbol_key);
                     st.last_launch_by_creator.remove(&creator);
                 });
-                self.pay(ActorId::zero(), creator, value);
-                return Err(LaunchpadError::SpawnFailed(reason));
+                self.pay_or_park(ActorId::zero(), creator, value);
+                self.with_state_mut(|st| st.close_payout(ActorId::zero(), creator));
+                return Err(LaunchpadError::SpawnFailed(format!("{e:?}")));
             }
         };
-
+        let token = future.program_id;
         let (params, pool_vara_target, pool_tokens) = curve_params_for(&config);
-        let created_at = exec::block_height();
+        // The launch is recorded before the await, in state `Spawning`: it holds its slot in the
+        // tables, so nothing after the spawn grows them, even with other launches in flight
+        // (re-check of 2026-12-04, RCB-09, RCC-11). Its first buy's payout entry is created too.
         self.with_state_mut(|st| {
             let launch = Launch {
                 token,
                 creator,
                 name: meta.name.clone(),
                 symbol: meta.symbol.clone(),
-                state: LaunchState::Trading,
+                state: LaunchState::Spawning,
                 step: GradStep::WrapVara,
                 v0: params.v0,
                 t0: params.t0,
@@ -925,7 +988,7 @@ impl<'a> LaunchpadService<'a> {
                 deposit_sent_at: 0,
                 lp_burned: U256::zero(),
                 roles_renounced: false,
-                created_at,
+                created_at: 0,
                 ready_at: 0,
                 fail_reason: String::new(),
                 fail_retryable: false,
@@ -937,17 +1000,76 @@ impl<'a> LaunchpadService<'a> {
                 creator_fee_bps: config.creator_fee_bps,
                 graduation_creator_share_bps: config.graduation_creator_share_bps,
                 launch_fee: fee,
-                snipe_until: created_at.saturating_add(config.snipe_window_blocks),
+                snipe_until: 0,
                 snipe_max_tokens: bps_of(config.curve_supply, config.snipe_max_buy_bps),
                 creator_max_tokens: bps_of(config.curve_supply, config.creator_max_bps),
                 creator_bought: U256::zero(),
                 lp_burn_deferred: false,
-                // The launch fee is the treasury's from here on (M-05).
-                protocol_fees: fee,
+                // Booked when the spawn succeeds.
+                protocol_fees: 0,
             };
             st.launches.insert(token, launch);
+            st.spawning += 1;
+            // Room for every launch in flight, so none of their pushes after the await
+            // reallocates.
+            st.launch_order.reserve(st.spawning as usize);
+            st.recent_launches.reserve(st.spawning as usize);
+            if buy_value > 0 {
+                st.open_payout(token, creator);
+            }
+        });
+        // A trap after the spawn await, before the launch is recorded, reverts the continuation:
+        // the hook then drops the `Spawning` record, frees the name and the slot, and makes the
+        // creator's VARA claimable again. The cooldown stays: the spawn may have happened and cost
+        // the reserve its existential deposit, so starving it must not be repeatable.
+        let (hook_name, hook_symbol) = (name_key.clone(), symbol_key.clone());
+        self.on_trap(move |st| {
+            drop_spawning(st, token);
+            st.names.remove(&hook_name);
+            st.symbols.remove(&hook_symbol);
+            if value > 0 {
+                st.credit_payout(ActorId::zero(), creator, value);
+            }
+            st.close_payout(token, creator);
+            st.close_payout(ActorId::zero(), creator);
+        });
+        if gas.gas_for_reply_deposit != 0 {
+            exec::reply_deposit(future.waiting_reply_to, gas.gas_for_reply_deposit)
+                .unwrap_or_else(|_| panic!("ReplyDepositFailed"));
+        }
+        let spawned = future
+            .up_to(Some(gas.reply_timeout))
+            .unwrap_or_else(|_| panic!("ReplyWaitFailed"))
+            .await
+            .map_err(|e| format!("{e:?}"));
+        if let Err(reason) = spawned {
+            self.with_state_mut(|st| {
+                drop_spawning(st, token);
+                st.names.remove(&name_key);
+                st.symbols.remove(&symbol_key);
+                st.last_launch_by_creator.remove(&creator);
+                st.close_payout(token, creator);
+            });
+            // Parked if below the existential deposit, which the runtime would drop (P2A-04).
+            self.pay_or_park(ActorId::zero(), creator, value);
+            self.with_state_mut(|st| st.close_payout(ActorId::zero(), creator));
+            return Err(LaunchpadError::SpawnFailed(reason));
+        }
+
+        let created_at = exec::block_height();
+        self.with_state_mut(|st| {
+            let launch = st.launch_mut(&token);
+            launch.state = LaunchState::Trading;
+            launch.created_at = created_at;
+            launch.snipe_until = created_at.saturating_add(config.snipe_window_blocks);
+            // The launch fee is the treasury's from here on (M-05).
+            launch.protocol_fees = fee;
+            st.spawning -= 1;
+            // Room was reserved before the await: no reallocation here.
             st.launch_order.push(token);
+            st.recent_launches.push_back(created_at);
             st.owe(fee);
+            st.close_payout(ActorId::zero(), creator);
         });
         self.emit_event(Event::Launched {
             token,
@@ -986,7 +1108,8 @@ impl<'a> LaunchpadService<'a> {
                     let _ = self.run_buy(token, creator, plan).await;
                 }
                 Err(reason) => {
-                    self.pay(token, creator, buy_value);
+                    self.pay_or_park(token, creator, buy_value);
+                    self.with_state_mut(|st| st.close_payout(token, creator));
                     return Err(LaunchpadError::FirstBuySkipped(String::from(reason)));
                 }
             }
@@ -1028,6 +1151,7 @@ impl<'a> LaunchpadService<'a> {
         }
         let seller = msg::source();
         let gas = self.gas();
+        let ed = wire::existential_deposit();
         let pending = self.with_state_mut(|st| {
             let launch = st.launch(&token);
             if !matches!(launch.state, LaunchState::Trading | LaunchState::Aborted) {
@@ -1070,18 +1194,32 @@ impl<'a> LaunchpadService<'a> {
             launch.escrow -= gross;
             launch.busy = Some(pending.clone());
             st.settle(gross);
+            // The seller's payout entry exists before the await, so the continuation, a
+            // `Reconcile` or a bounce in `handle_reply` only updates it (RCB-02).
+            st.open_payout(token, seller);
             pending
         });
         let seq = pending.seq;
         self.on_trap(move |st| mark_stuck(st, token, seq));
         let me = exec::program_id();
-        let result = wire::vft_transfer_from(token, seller, me, amount, &gas).await;
+        // Proceeds below the existential deposit are parked, so they are taken only from a seller
+        // who leaves with everything it holds: the token refuses a partial transfer (owners'
+        // decision OD-1).
+        let dust = pending.vara_net < ed;
+        let result = wire::vft_transfer_from_seq(token, seller, me, amount, pending.seq, dust, &gas).await;
         if !self.with_state(|st| holds_trade(st, &token, pending.seq)) {
             // `reconcile` already settled this trade: its outcome stands.
             return Err(LaunchpadError::TradeStuck);
         }
-        match result {
+        let outcome = match result {
             Ok(true) => Ok(self.commit_trade(token, &pending)),
+            Ok(false) if dust => {
+                let min_amount = self.with_state_mut(|st| {
+                    revert_trade(st, token, &pending);
+                    min_sell_for_net(st.launch(&token), ed).unwrap_or(U256::MAX)
+                });
+                Err(LaunchpadError::SellBelowExistentialDeposit { min_amount })
+            }
             Ok(false)
             | Err(CallError::Send)
             | Err(CallError::Reply)
@@ -1101,13 +1239,17 @@ impl<'a> LaunchpadService<'a> {
             Err(CallError::Timeout) | Err(CallError::Decode) => {
                 self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
                 self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
-                Err(LaunchpadError::TradeStuck)
+                return Err(LaunchpadError::TradeStuck);
             }
-        }
+        };
+        self.with_state_mut(|st| st.close_payout(token, seller));
+        outcome
     }
 
-    /// Resolves a trade whose transfer reply timed out by reading the VFT balance the launchpad
-    /// actually holds. Anyone may call it.
+    /// Resolves a trade whose transfer reply timed out from the token's `LastAdminSeq`: the
+    /// trade's transfer records its sequence number exactly when it moves tokens, so tokens sent
+    /// to the launchpad cannot change the outcome (re-check of 2026-12-04, RCC-13). Anyone may
+    /// call it.
     #[export]
     pub async fn reconcile(&mut self, token: ActorId) -> Result<bool, LaunchpadError> {
         ensure_no_value();
@@ -1128,8 +1270,7 @@ impl<'a> LaunchpadService<'a> {
         });
         let owner = msg::id();
         self.on_trap(move |st| st.launch_mut(&token).release_lock(owner));
-        let me = exec::program_id();
-        let held = wire::vft_balance_of(token, me, &gas).await;
+        let last_seq = wire::vft_last_admin_seq(token, &gas).await;
         let owned = self.with_state_mut(|st| {
             let launch = st.launch_mut(&token);
             let owned = launch.owns_lock(owner);
@@ -1140,16 +1281,9 @@ impl<'a> LaunchpadService<'a> {
         if !owned || self.with_state(|st| st.launch(&token).busy.as_ref().map(|p| p.seq)) != Some(pending.seq) {
             return Err(LaunchpadError::Unreconcilable);
         }
-        let held = held.map_err(|_| LaunchpadError::Unreconcilable)?;
-        let (committed_expected, reverted_expected) = self.with_state(|st| {
-            let launch = st.launch(&token);
-            (
-                launch.real_remaining + launch.pool_tokens,
-                pending.prev_real_remaining + launch.pool_tokens,
-            )
-        });
-        let outcome = pending.reconcile_outcome(held, committed_expected, reverted_expected);
-        if outcome == Some(true) {
+        let last_seq = last_seq.map_err(|_| LaunchpadError::Unreconcilable)?;
+        let outcome = pending.reconcile_outcome(last_seq);
+        let result = if outcome == Some(true) {
             self.commit_trade(token, &pending);
             self.emit_event(Event::Reconciled { token, seq: pending.seq, committed: true })
                 .expect("event");
@@ -1157,14 +1291,17 @@ impl<'a> LaunchpadService<'a> {
         } else if outcome == Some(false) {
             self.with_state_mut(|st| revert_trade(st, token, &pending));
             if pending.side == Side::Buy {
-                self.pay(token, pending.trader, pending.vara_gross);
+                // Parked if below the existential deposit, which the runtime would drop (P2A-04).
+                self.pay_or_park(token, pending.trader, pending.vara_gross);
             }
             self.emit_event(Event::Reconciled { token, seq: pending.seq, committed: false })
                 .expect("event");
             Ok(false)
         } else {
-            Err(LaunchpadError::Unreconcilable)
-        }
+            return Err(LaunchpadError::Unreconcilable);
+        };
+        self.with_state_mut(|st| st.close_payout(token, pending.trader));
+        result
     }
 
     // ------------------------------------------------------------------ graduation
@@ -1522,22 +1659,16 @@ impl<'a> LaunchpadService<'a> {
         ensure_no_value();
         let caller = msg::source();
         let amount = self.with_state_mut(|st| {
-            let amount = st.pending_payouts.get(&(token, caller)).copied().unwrap_or(0);
+            let amount = st.parked(token, caller);
             if amount == 0 {
                 return Err(LaunchpadError::NothingToClaim);
             }
             if amount < wire::existential_deposit() {
                 return Err(LaunchpadError::BelowExistentialDeposit);
             }
-            // A send to the caller still awaiting its reply keeps the key, so its bounce never
-            // grows the table inside `handle_reply` (M-04).
-            if st.payout_in_flight(token, caller) {
-                st.pending_payouts.insert((token, caller), 0);
-            } else {
-                st.pending_payouts.remove(&(token, caller));
-            }
-            st.settle(amount);
-            Ok(amount)
+            // A send to the caller still awaiting its reply keeps the entry, so its bounce is
+            // credited to it in `handle_reply` (M-04).
+            Ok(st.take_parked(token, caller))
         });
         let amount = match amount {
             Ok(amount) => amount,
@@ -1545,6 +1676,38 @@ impl<'a> LaunchpadService<'a> {
         };
         self.emit_event(Event::PayoutClaimed { token, to: caller, amount }).expect("event");
         CommandReply::new(Ok(amount)).with_value(amount)
+    }
+
+    /// Pays out everything parked for the caller under every launch, in the reply, once the sum
+    /// reaches the existential deposit: amounts too small to claim one by one add up here
+    /// (re-check of 2026-12-04, RCB-02, OD-1). Emits `PayoutClaimed` per launch.
+    #[export]
+    pub fn claim_all_payouts(&mut self) -> CommandReply<Result<u128, LaunchpadError>> {
+        ensure_no_value();
+        let caller = msg::source();
+        let claimed = self.with_state_mut(|st| {
+            let parked = st.payouts_of(caller);
+            let total = parked.iter().try_fold(0u128, |acc, (_, a)| acc.checked_add(*a));
+            let total = total.unwrap_or_else(|| panic!("LiabilityOverflow"));
+            if total == 0 {
+                return Err(LaunchpadError::NothingToClaim);
+            }
+            if total < wire::existential_deposit() {
+                return Err(LaunchpadError::BelowExistentialDeposit);
+            }
+            for (token, _) in &parked {
+                st.take_parked(*token, caller);
+            }
+            Ok((total, parked))
+        });
+        let (total, parked) = match claimed {
+            Ok(claimed) => claimed,
+            Err(err) => return Err(err).into(),
+        };
+        for (token, amount) in parked {
+            self.emit_event(Event::PayoutClaimed { token, to: caller, amount }).expect("event");
+        }
+        CommandReply::new(Ok(total)).with_value(total)
     }
 
     // ------------------------------------------------------------------ queries
@@ -1598,9 +1761,10 @@ impl<'a> LaunchpadService<'a> {
         })
     }
 
+    /// A launch whose token is still spawning is not shown.
     #[export]
     pub fn launch_info(&self, token: ActorId) -> Option<Launch> {
-        self.with_state(|st| st.launches.get(&token).cloned())
+        self.with_state(|st| st.launches.get(&token).filter(|l| l.state != LaunchState::Spawning).cloned())
     }
 
     /// Every launch, oldest first. Grows with the program; prefer `LaunchesPage`.
@@ -1623,7 +1787,21 @@ impl<'a> LaunchpadService<'a> {
 
     #[export]
     pub fn pending_payout(&self, token: ActorId, who: ActorId) -> u128 {
-        self.with_state(|st| st.pending_payouts.get(&(token, who)).copied().unwrap_or(0))
+        self.with_state(|st| st.parked(token, who))
+    }
+
+    /// Every launch under which something is parked for `who`, with the amount (zero is the
+    /// launch of refunds for launches that failed to spawn). `ClaimAllPayouts` pays the sum.
+    #[export]
+    pub fn payouts_of(&self, who: ActorId) -> Vec<(ActorId, u128)> {
+        self.with_state(|st| st.payouts_of(who))
+    }
+
+    /// Version of the launch terms: it changes with every applied config change. `Launch`
+    /// refuses a version that is no longer current (RCF-03).
+    #[export]
+    pub fn terms_version(&self) -> u32 {
+        self.with_state(|st| st.config_version)
     }
 
     #[export]
@@ -1676,7 +1854,10 @@ impl<'a> LaunchpadService<'a> {
             panic!("ImmutableConfig")
         }
         validate_config(&config);
-        self.with_state_mut(|st| st.config = config.clone());
+        self.with_state_mut(|st| {
+            st.config = config.clone();
+            st.config_version = st.config_version.wrapping_add(1);
+        });
         self.emit_event(Event::ConfigUpdated { setter: String::from(setter), config }).expect("event");
     }
 
@@ -1834,7 +2015,12 @@ impl<'a> LaunchpadService<'a> {
     ) -> Result<TradeReceipt, LaunchpadError> {
         let gas = self.gas();
         let refund = plan.refund;
-        let pending = self.with_state_mut(|st| apply_buy(st, token, buyer, &plan));
+        let pending = self.with_state_mut(|st| {
+            // The buyer's payout entry exists before the await, so a refund after it, a
+            // `Reconcile` or a bounce in `handle_reply` only updates it (RCB-02).
+            st.open_payout(token, buyer);
+            apply_buy(st, token, buyer, &plan)
+        });
         let seq = pending.seq;
         self.on_trap(move |st| mark_stuck(st, token, seq));
         if refund > 0 {
@@ -1842,12 +2028,12 @@ impl<'a> LaunchpadService<'a> {
             // existential deposit it is parked, as the runtime would drop it (P2A-04).
             self.pay_or_park(token, buyer, refund);
         }
-        let result = wire::vft_transfer(token, buyer, pending.tokens, &gas).await;
+        let result = wire::vft_transfer_seq(token, buyer, pending.tokens, pending.seq, &gas).await;
         if !self.with_state(|st| holds_trade(st, &token, pending.seq)) {
             // `reconcile` already settled this trade: its outcome stands.
             return Err(LaunchpadError::TradeStuck);
         }
-        match result {
+        let outcome = match result {
             Ok(true) => Ok(self.commit_trade(token, &pending)),
             Ok(false)
             | Err(CallError::Send)
@@ -1869,9 +2055,11 @@ impl<'a> LaunchpadService<'a> {
             Err(CallError::Timeout) | Err(CallError::Decode) => {
                 self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
                 self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
-                Err(LaunchpadError::TradeStuck)
+                return Err(LaunchpadError::TradeStuck);
             }
-        }
+        };
+        self.with_state_mut(|st| st.close_payout(token, buyer));
+        outcome
     }
 
     /// Books the fees of a successful trade, clears the lock, pays a seller, flips the launch

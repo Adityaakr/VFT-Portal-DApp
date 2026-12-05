@@ -314,7 +314,9 @@ async fn stuck_launch(msgs: u32) -> Option<(Harness, ActorId, ActorId, U256)> {
     program.send_bytes_with_gas(KEEPER, encode_call("Launchpad", "Graduate", (token,)), 700 * GIGA, 0);
     let (mut processed, mut blocks) = (0u32, 0u32);
     while processed < msgs && blocks < 90 {
-        processed += system.run_next_block_with_allowance(3 * GIGA).total_processed;
+        // 4 Ggas a block: every launchpad message must fit in one block's allowance (the
+        // ordered tables of the re-check of 2026-12-04 made each about 0.25 Ggas dearer).
+        processed += system.run_next_block_with_allowance(4 * GIGA).total_processed;
         blocks += 1;
     }
     for _ in 0..101 {

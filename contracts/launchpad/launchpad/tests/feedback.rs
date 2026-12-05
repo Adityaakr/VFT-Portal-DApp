@@ -83,7 +83,7 @@ async fn fb_value_conservation_through_full_lifecycle() {
     let traders = [CREATOR, BUYER, BUYER2];
     let token = h
         .svc()
-        .launch(meta("Cons One", "C1"), [1u8; 32], U256::zero())
+        .launch(meta("Cons One", "C1"), [1u8; 32], U256::zero(), u128::MAX, h.terms().await)
         .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(vara(20)))
         .await
         .unwrap()
@@ -96,15 +96,23 @@ async fn fb_value_conservation_through_full_lifecycle() {
     inv(&h, &ls, &traders, "buy 150").await;
     h.sell(token, BUYER, r.tokens / 3).await;
     inv(&h, &ls, &traders, "sell 1/3").await;
-    // Dust sells (net < ED) are deferred; three of them still stay below ED.
+    // A partial sell whose proceeds are below the existential deposit is refused and changes
+    // nothing (owners' decision OD-1, re-check of 2026-12-04, RCB-02); the refusal names the
+    // fewest tokens that reach it, and selling those pays out at once.
+    let mut min_amount = U256::zero();
     for i in 0..3 {
-        h.sell(token, BUYER, tokens(1_000_000)).await;
+        let res = h.svc().sell(token, tokens(1_000_000), 0, u32::MAX).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+        match res {
+            Ok(Err(launchpad_client::LaunchpadError::SellBelowExistentialDeposit { min_amount: m })) => min_amount = m,
+            other => core::panic!("dust sell {i}: {other:?}"),
+        }
         inv(&h, &ls, &traders, &format!("dust {i}")).await;
     }
-    let dust = h.svc().pending_payout(token, actor(BUYER)).await.unwrap();
-    assert!(dust > 0);
-    let claim = h.svc().claim_payout(token).with_params(|p| p.with_actor_id(actor(BUYER))).await.unwrap();
-    println!("dust pending {dust}, claim -> {claim:?}");
+    assert_eq!(h.svc().pending_payout(token, actor(BUYER)).await.unwrap(), 0, "nothing was parked");
+    assert!(min_amount > tokens(1_000_000));
+    let paid = h.sell(token, BUYER, min_amount).await;
+    assert!(paid.vara >= vara(1), "the named minimum reaches the existential deposit");
+    inv(&h, &ls, &traders, "sell of the named minimum").await;
     // Sell-out with a large refund.
     let before = h.program_balance();
     let r = h.buy(token, BUYER2, vara(5_000)).await;
@@ -240,9 +248,11 @@ async fn fb_curve_edges_and_rounding_drift() {
     let one = try_sell(&h, token, BUYER, U256::one()).await;
     println!("sell 1 unit: {one}");
     assert!(one.contains("ZeroOutput"), "{one}");
-    // rounding drift: many alternating trades
+    // rounding drift: many alternating trades. Each buy is at least 2 VARA, so selling two
+    // thirds of it nets more than the existential deposit: a partial sell below it is refused
+    // since the owners' decision OD-1 (re-check of 2026-12-04, RCB-02).
     for i in 0..30u128 {
-        let r = h.buy(token, if i % 2 == 0 { BUYER } else { BUYER2 }, vara(1 + (i * 37) % 23)).await;
+        let r = h.buy(token, if i % 2 == 0 { BUYER } else { BUYER2 }, vara(2 + (i * 37) % 23)).await;
         h.sell(token, if i % 2 == 0 { BUYER } else { BUYER2 }, r.tokens * U256::from(2u32) / U256::from(3u32)).await;
         if i % 10 == 9 {
             inv(&h, &[token], &traders, &format!("drift {i}")).await;
@@ -434,10 +444,11 @@ async fn fb_fail_every_step_then_resume() {
 #[tokio::test]
 async fn fb_limits_and_name_uniqueness() {
     let h = setup().await;
+    let terms = h.terms().await;
     let launch = |name: String, sym: &'static str, value: u128| {
         let mut s = h.svc();
         async move {
-            s.launch(meta(&name, sym), [0u8; 32], U256::zero())
+            s.launch(meta(&name, sym), [0u8; 32], U256::zero(), u128::MAX, terms)
                 .with_params(|p| p.with_actor_id(actor(CREATOR)).with_value(value))
                 .await
         }
@@ -457,7 +468,7 @@ async fn fb_limits_and_name_uniqueness() {
     assert!(err_text(&launch("é".repeat(10), "L", 0).await).contains("BadName"));
     let mut m = meta("Desc", "D");
     m.description = "d".repeat(501);
-    let r = h.svc().launch(m, [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
+    let r = h.svc().launch(m, [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
     assert!(err_text(&r).contains("BadDescription"));
     // case / whitespace / unicode
     assert!(launch("Doge".into(), "D1", 0).await.unwrap().is_ok());
@@ -486,6 +497,6 @@ async fn fb_limits_and_name_uniqueness() {
     // oversized metadata (image URL is unbounded)
     let mut m = meta("Huge Image", "HI");
     m.image = "i".repeat(60_000);
-    let r = h.svc().launch(m, [0u8; 32], U256::zero()).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
+    let r = h.svc().launch(m, [0u8; 32], U256::zero(), u128::MAX, h.terms().await).with_params(|p| p.with_actor_id(actor(CREATOR))).await;
     assert!(err_text(&r).contains("LinkTooLong"), "oversized image must be refused");
 }
