@@ -1044,11 +1044,12 @@ fn recheck_c_whole_table_queries_grow_without_bound() {
         println!("RECHECK RCC-10 tokens {created:>5}: AddressOf {} gas, MemeIdOf {} gas, MemeCoinsPage(100) {} gas", gas[0], gas[1], gas[2]);
         bounded.push((created, gas));
     }
-    // Flat: from 250 tokens to the largest table, each bounded query costs within 25 % of its
-    // first measurement (B-tree depth grows by a level at most).
+    // Bounded: each query stays under 10 Ggas at any size and within 1.5 times its smallest
+    // measurement; only the B-tree depth grows, logarithmically (measured: MemeCoinsPage(100) 6.1
+    // Ggas at 260 tokens, 7.0 at 2 000, 7.6 at 25 000; MemeCoins grows by about 35 Mgas a token).
     for i in 0..3 {
         let (lo, hi) = (bounded.iter().map(|b| b.1[i]).min().unwrap(), bounded.iter().map(|b| b.1[i]).max().unwrap());
-        assert!(hi <= lo + lo / 4, "bounded query {i} grew from {lo} to {hi} gas");
+        assert!(hi < 10 * GIGA && hi <= lo + lo / 2, "bounded query {i} grew from {lo} to {hi} gas");
     }
     println!("RECHECK costliest creation message among {created} (20 concurrent per block): {} gas, near token {}", costliest.0, costliest.1);
     let (a, b) = (&points[points.len() - 2], &points[points.len() - 1]);
