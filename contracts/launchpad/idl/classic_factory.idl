@@ -1,7 +1,13 @@
 type InitConfigFactory = struct {
+  /// The token code. Fixed for the life of the factory (RCC-14).
   meme_code_id: code_id,
+  /// The admin, optionally followed by a nominee who takes over with `AcceptAdmin` without the
+  /// timelock (for handing a freshly deployed factory to a multisig). One or two distinct,
+  /// non-zero accounts.
   factory_admin_account: vec actor_id,
+  /// `MIN_GAS_FOR_PROGRAM` to `MAX_GAS_SETTING`.
   gas_for_program: u64,
+  /// `MIN_GAS_FOR_REPLY_DEPOSIT` to `MAX_GAS_SETTING`.
   gas_for_reply_deposit: u64,
 };
 
@@ -27,6 +33,27 @@ type ExternalLinks = struct {
   tokenomics: opt str,
 };
 
+/// An admin change waiting out the timelock (RCC-14).
+type FactoryChange = enum {
+  /// Nominates the next admin; it takes over when it calls `AcceptAdmin`.
+  Admin: actor_id,
+  /// Gas for the token's constructor, `MIN_GAS_FOR_PROGRAM` to `MAX_GAS_SETTING`.
+  GasForProgram: u64,
+  /// Gas reserved for the spawn's reply, `MIN_GAS_FOR_REPLY_DEPOSIT` to `MAX_GAS_SETTING`.
+  GasForReplyDeposit: u64,
+};
+
+/// What `ResolveSpawn` found.
+type SpawnResolution = enum {
+  /// The token exists: it is listed under this id and the creator got the excess value.
+  Listed: u64,
+  /// The token was never created or failed its constructor: the name is free again and the
+  /// creator got this much back.
+  Refunded: u128,
+  /// No clear answer (the query timed out or the token is not initialised yet): try again.
+  Unresolved,
+};
+
 type MemeRecord = struct {
   name: str,
   symbol: str,
@@ -35,44 +62,104 @@ type MemeRecord = struct {
   admins: vec actor_id,
 };
 
+/// A creation whose token has not answered yet (RCC-06, RCC-07).
+type PendingSpawn = struct {
+  creator: actor_id,
+  /// What the creator attached, held until the spawn is resolved.
+  value: u128,
+  /// The creation's own wait ran out: `ResolveSpawn` settles it once the reply is in.
+  timed_out: bool,
+  /// The creation's reply, recorded by `handle_reply` when it came: `true` the token was
+  /// created, `false` the creation failed. `None`: no reply yet.
+  created: opt bool,
+};
+
+type QueuedChange = struct {
+  id: u64,
+  change: FactoryChange,
+  /// First block at which `ApplyChange` accepts it.
+  eta: u32,
+  /// First block at which it has lapsed.
+  expires_at: u32,
+};
+
 constructor {
-  /// `config.gas_for_reply_deposit` must be at least `MIN_GAS_FOR_REPLY_DEPOSIT`. Duplicate
-  /// admins are dropped.
+  /// `config.factory_admin_account` is the admin, optionally followed by a nominee; the gas
+  /// settings must be within their bounds. The code id is fixed from here on.
   New : (config: InitConfigFactory);
 };
 
 service MemeFactory {
-  /// Admin: adds an admin. Every admin has every admin power.
-  AddAdminToFactory : (admin_actor_id: actor_id) -> null;
-  /// Spawns a token from the configured code with `init` and records it. Attach at least the
+  /// The nominee takes over as admin, before its nomination lapses. Changes the previous admin
+  /// queued are dropped, so the new admin starts from an empty timelock.
+  AcceptAdmin : () -> null;
+  /// Admin: applies a queued change once its timelock has passed. A gas change takes effect
+  /// for the next creation; an admin change nominates the new admin, who takes over with
+  /// `AcceptAdmin`.
+  ApplyChange : (id: u64) -> null;
+  /// Admin: drops a queued change before it is applied.
+  CancelChange : (id: u64) -> null;
+  /// Admin: withdraws a pending nomination at once (it only takes power away).
+  ClearAdminNomination : () -> null;
+  /// Spawns a token from the factory's code with `init` and records it. Attach at least the
   /// existential deposit: the factory pays the new program's deposit from it and returns the
   /// rest with the reply. Every refusal (`InsufficientValue`, `BadName`, `BadSymbol`,
   /// `ReservedName`, `BadLink`, `LinkTooLong`, `BadDescription`, `SupplyError`, `NameTaken`,
   /// `SymbolTaken`) is a panic before the spawn, so the attached value comes back with the error
   /// reply. If the spawn itself fails, the reply is the zero address with the whole attached
-  /// value, and `SpawnFailed` is emitted.
+  /// value, and `SpawnFailed` is emitted. If the token does not answer within
+  /// `SPAWN_REPLY_TIMEOUT_BLOCKS`, the reply is the zero address without value, `SpawnPending`
+  /// is emitted, and `ResolveSpawn` settles it later.
   CreateFungibleProgram : (init: Init) -> actor_id;
-  /// Admin: removes an admin, for handing the factory to a multisig. The last admin stays.
-  RemoveAdminFromFactory : (admin_actor_id: actor_id) -> null;
-  /// Admin: removes a token from the factory's lists (the token program itself is untouched).
-  /// Its name and symbol stay taken, because the token still exists.
+  /// Admin: puts a change in the timelock. It can be applied `ADMIN_DELAY_BLOCKS` (24 hours)
+  /// from now by the admin, and lapses `ADMIN_GRACE_BLOCKS` after that. A gas value outside its
+  /// bounds is refused here.
+  QueueChange : (change: FactoryChange) -> u64;
+  /// Admin: delists a token at once (owners' decision OD-6) and announces it with
+  /// `MemeRemoved`. The token program is untouched, and its name and symbol stay taken because
+  /// the token still exists (it has no `Kill`).
   RemoveMeme : (meme_id: u64) -> null;
-  /// Admin: the code every later token is created from. Takes effect at once.
-  UpdateCodeId : (new_code_id: code_id) -> null;
-  /// Admin: gas for the token's constructor. Too little makes every spawn fail (and refund).
-  UpdateGasForProgram : (new_gas_amount: u64) -> null;
-  /// Admin: gas reserved for handling the spawn's reply, at least `MIN_GAS_FOR_REPLY_DEPOSIT`.
-  UpdateGasForReplyDeposit : (new_gas_amount: u64) -> null;
+  /// Settles a creation whose token did not answer in time (`SpawnPending`), from the
+  /// creation's own reply, which `handle_reply` records whenever it comes (Gear answers every
+  /// message, also one to a program that was never created). Anyone may call it; attach no
+  /// value. It does not wait for anything.
+  /// - Created: the token is listed (`MemeCreated`) and the creator gets its value minus the
+  ///   existential deposit, as a normal creation would have.
+  /// - Failed: the name and symbol are free again and the creator gets its whole value back
+  ///   (`SpawnFailed`).
+  /// - No reply yet: nothing changes (`Unresolved`); call it again later.
+  /// 
+  /// Refused: `NotPending` (no such pending creation), `SpawnInFlight` (the creation is still
+  /// waiting and will settle itself).
+  ResolveSpawn : (program: actor_id) -> SpawnResolution;
+  /// The address of a listed token.
+  query AddressOf : (meme_id: u64) -> opt actor_id;
+  /// The admin, as a list of one (the live interface's shape).
   query Admins : () -> vec actor_id;
   query GasForProgram : () -> u64;
   query GasForReplyDeposit : () -> u64;
+  /// Every listed token. Grows with the table: use `AddressOf`, `MemeIdOf` or `MemeCoinsPage`
+  /// (RCC-10).
   query IdToAddress : () -> vec struct { u64, actor_id };
   /// Number of tokens created so far (the name keeps the live factory's spelling).
   query MemNumber : () -> u64;
   query MemeCodeId : () -> code_id;
+  /// Every listed token by creator. Grows with the table: use `MemeCoinsPage` (RCC-10).
   query MemeCoins : () -> vec struct { actor_id, vec struct { u64, MemeRecord } };
+  /// Listed tokens with ids from `from_id` on, at most `limit` (up to `MAX_PAGE`), each with
+  /// its creator. Continue from the last id plus one.
+  query MemeCoinsPage : (from_id: u64, limit: u32) -> vec struct { u64, actor_id, MemeRecord };
+  /// The id under which a token address is listed, if this factory lists it.
+  query MemeIdOf : (address: actor_id) -> opt u64;
   /// Whether `name` is taken up to look-alikes (as the launchpad's `NameTaken`).
   query NameTaken : (name: str) -> bool;
+  /// The nominee and the block its nomination lapses at.
+  query PendingAdmin : () -> opt struct { actor_id, u32 };
+  /// A creation waiting for its token's answer (`SpawnPending`), by the token's address.
+  query PendingSpawn : (program: actor_id) -> opt PendingSpawn;
+  /// Changes waiting out the timelock, oldest first (lapsed ones included until the next
+  /// `QueueChange` prunes them).
+  query QueuedChanges : () -> vec QueuedChange;
   /// Whether `symbol` (up to look-alikes) is taken or reserved (as the launchpad's `SymbolTaken`).
   query SymbolTaken : (symbol: str) -> bool;
 
@@ -82,35 +169,69 @@ service MemeFactory {
       meme_address: actor_id,
       init: Init,
     };
+    /// A token was delisted (`RemoveMeme`, instant). The token program is untouched.
     MemeRemoved: struct {
       removed_by: actor_id,
       meme_id: u64,
     };
+    /// A timelocked `GasForProgram` change was applied.
     GasUpdatedSuccessfully: struct {
       updated_by: actor_id,
       new_gas_amount: u64,
     };
+    /// Never emitted: the code id is fixed (RCC-14). Kept so later events keep their index.
     CodeIdUpdatedSuccessfully: struct {
       updated_by: actor_id,
       new_code_id: code_id,
     };
+    /// Never emitted: there is one admin (RCC-14); see `AdminAccepted`. Kept for the index.
     AdminAdded: struct {
       updated_by: actor_id,
       admin_actor_id: actor_id,
     };
+    /// A timelocked `GasForReplyDeposit` change was applied.
     GasForReplyDepositUpdated: struct {
       updated_by: actor_id,
       new_gas_amount: u64,
     };
+    /// Never emitted: there is one admin (RCC-14). Kept for the index.
     AdminRemoved: struct {
       updated_by: actor_id,
       admin_actor_id: actor_id,
     };
-    /// The token program could not be created; `refunded` went back to `creator` with the reply.
+    /// The token program could not be created; `refunded` went back to `creator`.
     SpawnFailed: struct {
       creator: actor_id,
       refunded: u128,
       reason: str,
+    };
+    /// An admin change entered the timelock; it can be applied from block `eta`.
+    ChangeQueued: struct {
+      id: u64,
+      change: FactoryChange,
+      eta: u32,
+    };
+    ChangeApplied: struct {
+      id: u64
+    };
+    ChangeCancelled: struct {
+      id: u64
+    };
+    /// `admin` may take over with `AcceptAdmin` until block `expires_at`; `None` withdraws it.
+    AdminNominated: struct {
+      admin: opt actor_id,
+      expires_at: u32,
+    };
+    AdminAccepted: struct {
+      previous: actor_id,
+      admin: actor_id,
+    };
+    /// The token did not answer in time: the name and the creator's `value` are held until
+    /// `ResolveSpawn(program)`.
+    SpawnPending: struct {
+      creator: actor_id,
+      program: actor_id,
+      value: u128,
     };
   }
 };

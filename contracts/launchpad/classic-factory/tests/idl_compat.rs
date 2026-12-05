@@ -4,6 +4,9 @@
 //! (`indexer/assets/meme-factory.idl`) use the live factory's interface. Every type, constructor,
 //! method, query and event in those files must be in the generated IDL with the same shape; the
 //! new factory may only add methods, queries, and events or enum variants after the existing ones.
+//! The one exception is `REMOVED`: the live factory's instant admin powers, dropped on purpose
+//! (re-check RCC-14, owners' decision OD-6). No consumer calls them: the frontend's generated
+//! client has them but nothing in the app uses them, and the indexer reads events only.
 //!
 //! `contracts/meme-factory/wasm/meme-factory.idl` is an older build of the source in this repo:
 //! its methods return `result (null, MemeError)` and its config lacks `gas_for_reply_deposit`.
@@ -75,6 +78,11 @@ fn params(p: &[sails_idl_parser::ast::FuncParam]) -> String {
     p.iter().map(|p| format!("{}: {}", p.name(), decl(p.type_decl()))).collect::<Vec<_>>().join(", ")
 }
 
+/// Commands of the live interface the new factory drops on purpose (RCC-14): the code id is fixed
+/// by the constructor, there is one admin handed over through the timelock, and the gas settings
+/// change only through the timelock.
+const REMOVED: [&str; 5] = ["AddAdminToFactory", "RemoveAdminFromFactory", "UpdateCodeId", "UpdateGasForProgram", "UpdateGasForReplyDeposit"];
+
 /// Every way `new` fails to keep an item of `old`, one line each.
 fn drift(old: &Program, new: &Program) -> Vec<String> {
     let mut out = Vec::new();
@@ -116,6 +124,7 @@ fn drift(old: &Program, new: &Program) -> Vec<String> {
                 format!("{}({}) -> {}", if f.is_query() { "query " } else { "" }, params(f.params()), decl(f.output()))
             };
             match ns.funcs().iter().find(|n| n.name() == f.name()) {
+                None if REMOVED.contains(&f.name()) => {}
                 None => out.push(format!("{}.{}: missing", s.name(), f.name())),
                 Some(n) if shape(n) != shape(f) => out.push(format!("{}.{}: {} -> {}", s.name(), f.name(), shape(f), shape(n))),
                 _ => {}
@@ -162,13 +171,34 @@ fn every_item_of_the_live_interface_is_kept() {
         let drift = drift(&old, &new);
         assert!(drift.is_empty(), "{path}: items changed or missing:\n{}", drift.join("\n"));
         let expected: BTreeSet<String> = [
-            "MemeFactory.RemoveAdminFromFactory",
+            "type FactoryChange",
+            "type PendingSpawn",
+            "type QueuedChange",
+            "type SpawnResolution",
+            "MemeFactory.AcceptAdmin",
+            "MemeFactory.ApplyChange",
+            "MemeFactory.CancelChange",
+            "MemeFactory.ClearAdminNomination",
+            "MemeFactory.QueueChange",
+            "MemeFactory.ResolveSpawn",
+            "MemeFactory.query AddressOf",
             "MemeFactory.query GasForReplyDeposit",
+            "MemeFactory.query MemeCoinsPage",
+            "MemeFactory.query MemeIdOf",
             "MemeFactory.query NameTaken",
+            "MemeFactory.query PendingAdmin",
+            "MemeFactory.query PendingSpawn",
+            "MemeFactory.query QueuedChanges",
             "MemeFactory.query SymbolTaken",
             "MemeFactory event GasForReplyDepositUpdated",
             "MemeFactory event AdminRemoved",
             "MemeFactory event SpawnFailed",
+            "MemeFactory event ChangeQueued",
+            "MemeFactory event ChangeApplied",
+            "MemeFactory event ChangeCancelled",
+            "MemeFactory event AdminNominated",
+            "MemeFactory event AdminAccepted",
+            "MemeFactory event SpawnPending",
         ]
         .into_iter()
         .map(String::from)
@@ -198,11 +228,8 @@ fn differences_from_the_older_source_idl_are_the_live_interfaces() {
          -> struct { meme_code_id: codeid, factory_admin_account: vec actorid, gas_for_program: u64, gas_for_reply_deposit: u64 }"
             .to_string(),
         "type MemeError: missing".to_string(),
-        format!("MemeFactory.AddAdminToFactory: (admin_actor_id: actorid) -> {result} -> (admin_actor_id: actorid) -> null"),
         format!("MemeFactory.CreateFungibleProgram: (init: Init) -> {result} -> (init: Init) -> actorid"),
         format!("MemeFactory.RemoveMeme: (meme_id: u64) -> {result} -> (meme_id: u64) -> null"),
-        format!("MemeFactory.UpdateCodeId: (new_code_id: codeid) -> {result} -> (new_code_id: codeid) -> null"),
-        format!("MemeFactory.UpdateGasForProgram: (new_gas_amount: u64) -> {result} -> (new_gas_amount: u64) -> null"),
     ];
     let mut got = drift(&old, &new);
     expected.sort();

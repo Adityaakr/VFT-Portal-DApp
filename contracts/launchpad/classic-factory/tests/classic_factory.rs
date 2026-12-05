@@ -4,7 +4,9 @@
 //! sent as raw bytes and decoded with types written here from the live interface
 //! (`indexer/assets/meme-factory.idl`), so the tests also check the wire format consumers rely on.
 
-use classic_factory_app::{InitConfigFactory, MIN_GAS_FOR_REPLY_DEPOSIT};
+use classic_factory_app::{
+    FactoryChange, InitConfigFactory, ADMIN_DELAY_BLOCKS, ADMIN_GRACE_BLOCKS, MAX_GAS_SETTING, MIN_GAS_FOR_REPLY_DEPOSIT, NOMINATION_BLOCKS,
+};
 use gtest::{constants::EXISTENTIAL_DEPOSIT, BlockRunResult, Program, System};
 use parity_scale_codec::{Decode, Encode};
 use sails_rs::{ActorId, CodeId, MessageId, U256};
@@ -67,6 +69,13 @@ enum Ev {
     GasForReplyDepositUpdated { updated_by: ActorId, new_gas_amount: u64 },
     AdminRemoved { updated_by: ActorId, admin_actor_id: ActorId },
     SpawnFailed { creator: ActorId, refunded: u128, reason: String },
+    // S3 (RCC-14, RCC-07).
+    ChangeQueued { id: u64, change: FactoryChange, eta: u32 },
+    ChangeApplied { id: u64 },
+    ChangeCancelled { id: u64 },
+    AdminNominated { admin: Option<ActorId>, expires_at: u32 },
+    AdminAccepted { previous: ActorId, admin: ActorId },
+    SpawnPending { creator: ActorId, program: ActorId, value: u128 },
 }
 
 fn decode_event(payload: &[u8]) -> Ev {
@@ -105,6 +114,24 @@ fn decode_event(payload: &[u8]) -> Ev {
         "SpawnFailed" => {
             let (creator, refunded, reason) = Decode::decode(&mut p).unwrap();
             Ev::SpawnFailed { creator, refunded, reason }
+        }
+        "ChangeQueued" => {
+            let (id, change, eta) = Decode::decode(&mut p).unwrap();
+            Ev::ChangeQueued { id, change, eta }
+        }
+        "ChangeApplied" => Ev::ChangeApplied { id: Decode::decode(&mut p).unwrap() },
+        "ChangeCancelled" => Ev::ChangeCancelled { id: Decode::decode(&mut p).unwrap() },
+        "AdminNominated" => {
+            let (admin, expires_at) = Decode::decode(&mut p).unwrap();
+            Ev::AdminNominated { admin, expires_at }
+        }
+        "AdminAccepted" => {
+            let (previous, admin) = Decode::decode(&mut p).unwrap();
+            Ev::AdminAccepted { previous, admin }
+        }
+        "SpawnPending" => {
+            let (creator, program, value) = Decode::decode(&mut p).unwrap();
+            Ev::SpawnPending { creator, program, value }
         }
         other => panic!("unknown event {other}"),
     };
@@ -186,6 +213,13 @@ impl Env {
         assert!(res.succeed.contains(&mid), "factory constructor failed: {:?}", res.log());
         let factory = factory.id();
         Self { sys, factory, vft_code }
+    }
+
+    /// Runs empty blocks until the next message executes in block `height`.
+    fn advance_to(&self, height: u32) {
+        if self.sys.block_height() < height {
+            self.sys.run_to_block(height);
+        }
     }
 
     fn call(&self, to: ActorId, from: u64, service: &str, method: &str, args: impl Encode, value: u128) -> Outcome {
@@ -414,13 +448,13 @@ fn reserved_and_malformed_metadata_is_refused_and_refunded() {
     assert!(!env.query::<bool>("NameTaken", "Moon".to_string()));
 }
 
-/// P3-11: a spawn that fails after the await (here the admin set far too little gas for the
-/// token's constructor) answers with the zero address and the whole attached value, frees the
-/// name, and records nothing. With the gas restored the same name works.
+/// P3-11: a spawn that fails after the await (here the factory's code id names no code, so the
+/// program is never created) answers with the zero address and the whole attached value, frees
+/// the name, and records nothing. (The admin can no longer starve the constructor: the gas
+/// settings have floors and wait out the timelock, RCC-14.)
 #[test]
 fn a_failed_spawn_refunds_the_whole_value_and_frees_the_name() {
-    let env = Env::new();
-    env.factory(ADMIN, "UpdateGasForProgram", 1_000u64, 0).decode::<()>();
+    let env = Env::with(|c| c.meme_code_id = CodeId::from([9u8; 32]));
 
     let (before, factory_before) = (env.balance(CREATOR), env.factory_balance());
     let out = env.create(CREATOR, &init("Pepe", "PEPE", CREATOR), 4 * ED);
@@ -439,9 +473,6 @@ fn a_failed_spawn_refunds_the_whole_value_and_frees_the_name() {
     assert!(env.query::<Vec<(u64, ActorId)>>("IdToAddress", ()).is_empty());
     assert!(!env.query::<bool>("NameTaken", "Pepe".to_string()));
     assert!(!env.query::<bool>("SymbolTaken", "PEPE".to_string()));
-
-    env.factory(ADMIN, "UpdateGasForProgram", GAS_FOR_PROGRAM, 0).decode::<()>();
-    created_address(&env.create(CREATOR, &init("Pepe", "PEPE", CREATOR), ED));
 }
 
 /// P3-10 on a token the factory spawned: a sender listed among the recipients keeps its share,
@@ -462,92 +493,196 @@ fn transfer_to_users_on_a_spawned_token_keeps_the_senders_share() {
     assert_eq!(balance(CREATOR) + balance(OTHER) + balance(HOLDER), env.token_query::<U256>(token, "TotalSupply", ()));
 }
 
-/// The admin functions stay, with their events; nobody else may call them, they take no value,
-/// and the additions (`UpdateGasForReplyDeposit`'s event, `RemoveAdminFromFactory`) behave.
+/// RCC-14: one admin. Gas settings and the admin itself change only through the 24-hour
+/// timelock, the new admin must accept, and the instant powers of the live factory are gone
+/// (`UpdateCodeId`, `AddAdminToFactory`, `RemoveAdminFromFactory`, `UpdateGasForProgram`,
+/// `UpdateGasForReplyDeposit`). Delisting stays instant and announced (OD-6).
 #[test]
 fn admin_functions_keep_their_events_and_refuse_everyone_else() {
     let env = Env::new();
     let token = created_address(&env.create(CREATOR, &init("Pepe", "PEPE", CREATOR), ED));
+    let admin = actor(ADMIN);
 
+    // The live factory's instant setters are gone, for everyone.
     for (method, args) in [
         ("UpdateGasForProgram", 1u64.encode()),
         ("UpdateGasForReplyDeposit", MIN_GAS_FOR_REPLY_DEPOSIT.encode()),
-        ("UpdateCodeId", env.vft_code.encode()),
+        ("UpdateCodeId", CodeId::from([7u8; 32]).encode()),
         ("AddAdminToFactory", actor(OTHER).encode()),
         ("RemoveAdminFromFactory", actor(ADMIN).encode()),
+    ] {
+        for who in [ADMIN, OTHER] {
+            let out = env.call(env.factory, who, "MemeFactory", method, RawArgs(args.clone()), 0);
+            assert!(!out.ok, "{method} still exists");
+        }
+    }
+    assert_eq!(env.query::<CodeId>("MemeCodeId", ()), env.vft_code);
+
+    // Nobody else may call the admin functions, and they take no value.
+    for (method, args) in [
+        ("QueueChange", FactoryChange::GasForProgram(20_000_000_000).encode()),
+        ("ApplyChange", 0u64.encode()),
+        ("CancelChange", 0u64.encode()),
+        ("ClearAdminNomination", vec![]),
         ("RemoveMeme", 1u64.encode()),
     ] {
         env.call(env.factory, OTHER, "MemeFactory", method, RawArgs(args), 0).assert_err("Unauthorized");
     }
     let before = env.balance(ADMIN);
-    let out = env.factory(ADMIN, "UpdateGasForProgram", 20_000_000_000u64, 7 * UNITS);
+    let out = env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(20_000_000_000), 7 * UNITS);
     out.assert_err("ValueNotAccepted");
     assert_eq!(env.balance(ADMIN), before - out.spent);
 
-    let admin = actor(ADMIN);
-    let out = env.factory(ADMIN, "UpdateGasForProgram", 20_000_000_000u64, 0);
-    assert_eq!(out.events, vec![Ev::GasUpdatedSuccessfully { updated_by: admin, new_gas_amount: 20_000_000_000 }]);
+    // Floors and ceilings are checked when a change is queued.
+    for change in [
+        FactoryChange::GasForProgram(GAS_FOR_PROGRAM - 1),
+        FactoryChange::GasForProgram(MAX_GAS_SETTING + 1),
+        FactoryChange::GasForReplyDeposit(MIN_GAS_FOR_REPLY_DEPOSIT - 1),
+        FactoryChange::GasForReplyDeposit(MAX_GAS_SETTING + 1),
+    ] {
+        env.factory(ADMIN, "QueueChange", change, 0).assert_err("BadConfig");
+    }
+    env.factory(ADMIN, "QueueChange", FactoryChange::Admin(ActorId::zero()), 0).assert_err("ZeroAddress");
+
+    // A gas change waits 24 hours, then applies with the live event.
+    let out = env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(20_000_000_000), 0);
+    let id: u64 = out.decode();
+    let queued_at = env.sys.block_height();
+    let eta = queued_at + ADMIN_DELAY_BLOCKS;
+    assert_eq!(out.events, vec![Ev::ChangeQueued { id, change: FactoryChange::GasForProgram(20_000_000_000), eta }]);
+    env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeNotReady");
+    // The next message runs in the block after the current one: one block early, then at eta.
+    env.advance_to(eta - 2);
+    env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeNotReady");
+    let out = env.factory(ADMIN, "ApplyChange", id, 0);
+    assert!(out.ok, "{}", out.error());
+    assert_eq!(out.events, vec![Ev::GasUpdatedSuccessfully { updated_by: admin, new_gas_amount: 20_000_000_000 }, Ev::ChangeApplied { id }]);
     assert_eq!(env.query::<u64>("GasForProgram", ()), 20_000_000_000);
+    env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeNotFound");
 
-    env.factory(ADMIN, "UpdateGasForReplyDeposit", MIN_GAS_FOR_REPLY_DEPOSIT - 1, 0).assert_err("BadConfig");
-    let out = env.factory(ADMIN, "UpdateGasForReplyDeposit", 2 * MIN_GAS_FOR_REPLY_DEPOSIT, 0);
-    assert_eq!(out.events, vec![Ev::GasForReplyDepositUpdated { updated_by: admin, new_gas_amount: 2 * MIN_GAS_FOR_REPLY_DEPOSIT }]);
-    assert_eq!(env.query::<u64>("GasForReplyDeposit", ()), 2 * MIN_GAS_FOR_REPLY_DEPOSIT);
+    // A change can be cancelled, and lapses 14 days after its eta.
+    let id: u64 = env.factory(ADMIN, "QueueChange", FactoryChange::GasForReplyDeposit(2 * MIN_GAS_FOR_REPLY_DEPOSIT), 0).decode();
+    let out = env.factory(ADMIN, "CancelChange", id, 0);
+    assert_eq!(out.events, vec![Ev::ChangeCancelled { id }]);
+    env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeNotFound");
+    let id: u64 = env.factory(ADMIN, "QueueChange", FactoryChange::GasForReplyDeposit(2 * MIN_GAS_FOR_REPLY_DEPOSIT), 0).decode();
+    env.advance_to(env.sys.block_height() + ADMIN_DELAY_BLOCKS + ADMIN_GRACE_BLOCKS);
+    env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeExpired");
+    assert_eq!(env.query::<u64>("GasForReplyDeposit", ()), MIN_GAS_FOR_REPLY_DEPOSIT);
 
-    let other_code = CodeId::from([7u8; 32]);
-    let out = env.factory(ADMIN, "UpdateCodeId", other_code, 0);
-    assert_eq!(out.events, vec![Ev::CodeIdUpdatedSuccessfully { updated_by: admin, new_code_id: other_code }]);
-    assert_eq!(env.query::<CodeId>("MemeCodeId", ()), other_code);
-    env.factory(ADMIN, "UpdateCodeId", env.vft_code, 0).decode::<()>();
-
-    let out = env.factory(ADMIN, "AddAdminToFactory", actor(OTHER), 0);
-    assert_eq!(out.events, vec![Ev::AdminAdded { updated_by: admin, admin_actor_id: actor(OTHER) }]);
-    assert!(env.factory(ADMIN, "AddAdminToFactory", actor(OTHER), 0).events.is_empty(), "no duplicate admins");
-    assert_eq!(env.query::<Vec<ActorId>>("Admins", ()), vec![admin, actor(OTHER)]);
-
-    // Handing over: the new admin removes the old one; the last admin cannot go.
-    let out = env.factory(OTHER, "RemoveAdminFromFactory", admin, 0);
-    assert_eq!(out.events, vec![Ev::AdminRemoved { updated_by: actor(OTHER), admin_actor_id: admin }]);
-    env.factory(OTHER, "RemoveAdminFromFactory", admin, 0).assert_err("NotAdmin");
-    env.factory(OTHER, "RemoveAdminFromFactory", actor(OTHER), 0).assert_err("LastAdmin");
-    env.factory(ADMIN, "UpdateGasForProgram", GAS_FOR_PROGRAM, 0).assert_err("Unauthorized");
+    // Handover in two steps: queue, wait, apply (nominates), then the nominee accepts.
+    let id: u64 = env.factory(ADMIN, "QueueChange", FactoryChange::Admin(actor(OTHER)), 0).decode();
+    env.factory(OTHER, "AcceptAdmin", (), 0).assert_err("NotPendingAdmin");
+    env.advance_to(env.sys.block_height() + ADMIN_DELAY_BLOCKS);
+    let out = env.factory(ADMIN, "ApplyChange", id, 0);
+    let expires_at = env.sys.block_height() + NOMINATION_BLOCKS;
+    assert_eq!(out.events, vec![Ev::AdminNominated { admin: Some(actor(OTHER)), expires_at }, Ev::ChangeApplied { id }]);
+    assert_eq!(env.query::<Option<(ActorId, u32)>>("PendingAdmin", ()), Some((actor(OTHER), expires_at)));
+    assert_eq!(env.query::<Vec<ActorId>>("Admins", ()), vec![admin], "still the old admin until the nominee accepts");
+    env.factory(HOLDER, "AcceptAdmin", (), 0).assert_err("NotPendingAdmin");
+    // A change the old admin queued is dropped at the handover.
+    let stale: u64 = env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(GAS_FOR_PROGRAM), 0).decode();
+    let out = env.factory(OTHER, "AcceptAdmin", (), 0);
+    assert_eq!(out.events, vec![Ev::ChangeCancelled { id: stale }, Ev::AdminAccepted { previous: admin, admin: actor(OTHER) }]);
     assert_eq!(env.query::<Vec<ActorId>>("Admins", ()), vec![actor(OTHER)]);
+    assert!(env.query::<Vec<classic_factory_app::QueuedChange>>("QueuedChanges", ()).is_empty());
+    env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(GAS_FOR_PROGRAM), 0).assert_err("Unauthorized");
 
-    // Removing a token only drops the record; its name stays taken because the token exists.
+    // Removing a token only drops the record, at once and with an event; its name stays taken
+    // because the token exists.
     let out = env.factory(OTHER, "RemoveMeme", 1u64, 0);
     assert_eq!(out.events, vec![Ev::MemeRemoved { removed_by: actor(OTHER), meme_id: 1 }]);
     assert!(env.query::<Vec<(u64, ActorId)>>("IdToAddress", ()).is_empty());
     assert!(env.query::<Vec<(ActorId, Vec<(u64, OldMemeRecord)>)>>("MemeCoins", ()).is_empty());
+    assert_eq!(env.query::<Option<u64>>("MemeIdOf", token), None);
     assert!(env.query::<bool>("NameTaken", "Pepe".to_string()));
     env.factory(OTHER, "RemoveMeme", 1u64, 0).assert_err("MemeNotFound");
     assert_eq!(env.token_query::<String>(token, "Name", ()), "Pepe");
 }
 
-/// The constructor refuses a reply deposit too small to wake the creation message, and drops
-/// duplicate admins.
+/// RCC-14: a nomination lapses after 14 days (OD-12), and the admin can withdraw it at once.
 #[test]
-fn constructor_checks_the_reply_deposit_and_dedupes_admins() {
-    let env = Env::with(|c| c.factory_admin_account = vec![actor(ADMIN), actor(ADMIN), actor(OTHER)]);
-    assert_eq!(env.query::<Vec<ActorId>>("Admins", ()), vec![actor(ADMIN), actor(OTHER)]);
-    assert_eq!(env.query::<u64>("GasForReplyDeposit", ()), MIN_GAS_FOR_REPLY_DEPOSIT);
+fn a_nomination_lapses_and_can_be_withdrawn() {
+    let env = Env::with(|c| c.factory_admin_account = vec![actor(ADMIN), actor(OTHER)]);
+    let (nominee, expires_at) = env.query::<Option<(ActorId, u32)>>("PendingAdmin", ()).unwrap();
+    assert_eq!(nominee, actor(OTHER));
+    let out = env.factory(ADMIN, "ClearAdminNomination", (), 0);
+    assert_eq!(out.events, vec![Ev::AdminNominated { admin: None, expires_at: 0 }]);
+    env.factory(OTHER, "AcceptAdmin", (), 0).assert_err("NotPendingAdmin");
     drop(env);
 
-    let sys = System::new();
-    sys.mint_to(ADMIN, 100 * UNITS);
-    let factory = Program::from_binary_with_id(&sys, FACTORY_ID, classic_factory::WASM_BINARY);
-    let mut ctor = String::from("New").encode();
-    ctor.extend(
-        InitConfigFactory {
+    let env = Env::with(|c| c.factory_admin_account = vec![actor(ADMIN), actor(OTHER)]);
+    env.advance_to(expires_at - 1);
+    env.factory(OTHER, "AcceptAdmin", (), 0).assert_err("NominationExpired");
+    assert_eq!(env.query::<Vec<ActorId>>("Admins", ()), vec![actor(ADMIN)]);
+}
+
+/// The constructor wants one admin, optionally followed by a different nominee (who may accept
+/// without the timelock, to hand a fresh factory to a multisig), and gas settings within their
+/// bounds (RCC-14).
+#[test]
+fn constructor_checks_the_reply_deposit_and_dedupes_admins() {
+    let env = Env::with(|c| c.factory_admin_account = vec![actor(ADMIN), actor(OTHER)]);
+    assert_eq!(env.query::<Vec<ActorId>>("Admins", ()), vec![actor(ADMIN)]);
+    assert_eq!(env.query::<u64>("GasForReplyDeposit", ()), MIN_GAS_FOR_REPLY_DEPOSIT);
+    let out = env.factory(OTHER, "AcceptAdmin", (), 0);
+    assert_eq!(out.events, vec![Ev::AdminAccepted { previous: actor(ADMIN), admin: actor(OTHER) }]);
+    assert_eq!(env.query::<Vec<ActorId>>("Admins", ()), vec![actor(OTHER)]);
+    drop(env);
+
+    let refused = |edit: &dyn Fn(&mut InitConfigFactory)| {
+        let sys = System::new();
+        sys.mint_to(ADMIN, 100 * UNITS);
+        let factory = Program::from_binary_with_id(&sys, FACTORY_ID, classic_factory::WASM_BINARY);
+        let mut config = InitConfigFactory {
             meme_code_id: CodeId::from([1u8; 32]),
             factory_admin_account: vec![actor(ADMIN)],
             gas_for_program: GAS_FOR_PROGRAM,
-            gas_for_reply_deposit: MIN_GAS_FOR_REPLY_DEPOSIT - 1,
-        }
-        .encode(),
-    );
-    let mid = factory.send_bytes(ADMIN, ctor);
-    let res = sys.run_next_block();
-    assert!(res.failed.contains(&mid), "a too small reply deposit must be refused");
+            gas_for_reply_deposit: MIN_GAS_FOR_REPLY_DEPOSIT,
+        };
+        edit(&mut config);
+        let mut ctor = String::from("New").encode();
+        ctor.extend(config.encode());
+        let mid = factory.send_bytes(ADMIN, ctor);
+        sys.run_next_block().failed.contains(&mid)
+    };
+    assert!(!refused(&|_| {}));
+    assert!(refused(&|c| c.gas_for_reply_deposit = MIN_GAS_FOR_REPLY_DEPOSIT - 1), "a too small reply deposit must be refused");
+    assert!(refused(&|c| c.gas_for_program = GAS_FOR_PROGRAM - 1));
+    assert!(refused(&|c| c.gas_for_program = 0));
+    assert!(refused(&|c| c.gas_for_program = MAX_GAS_SETTING + 1));
+    assert!(refused(&|c| c.factory_admin_account = vec![]));
+    assert!(refused(&|c| c.factory_admin_account = vec![actor(ADMIN), actor(ADMIN)]));
+    assert!(refused(&|c| c.factory_admin_account = vec![actor(ADMIN), actor(OTHER), actor(HOLDER)]));
+    assert!(refused(&|c| c.factory_admin_account = vec![ActorId::zero()]));
+    assert!(refused(&|c| c.meme_code_id = CodeId::zero()));
+}
+
+/// RCC-10: the bounded queries answer the frontend's questions without reading the table.
+#[test]
+fn bounded_queries_find_a_token_by_id_and_by_address() {
+    let env = Env::new();
+    let mut tokens = Vec::new();
+    for (i, who) in [CREATOR, OTHER, CREATOR].into_iter().enumerate() {
+        let name = ["Moon", "Frog", "Star"][i];
+        tokens.push(created_address(&env.create(who, &init(name, &name.to_uppercase(), who), ED)));
+    }
+    assert_eq!(env.query::<Option<ActorId>>("AddressOf", 2u64), Some(tokens[1]));
+    assert_eq!(env.query::<Option<ActorId>>("AddressOf", 9u64), None);
+    assert_eq!(env.query::<Option<u64>>("MemeIdOf", tokens[2]), Some(3));
+    assert_eq!(env.query::<Option<u64>>("MemeIdOf", actor(HOLDER)), None);
+    let page = env.query::<Vec<(u64, ActorId, OldMemeRecord)>>("MemeCoinsPage", (2u64, 1u32));
+    assert_eq!(page.len(), 1);
+    assert_eq!((page[0].0, page[0].1, page[0].2.meme_program_id), (2, actor(OTHER), tokens[1]));
+    let page = env.query::<Vec<(u64, ActorId, OldMemeRecord)>>("MemeCoinsPage", (0u64, 1_000u32));
+    assert_eq!(page.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2, 3]);
+    // The grouped live query still answers, creators in order.
+    let coins = env.query::<Vec<(ActorId, Vec<(u64, OldMemeRecord)>)>>("MemeCoins", ());
+    assert_eq!(coins.iter().map(|(c, l)| (*c, l.iter().map(|r| r.0).collect::<Vec<_>>())).collect::<Vec<_>>(), {
+        let mut v = vec![(actor(CREATOR), vec![1, 3]), (actor(OTHER), vec![2])];
+        v.sort();
+        v
+    });
 }
 
 /// Already-encoded call arguments.
