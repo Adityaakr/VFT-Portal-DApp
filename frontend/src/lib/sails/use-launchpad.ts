@@ -11,14 +11,16 @@ import { useAuth } from '@/lib/hooks/use-auth'
 import { LaunchpadProgram, type Launch, type Quote, type TokenMeta, type TradeReceipt } from './launchpad'
 import { SailsProgram as VftProgram } from './meme-ft'
 import { termsHash } from '@/lib/terms'
+import { applicableLaunchTermChanges, termsChangeApplicableText } from '@/lib/curve/admin-changes'
 import { frozenTermsMismatch, launchPayment, parseLaunchpadConfig, termsKey, type LaunchpadTerms } from '@/lib/curve/terms'
 import { CONTRACT_ERRORS, ContractError, deferredBurnError, describeError, explainContractError, rawErrorText } from '@/lib/curve/errors'
 import { launchMetaError } from '@/lib/curve/launch-rules'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '@/lib/timeout'
 import {
-	LAUNCH_FEE_UNFUNDED,
-	VoucherRefused,
+	SubmitError,
 	checkVoucherService,
+	isVoucherPaymentRefusal,
+	refusedVouchers,
 	requestVoucher,
 	sponsorshipFallbackNotice,
 	sponsorshipMessage,
@@ -99,8 +101,9 @@ async function getVoucher(
 		const head = (await api.rpc.chain.getHeader()).number.toNumber()
 		const existing = await api.voucher.getAllForAccount(account.address, LAUNCHPAD.ADDRESS)
 		for (const [id, details] of Object.entries(existing)) {
-			// Anyone can issue a voucher to anyone; only Tokenator's own are used.
-			if (toHexKey(details.owner) !== issuer) continue
+			// Anyone can issue a voucher to anyone; only Tokenator's own are used, and never one the
+			// chain has already refused (re-check RCF-12).
+			if (toHexKey(details.owner) !== issuer || refusedVouchers.has(id.toLowerCase())) continue
 			if (Number(details.expiry) > head + 5 && VOUCHER_ID.test(id.toLowerCase())) return id.toLowerCase() as HexString
 		}
 	} catch {
@@ -173,9 +176,16 @@ async function run<T>(
 		// Known contract refusals get plain words instead of the panic text.
 		throw new WouldFailError(explainContractError(rawErrorText(e)).slice(0, 240))
 	}
-	// A transaction or reply that never arrives must not leave the page waiting forever. Errors
-	// from signAndSend pass through unchanged: `launch` tells a refused voucher by their text.
-	const { response, blockHash } = await withTimeout(tx.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
+	// A transaction or reply that never arrives must not leave the page waiting forever. A refusal
+	// by the wallet or the chain before anything was queued is a SubmitError, so `launch` can tell
+	// a refused voucher from a failure after inclusion (re-check RCF-12).
+	const { response, blockHash } = await withTimeout(
+		tx.signAndSend().catch((e: unknown) => {
+			throw new SubmitError(e instanceof Error ? e.message : typeof e === 'string' ? e : (JSON.stringify(e) ?? String(e)))
+		}),
+		INCLUSION_TIMEOUT_MS,
+		INCLUSION_TIMEOUT_TEXT
+	)
 	try {
 		return await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash))
 	} catch (e) {
@@ -225,6 +235,17 @@ export const useQueuedChanges = () => {
 		enabled: isReady,
 		refetchInterval: 60_000,
 		queryFn: () => program!.launchpad.queuedChanges().withAddress(ZERO_ADDRESS).call(),
+	})
+}
+
+/** An admin handover applied and waiting for the nominee to accept (`PendingAdmin()`), re-check RCF-09. */
+export const usePendingAdmin = () => {
+	const { program, isReady } = useLaunchpadProgram()
+	return useQuery({
+		queryKey: ['launchpad-pending-admin'],
+		enabled: isReady,
+		refetchInterval: 60_000,
+		queryFn: async () => (await program!.launchpad.pendingAdmin().withAddress(ZERO_ADDRESS).call()) ?? null,
 	})
 }
 
@@ -282,21 +303,33 @@ export const useLaunchpad = () => {
 				queryClient.invalidateQueries({ queryKey: ['launchpad-config'] })
 				throw new Error('The launchpad’s terms changed since you reviewed them. Nothing was sent; check the new terms and confirm again.')
 			}
+			// `Launch` does not carry the fee the creator saw: while the admin could apply a queued
+			// change to new launches' terms between this check and the block, nothing is signed
+			// (re-check RCF-03; the contract will take the reviewed fee as an argument).
+			const [queued, head] = await Promise.all([
+				program.launchpad.queuedChanges().withAddress(ZERO_ADDRESS).call(),
+				program.api.rpc.chain.getHeader().then((h) => h.number.toNumber()),
+			])
+			const applicable = applicableLaunchTermChanges(queued, head)
+			if (applicable.length) {
+				queryClient.invalidateQueries({ queryKey: ['launchpad-queued-changes'] })
+				throw new Error(termsChangeApplicableText(applicable))
+			}
 			// The message carries the launch fee, then the first buy (M-05); a voucher pays only gas.
 			const { value } = launchPayment(now, firstBuy)
 			const hash = await termsHash()
 			const send = (voucher?: HexString) =>
 				run(program.launchpad.launch(meta, hash, minTokensOut, now.launchFeeVara, termsVersion), account, { value, voucher })
 
-			// Sponsorship is a courtesy: whatever goes wrong with it, the launch goes ahead unsponsored.
+			// Sponsorship is a courtesy: whatever goes wrong with it, a 402 from the voucher server
+			// included, the launch goes ahead unsponsored (re-check RCF-12). A wallet that really
+			// cannot pay the launch fee is then stopped by the gas estimate, before it signs.
 			let voucher: HexString | undefined
 			let res: Awaited<ReturnType<typeof send>> | undefined
 			if (api && vouchersEnabled()) {
 				try {
 					voucher = await getVoucher(api, account, notify, sponsorship?.turnstileToken)
 				} catch (e) {
-					// A wallet that cannot pay the launch fee cannot launch on its own gas either (M-05).
-					if (e instanceof VoucherRefused && e.code === LAUNCH_FEE_UNFUNDED) throw new ContractError(`Not launched: ${e.message}.`)
 					notify?.(sponsorshipFallbackNotice(errorText(e)))
 				}
 			}
@@ -304,10 +337,10 @@ export const useLaunchpad = () => {
 				try {
 					res = await send(voucher)
 				} catch (e) {
-					// Only a voucher the chain refused is retried: that message was never sent. Any
-					// other failure (a cancelled signature, a lost reply) must not launch twice.
-					const refused = !(e instanceof WouldFailError) && /voucher/i.test(typeof e === 'string' ? e : JSON.stringify(e) ?? '')
-					if (!refused) throw e
+					// Only a launch the chain refused for its payment is retried: that message was never
+					// queued. Any other failure (a cancelled signature, a lost reply) must not launch twice.
+					if (!isVoucherPaymentRefusal(e)) throw e
+					refusedVouchers.add(voucher.toLowerCase())
 					notify?.('The gas voucher could not be used. Continuing with your own gas.')
 					voucher = undefined
 				}
@@ -537,4 +570,10 @@ export const usePendingPayout = (token: HexString | undefined, who: HexString | 
 		refetchInterval: CURVE.QUOTE_POLL_MS * 2,
 		queryFn: async () => BigInt(await program!.launchpad.pendingPayout(token!, who!).withAddress(ZERO_ADDRESS).call()),
 	})
+}
+
+/** The chain's existential deposit, the least `ClaimPayout` and `ClaimCreatorFees` will send (not a hard-coded 1 VARA). */
+export const useExistentialDeposit = (): bigint | undefined => {
+	const { api, isApiReady } = useApi()
+	return isApiReady && api ? api.existentialDeposit.toBigInt() : undefined
 }

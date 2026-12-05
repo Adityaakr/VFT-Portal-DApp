@@ -90,3 +90,43 @@ describe('M-12 / P3-10 / P3-11: tokens from the old Classic factory say what the
 		expect(hook).toMatch(/memeFactory\.idToAddress\(\)\.withAddress\(ZERO_ADDRESS\)\.call\(\)/)
 	})
 })
+
+describe('re-check RCF-08: "no role holder" only for Classic token code the site vouches for', () => {
+	const VFT = `0x${'c'.repeat(64)}`
+	const OTHER = `0x${'d'.repeat(64)}`
+
+	it('prints the sentence only when the chain reports a published code id', async () => {
+		const { NO_ROLE_HOLDER, READING_CODE, noRoleHolderStatement } = await import('@/lib/classic/code-ids')
+		expect(noRoleHolderStatement(VFT, [VFT])).toBe(NO_ROLE_HOLDER)
+		expect(noRoleHolderStatement(VFT.toUpperCase().replace('0X', '0x'), [VFT])).toBe(NO_ROLE_HOLDER)
+		expect(noRoleHolderStatement(undefined, [VFT])).toBe(READING_CODE)
+		for (const [codeId, list] of [
+			[OTHER, [VFT]],
+			[VFT, []],
+			[null, [VFT]],
+		] as const) {
+			const text = noRoleHolderStatement(codeId, list)
+			expect(text).not.toBe(NO_ROLE_HOLDER)
+			expect(text).not.toMatch(/can no longer be changed/)
+			expect(text).toMatch(/do not rely on/)
+		}
+		expect(noRoleHolderStatement(OTHER, [VFT])).toContain('0xdddddddd')
+	})
+
+	it('reads the list from NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS, empty by default, and refuses a bad one at build time', async () => {
+		const { classicTokenCodeIds } = await import('@/lib/classic/code-ids')
+		expect(classicTokenCodeIds(undefined)).toEqual([])
+		expect(classicTokenCodeIds(` ${VFT.toUpperCase().replace('0X', '0x')} ,${OTHER},${VFT}`)).toEqual([VFT, OTHER])
+		expect(() => classicTokenCodeIds('0x1234')).toThrow(/NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS/)
+		expect(() => checkPublicEnv({ NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS: `${VFT},nope` })).toThrow(/NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS/)
+		expect(() => checkPublicEnv({ NEXT_PUBLIC_CLASSIC_TOKEN_CODE_IDS: VFT })).not.toThrow()
+		expect(CLASSIC.TOKEN_CODE_IDS).toEqual([])
+	})
+
+	it('the Classic page gets the sentence from that check, with the code id read from the chain', () => {
+		const page = readFileSync(`${__dirname}/../src/components/sections/tokens/single-token/single-token.tsx`, 'utf8')
+		expect(page).not.toContain('No account holds a mint, burn or admin role')
+		expect(page).toMatch(/noRoleHolderStatement\(codeId, CLASSIC\.TOKEN_CODE_IDS\)/)
+		expect(readFileSync(`${__dirname}/../src/lib/sails/use-classic-roles.ts`, 'utf8')).toMatch(/api!\.program\.codeId\(id\)/)
+	})
+})

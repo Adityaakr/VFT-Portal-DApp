@@ -15,6 +15,7 @@ import { DataTable } from '@/components/common/data-table'
 import { BackButton } from '@/components/common/back-button'
 import { useFetchMyCoins } from '@/lib/hooks/use-fetch-my-coins'
 import { fuzzyFilter } from '@/components/common/data-table/fuzzy-filter'
+import { LaunchRefunds } from './launch-refunds'
 
 export const MyCoins = () => {
 	const router = useRouter()
@@ -73,6 +74,8 @@ export const MyCoins = () => {
 	return (
 		<div className="ju my-10 flex flex-col gap-8">
 			<BackButton />
+
+			<LaunchRefunds />
 
 			<DataTable
 				table={table}

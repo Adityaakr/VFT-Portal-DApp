@@ -35,3 +35,20 @@ export function useClassicRoles(id: `0x${string}`, enabled = true) {
 		},
 	})
 }
+
+/**
+ * The code id of a program, read from the chain (re-check RCF-08). `null` when it cannot be read,
+ * `undefined` while loading.
+ */
+export function useProgramCodeId(id: `0x${string}`, enabled = true): string | null | undefined {
+	const { api, isApiReady } = useApi()
+	const q = useQuery({
+		queryKey: ['program-code-id', id],
+		enabled: enabled && isApiReady && !!api,
+		staleTime: 300_000,
+		retry: 1,
+		queryFn: async () => String(await api!.program.codeId(id)).toLowerCase(),
+	})
+	if (q.isError) return null
+	return q.data
+}

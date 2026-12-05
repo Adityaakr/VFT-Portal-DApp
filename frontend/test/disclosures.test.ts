@@ -125,23 +125,32 @@ describe('P4C-15: terms_hash commits to the terms text, not a version label', ()
 
 describe('Owner decisions 17 and 18: graduation delay, stuck pools, no withdrawal, small amounts', () => {
 	it('states each fact as the contract has it', () => {
-		expect(GRADUATION_DELAY_RISK).toMatch(/paying gas for every block.*only delays it: it does not fail the graduation or start an unwind/)
-		expect(STUCK_POOL_RISK).toMatch(/without issuing LP tokens, the launch is marked stuck\. Once its graduation timeout has passed, anyone can unwind it/)
-		expect(STUCK_POOL_RISK).toMatch(/not recovered unless RivrDEX returns it before the unwind/)
+		// Re-check RCA-01/RCA-02 with OD-3: a delay of this launch only, bounded by the 7-day listing deadline.
+		expect(GRADUATION_DELAY_RISK).toMatch(/or the RivrDEX pool it deposits into, busy, and paying gas for every block.*That delays this launch only: it does not fail the graduation, other launches go on/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/7 days after it sold out, anyone can unwind it, and holders redeem pro-rata, without a fee, all the VARA it raised/)
+		// Re-check RCF-01/RCA-04 with OD-4: the keeper never unwinds a stuck launch, the stuck timeout, how much is left, Reclaim.
+		expect(STUCK_POOL_RISK).toMatch(/Tokenator’s keeper does not unwind a stuck launch/)
+		expect(STUCK_POOL_RISK).toMatch(/Once its stuck timeout has passed \(7 days with the default settings\), anyone can unwind it/)
+		expect(STUCK_POOL_RISK).toMatch(/about a sixth of the raise/)
+		expect(STUCK_POOL_RISK).toMatch(/including those who already redeemed, can claim a pro-rata share of it/)
+		expect(STUCK_POOL_RISK).not.toMatch(/before the unwind/)
 		expect(NO_WITHDRAWAL).toMatch(/^The contract has no withdrawal function\. No admin can take a launch’s VARA, the contract’s reserve or VARA sent to it by mistake\.$/)
-		expect(SMALL_AMOUNTS).toMatch(/smaller than Vara’s existential deposit cannot be sent.*once such amounts add up to the deposit; a smaller remainder stays in the contract/)
+		// Re-check RCB-02 with OD-1: partial sells below the deposit are refused, held amounts are claimed across launches.
+		expect(SMALL_AMOUNTS).toMatch(/smaller than Vara’s existential deposit cannot be sent.*A sell that would pay less than the deposit is refused unless it sells the whole balance.*across all launches at once, once it adds up to the deposit; a smaller remainder stays in the contract/)
 		expect(SMALL_AMOUNTS).toMatch(/rounded to the smallest unit \(planck\)/)
 		// claim_payout refuses any amount below the deposit, whatever the caller holds.
 		expect(CONTRACT_ERRORS.BelowExistentialDeposit).not.toMatch(/once your account holds VARA/)
-		expect(CONTRACT_ERRORS.BelowExistentialDeposit).toMatch(/claimed once your pending amounts for this token reach 1 VARA/)
+		expect(CONTRACT_ERRORS.BelowExistentialDeposit).toMatch(/claimed once your pending amounts for this token reach the deposit/)
 	})
 
-	it('all four are in the terms, under v3, and the stuck-pool risk is in the graduation FAQ', () => {
+	it('all four are in the terms, under v4, and the stuck-pool risk is in the graduation FAQ', () => {
 		const text = termsText()
-		expect(TERMS_VERSION).toBe('tokenator-curve-terms-v3')
+		expect(TERMS_VERSION).toBe('tokenator-curve-terms-v4')
 		for (const s of [GRADUATION_DELAY_RISK, STUCK_POOL_RISK, NO_WITHDRAWAL, SMALL_AMOUNTS]) expect(text).toContain(s)
 		// Next to the unwind paragraph, and the no-withdrawal statement with the admin powers.
-		expect(text).toMatch(/Buying stays closed after an unwind\.\n[^\n]*marked stuck[^\n]*\n[^\n]*hold up a graduation/)
+		expect(text).toMatch(/Buying stays closed after an unwind\.[^\n]*\n[^\n]*marked stuck[^\n]*\n[^\n]*hold up a graduation/)
+		// Re-check RCF-09: redemption is pro-rata per token, not per VARA paid.
+		expect(text).toMatch(/Buying stays closed after an unwind\. Redemption is pro-rata per token, not per VARA paid/)
 		expect(text.indexOf(NO_WITHDRAWAL)).toBe(text.indexOf(ADMIN_POWERS) + ADMIN_POWERS.length + 1)
 		const faq = readFileSync(join(__dirname, '..', 'src', 'components/sections/homepage/faq.tsx'), 'utf8')
 		expect(faq).toMatch(/<p>\{WVARA_RISK\}<\/p>\s*<p>\{STUCK_POOL_RISK\}<\/p>/)

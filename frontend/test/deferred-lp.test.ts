@@ -8,9 +8,9 @@ const src = (file: string) => readFileSync(`${__dirname}/../src/${file}`, 'utf8'
 
 describe('P3-04: a deferred LP burn is explained and anyone can finish it', () => {
 	it('says why the burn is pending and who can finish it', () => {
-		expect(LP_BURN_DEFERRED).toMatch(/^The LP burn is pending\. RivrDEX had paused this pool’s LP token/)
+		expect(LP_BURN_DEFERRED).toMatch(/^The LP burn is pending\. The LP tokens could not be sent to the burn address when the launch graduated \(the RivrDEX pool was busy, or its LP token paused\)/)
 		expect(LP_BURN_DEFERRED).toMatch(/still held by the launchpad contract/)
-		expect(LP_BURN_DEFERRED).toMatch(/Anyone can finish the burn once RivrDEX resumes the LP token/)
+		expect(LP_BURN_DEFERRED).toMatch(/which can only send them to the burn address\. Anyone can finish the burn: Tokenator’s keeper tries every hour/)
 	})
 
 	it('reads a burn that still cannot run, and a burn already done, in plain words', () => {

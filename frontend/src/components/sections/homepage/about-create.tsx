@@ -14,7 +14,7 @@ export function AboutCreate({}: Props) {
 			<p className="mx-auto mt-5 max-w-[420px] text-center font-silkscreen text-[16px] leading-normal sm:mt-6 sm:text-[20px]">
 				{CURVE_ENABLED
 					? 'Launch on a bonding curve. When the curve sells out, anyone can trigger graduation and your token lists on RivrDEX.'
-					: 'Deploy a VFT on Vara Network in three simple steps - free and instant.'}
+					: 'Deploy a VFT on Vara Network in three simple steps, for 1 VARA plus network gas.'}
 			</p>
 			<div className="-mx-4 mt-6 sm:mt-15">
 				<AboutCreateSlider />

@@ -20,10 +20,12 @@ import {
 } from '@/lib/curve/market'
 import type { Launch } from '@/lib/sails/launchpad'
 import { QueuedChangesNotice } from './queued-changes'
-import { ADMIN_POWERS, ALLOWANCE_RISK, POOL_RISK, WVARA_RISK } from '@/lib/curve/disclosures'
+import { ADMIN_POWERS, ALLOWANCE_RISK, POOL_RISK, STUCK_BANNER, WVARA_RISK } from '@/lib/curve/disclosures'
 import { formatBps, launchRaiseSplit } from '@/lib/curve/terms'
+import { claimButtonText, claimable } from '@/lib/curve/claims'
 import {
 	describeError,
+	useExistentialDeposit,
 	useLaunchInfo,
 	useLaunchpad,
 	usePendingPayout,
@@ -52,7 +54,6 @@ export type CurveTokenMeta = {
 }
 
 type Market = NonNullable<ReturnType<typeof useTokenMarket>['data']>
-const ONE_VARA = BigInt(10) ** BigInt(12)
 const ZERO = BigInt(0)
 
 // ---------------------------------------------------------------- header
@@ -145,7 +146,7 @@ function HeaderBar({
 							<Chip key={name} href={h} title={h}>
 								<Sprite name={name === 'website' ? 'web' : name} color="#B4FF69" className="size-3.5" />
 								{/* Every link spells out where it goes, not just the platform icon (P4C-05). */}
-								<span className="max-w-[180px] truncate">{linkLabel(h)}</span>
+								<span className="whitespace-nowrap">{linkLabel(h)}</span>
 							</Chip>
 						))}
 					</div>
@@ -577,6 +578,7 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 	const me = walletAccount?.decodedAddress as HexString | undefined
 	const { data: pending } = usePendingPayout(token, me)
 	const { claimCreatorFees, claimPayout } = useLaunchpad()
+	const ed = useExistentialDeposit()
 	const alert = useAlert()
 	const [busy, setBusy] = useState(false)
 	const isCreator = !!me && me === launch.creator
@@ -600,8 +602,13 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 			<span className="text-[#FDFDFD]/75">
 				{label}: <span className="text-primary font-semibold">{formatVara(amount)} VARA</span>
 			</span>
-			<button type="button" disabled={busy || amount < ONE_VARA} onClick={onClick} className="btn btn--primary px-4 py-2 md:py-2 md:text-[12px] disabled:bg-[#D0D3D9]">
-				{amount < ONE_VARA ? 'At 1 VARA' : 'Claim'}
+			<button
+				type="button"
+				disabled={busy || ed === undefined || !claimable(amount, ed)}
+				onClick={onClick}
+				className="btn btn--primary px-4 py-2 md:py-2 md:text-[12px] disabled:bg-[#D0D3D9]"
+			>
+				{ed === undefined ? 'Claim' : claimButtonText(amount, ed, (v) => formatVara(v))}
 			</button>
 		</div>
 	)
@@ -660,9 +667,7 @@ export function CurveTokenView({ token, meta: rawMeta }: { token: HexString; met
 			)}
 			{String(launch.state) === 'Stuck' && (
 				<p className="rounded-xl border border-[#FF4F4F]/50 bg-[#FF4F4F]/[8%] px-4 py-3 text-[13px] text-[#FF4F4F]">
-					Graduation is stuck: the RivrDEX pair kept the pool VARA without creating the pool. Trading is closed. Once
-					the graduation timeout has passed, anyone can unwind it from the trade panel; holders can then redeem their
-					tokens for the VARA the launch holds, including whatever RivrDEX returned.
+					{STUCK_BANNER}
 				</p>
 			)}
 			<div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px] lg:grid-rows-[auto_1fr] xl:grid-cols-[300px_minmax(0,1fr)_360px]">

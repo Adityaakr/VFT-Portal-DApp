@@ -40,9 +40,10 @@ Never paste these into `main`, the `tokenator` Vercel project, or production Rai
 ### Frontend — Vercel `tokenator-stg`
 
 All `NEXT_PUBLIC_*` values are inlined at **build** time. Changing them requires a new deployment.
-The production project `tokenator` must set `NEXT_PUBLIC_DEPLOY_ENV=production` (Production and
-Preview) before its next build: without it the build fails with "NEXT_PUBLIC_DEPLOY_ENV is not set"
-(the deployment already live stays up).
+The production project `tokenator` must set `NEXT_PUBLIC_DEPLOY_ENV` before its next build:
+`production` for the **Production** environment only, and `development` for **Preview**, so a
+branch preview is never built and labelled as production (re-check RCF-11). Without the variable
+the build fails with "NEXT_PUBLIC_DEPLOY_ENV is not set" (the deployment already live stays up).
 Docker builds no longer read a local `.env.local` (`frontend/.dockerignore` excludes `.env` and
 `.env.*`): pass each `NEXT_PUBLIC_*` value as a `--build-arg`.
 
@@ -299,8 +300,8 @@ Production regression:
   frontend, its secret to the proxy and the voucher API.
 - **Classic factory:** deploy a staging instance of the new Classic factory with a staging admin
   (`docs/OPERATIONS.md` §5); its id goes to `NEXT_PUBLIC_CONTRACT_ADDRESS` and `FACTORY_PROGRAM`.
-- **Vercel production:** set `NEXT_PUBLIC_DEPLOY_ENV=production` on the `tokenator` project
-  before its next build.
+- **Vercel production:** on the `tokenator` project set `NEXT_PUBLIC_DEPLOY_ENV=production` for
+  Production and `development` for Preview before its next build.
 - **Wallets:** create and fund staging admin/treasury/issuer/keeper; store seeds only in the
   Railway secret store.
 - **Contracts:** external audit sign-off, mainnet deploy with `deploy-mainnet.ts` (it tops up

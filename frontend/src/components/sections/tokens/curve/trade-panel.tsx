@@ -34,7 +34,7 @@ import {
 	useVaraBalance,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
-import { ALLOWANCE_RISK, sellApprovalText } from '@/lib/curve/disclosures'
+import { ALLOWANCE_RISK, sellApprovalText, stuckUnwindText } from '@/lib/curve/disclosures'
 import {
 	ZERO_QUOTE_TEXT,
 	approxDuration,
@@ -413,8 +413,17 @@ export function TradePanel({ token, launch, symbol }: Props) {
 					</p>
 				</>
 			)}
-			{isUnwindableNow(launch, config?.headBlock) &&
-				actionButton('Unwind and open redemptions', onUnwind, true)}
+			{isUnwindableNow(launch, config?.headBlock) && (
+				<>
+					{/* For a stuck launch the unwind is the step that writes the pool off (re-check RCF-01). */}
+					{String(launch.state) === 'Stuck' && (
+						<p className="rounded-lg border border-[#FF4F4F]/50 bg-[#FF4F4F]/[8%] p-3 text-[12px] text-[#FF4F4F]">
+							{stuckUnwindText(launch)}
+						</p>
+					)}
+					{actionButton('Unwind and open redemptions', onUnwind, true)}
+				</>
+			)}
 			{!['Ready', 'Failed', 'Graduating', 'Stuck'].includes(String(launch.state)) && (
 				<button
 					type="button"
@@ -443,7 +452,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				</>
 			)}
 			<p className="text-center text-[11px] text-[#FDFDFD]/60">
-				Trades settle in an open-source smart contract. Its admin can pause buys at once; any other change waits 24 hours
+				Trades settle in the launchpad smart contract. Its admin can pause buys at once; any other change waits 24 hours
 				in a public queue, and this launch&apos;s fees and graduation terms never change. See the About tab for what it and
 				RivrDEX&apos;s admin can do.
 			</p>

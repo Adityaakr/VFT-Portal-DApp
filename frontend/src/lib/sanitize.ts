@@ -120,12 +120,56 @@ export function getSafeSocialUrl(platform: SocialPlatform, value?: string | null
 	return rule.paths.some((re) => re.test(url.pathname)) ? safeUrl : null
 }
 
-/** Where a link goes, as people should read it: host and path, without `www.` and trailing slash. */
-export function linkLabel(url: string, max = 40) {
+/**
+ * Public suffixes of more than one label that token links commonly use, and hosting platforms
+ * whose subdomains belong to different people (from the Public Suffix List). For these the
+ * registrable domain keeps one more label.
+ */
+const MULTI_LABEL_SUFFIXES = new Set([
+	'co.uk', 'org.uk', 'me.uk', 'ac.uk', 'gov.uk', 'ltd.uk', 'plc.uk', 'net.uk',
+	'com.au', 'net.au', 'org.au', 'co.nz', 'org.nz', 'co.jp', 'ne.jp', 'or.jp', 'co.kr', 'or.kr',
+	'com.br', 'com.cn', 'com.hk', 'com.sg', 'com.tw', 'com.tr', 'com.mx', 'com.ar', 'co.in', 'co.za',
+	'co.id', 'com.my', 'com.ph', 'com.vn', 'com.ua', 'co.il', 'com.pl', 'eu.org',
+	'github.io', 'gitlab.io', 'vercel.app', 'netlify.app', 'pages.dev', 'workers.dev', 'web.app',
+	'firebaseapp.com', 'herokuapp.com', 'onrender.com', 'up.railway.app', 'fly.dev', 'glitch.me',
+	'notion.site', 'gitbook.io', 'medium.com', 'substack.com', 'blogspot.com', 'wordpress.com',
+	'carrd.co', 'webflow.io', 'framer.website', 'wixsite.com', 'mypinata.cloud', 'surge.sh',
+])
+
+/**
+ * The registrable domain of a host (its "eTLD+1"): the part one owner controls, the one people
+ * must read. IP literals and single-label hosts are returned unchanged.
+ */
+export function registrableDomain(host: string) {
+	const h = host.toLowerCase().replace(/\.$/, '')
+	if (/^\[|^\d+(\.\d+){3}$/.test(h)) return h
+	const labels = h.split('.')
+	if (labels.length <= 2) return h
+	for (let n = labels.length - 1; n >= 2; n--) {
+		if (MULTI_LABEL_SUFFIXES.has(labels.slice(-n).join('.'))) return labels.slice(-(n + 1)).join('.')
+	}
+	return labels.slice(-2).join('.')
+}
+
+/**
+ * Where a link goes, as people should read it (audit P4C-05, re-check RCF-05): the registrable
+ * domain always in full, then as much of the path as fits, cut from the left; subdomains only
+ * when the whole host fits. A label is never cut on the right, so `tokenator.club.evil.example`
+ * reads `…evil.example`, not `tokenator.club…`. At most `max` characters; the full URL goes in
+ * the link's title. Render it without CSS truncation.
+ */
+export function linkLabel(url: string, max = 32) {
 	try {
 		const u = new URL(url)
-		const text = `${u.hostname.toLowerCase().replace(/^www\./, '')}${u.pathname.replace(/\/+$/, '')}`
-		return text.length > max ? `${text.slice(0, max - 1)}…` : text
+		const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/\.$/, '')
+		const path = u.pathname.replace(/\/+$/, '')
+		if (host.length + path.length <= max) return `${host}${path}`
+		const domain = registrableDomain(host)
+		const head = domain === host ? domain : `…${domain}`
+		if (head.length > max) return `…${domain.slice(-(max - 1))}`
+		const room = max - head.length
+		if (path.length <= room) return `${head}${path}`
+		return room >= 3 ? `${head}…${path.slice(-(room - 1))}` : head
 	} catch {
 		return ''
 	}

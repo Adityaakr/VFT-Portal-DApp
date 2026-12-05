@@ -23,7 +23,8 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	LaunchCooldown: 'This wallet launched a token recently and must wait before launching another.',
 	LaunchCapReached: 'The launchpad has reached its maximum number of launches.',
 	LowReserve: 'The launchpad’s operating reserve is too low to launch right now. Please try again later.',
-	SpawnFailed: 'The token program could not be created. Nothing was charged except gas; please try again.',
+	SpawnFailed:
+		'The token program could not be created, so nothing was launched. The launch fee and first buy you sent were sent back to you, or, if they could not be sent, are held for you: claim them under My tokens. Please try again.',
 	FirstBuySkipped: 'the first buy could not be made and was refunded',
 	LaunchFeeRequired:
 		'The launch did not carry the launch fee, so nothing was launched. The fee is shown on the launch screen and is paid from your wallet, even when gas is sponsored.',
@@ -62,7 +63,7 @@ export const CONTRACT_ERRORS: Record<string, string> = {
 	// Claims and payouts
 	NothingToClaim: 'There is nothing to claim.',
 	BelowExistentialDeposit:
-		'The amount is below the network’s existential deposit (1 VARA), which cannot be sent to an account. It is kept for you and can be claimed once your pending amounts for this token reach 1 VARA.',
+		'The amount is below the network’s existential deposit, which cannot be sent to an account. It is kept for you and can be claimed once your pending amounts for this token reach the deposit.',
 	// Generic
 	InsufficientGas: 'The message did not carry enough gas for this step. Nothing was changed; please try again.',
 	Unauthorized: 'This account is not allowed to do that.',

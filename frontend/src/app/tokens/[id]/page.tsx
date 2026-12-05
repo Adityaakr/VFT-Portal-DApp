@@ -2,9 +2,9 @@ import { Token } from '@/components/sections/tokens/single-token/single-token'
 import { notFound } from 'next/navigation'
 import { CURVE_ENABLED } from '@/lib/consts'
 import { serverIndexerFetch } from '@/lib/indexer/server'
+import { isProgramId } from '@/lib/program-id'
 import { coinByIdFrom, tokenPageCoin } from '@/lib/indexer/schemas'
 import { ChainToken } from '@/components/sections/tokens/curve/chain-token'
-import { isValidHexString } from '@/lib/utils'
 
 async function getData(id: string) {
 	const query = `query TokenById($id: String!) {
@@ -38,6 +38,8 @@ export default async function Page(props: { params: Promise<{ id: string }> }) {
 	const params = await props.params
 
 	const { id } = params
+	// Not a program id: nothing to look up, and no query reaches the indexer (re-check RCF-07).
+	if (!isProgramId(id)) return notFound()
 
 	const curveEnabled = CURVE_ENABLED
 	// Without the launchpad, behave exactly as before (indexer errors surface to the error page).
@@ -47,7 +49,7 @@ export default async function Page(props: { params: Promise<{ id: string }> }) {
 
 	if (!coinById) {
 		// Curve tokens exist on chain before the indexer has seen them.
-		if (curveEnabled && /^0x[0-9a-fA-F]{64}$/.test(id) && isValidHexString(id)) {
+		if (curveEnabled) {
 			return (
 				<div className="container xl:max-w-[1440px]">
 					<ChainToken id={id} />

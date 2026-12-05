@@ -19,6 +19,23 @@ const short = (a: unknown) => {
 const vara = (v: unknown, digits = 4) => formatVara(BigInt(v as Num), digits)
 const blocks = (v: unknown) => `${Number(v).toLocaleString('en-US')} blocks`
 
+/** Every field of a queued `Gas` change, in Ggas (re-check RCF-09: the box listed none). */
+function gasText(v: Raw): string {
+	const fields = Object.entries(v).filter(([, x]) => typeof x === 'number' || typeof x === 'string' || typeof x === 'bigint')
+	if (fields.length === 0) return 'values not shown'
+	return fields
+		.map(([k, x]) => {
+			const n = BigInt(x as Num)
+			const ggas = Number((n * BigInt(100)) / BigInt(1_000_000_000)) / 100
+			return `${k.replace(/^gas_for_/, '').replace(/_/g, ' ')} ${ggas.toLocaleString('en-US')} Ggas`
+		})
+		.join(', ')
+}
+
+/** An admin handover that was applied and waits for the nominee (`PendingAdmin()`); shown with the queue. */
+export const pendingAdminText = (nominee: unknown) =>
+	`Admin handover pending: ${short(nominee)} has been nominated and becomes the launchpad admin as soon as it accepts.`
+
 /** One queued change in words; the variant name when it is not one this site knows. */
 export function describeAdminChange(change: unknown): string {
 	const [name, value] = Object.entries((change ?? {}) as Raw)[0] ?? ['', null]
@@ -29,11 +46,11 @@ export function describeAdminChange(change: unknown): string {
 		case 'treasury':
 			return `Treasury for new launches: ${short(value)}`
 		case 'gas':
-			return 'Gas budgets of the launchpad’s messages (all launches)'
+			return `Gas budgets of the launchpad’s messages, for every launch, live ones included: ${gasText(v)}`
 		case 'fees':
 			return `Fees for new launches: trade fee ${formatBps(Number(v.fee_bps))} (${formatBps(Number(v.creator_fee_bps))} to the creator), graduation fee ${vara(v.graduation_fee_vara, 0)} VARA`
 		case 'limits':
-			return `Limits: minimum trade ${vara(v.min_trade_vara)} VARA, operating reserve ${vara(v.min_free_balance, 0)} VARA, launch cooldown ${blocks(v.launch_cooldown_blocks)}; graduation timeout for new launches ${blocks(v.graduation_timeout_blocks)}`
+			return `Limits for every launch, live ones included: minimum trade ${vara(v.min_trade_vara)} VARA, operating reserve ${vara(v.min_free_balance, 0)} VARA, launch cooldown ${blocks(v.launch_cooldown_blocks)}; graduation timeout for new launches ${blocks(v.graduation_timeout_blocks)}`
 		case 'launchpolicy':
 			return `Launch policy: creator’s share of the graduation fee for new launches ${formatBps(Number(v.graduation_creator_share_bps))}, at most ${Number(v.max_launches_per_day).toLocaleString('en-US')} launches a day`
 		case 'launchfee':
@@ -41,7 +58,7 @@ export function describeAdminChange(change: unknown): string {
 		case 'antisnipe':
 			return `Buy caps for new launches: anti-snipe window ${blocks(v.snipe_window_blocks)} with at most ${formatBps(Number(v.snipe_max_buy_bps))} of the curve per buy, creator cap ${formatBps(Number(v.creator_max_bps))} of the curve`
 		case 'admin':
-			return `New admin nominated: ${short(value)} (takes over once it accepts)`
+			return `Admin handover to ${short(value)}: once applied, that account becomes admin as soon as it accepts`
 		default:
 			return name || 'Unknown change'
 	}
@@ -63,3 +80,22 @@ export function pendingChanges(list: readonly QueuedChangeLike[], headBlock: num
 			return { id: String(q.id), text: describeAdminChange(q.change), eta, ready, when }
 		})
 }
+
+/** Change kinds a new launch freezes (everything but gas budgets and the admin role). */
+const NEW_LAUNCH_TERMS = ['raisetarget', 'treasury', 'fees', 'limits', 'launchpolicy', 'launchfee', 'antisnipe']
+
+/**
+ * Queued changes to the terms of new launches that can be applied right now (re-check RCF-03).
+ * `Launch` does not carry the fee the creator saw, so the admin could apply one of these between
+ * the confirm screen and the block: the site does not sign a launch while any is applicable.
+ */
+export function applicableLaunchTermChanges(list: readonly QueuedChangeLike[], headBlock: number): PendingChange[] {
+	const kind = (id: string) => Object.keys((list.find((q) => String(q.id) === id)?.change ?? {}) as Raw)[0] ?? ''
+	return pendingChanges(list, headBlock).filter((p) => p.ready && NEW_LAUNCH_TERMS.includes(kind(p.id).toLowerCase()))
+}
+
+/** Why a launch was not signed while such a change is applicable. */
+export const termsChangeApplicableText = (changes: readonly PendingChange[]) =>
+	`A queued change to the terms of new launches can be applied right now (${changes
+		.map((c) => c.text)
+		.join('; ')}). Nothing was sent: launch once it has been applied or has lapsed, after reviewing the terms again.`

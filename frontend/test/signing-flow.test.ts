@@ -170,3 +170,38 @@ describe('M-20: the voucher request carries a fresh Cloudflare Turnstile token',
 		expect(confirm).toMatch(/<Turnstile siteKey=\{TURNSTILE_SITE_KEY\} onToken=\{setVoucherToken\} resetKey=\{voucherRound\} \/>/)
 	})
 })
+
+describe('re-check RCF-12: a voucher the chain refuses for payment falls back to the creator’s own gas', () => {
+	it('retries only a launch refused before anything was queued, for its payment', async () => {
+		const { SubmitError, isVoucherPaymentRefusal } = await import('@/lib/sails/sponsorship')
+		for (const text of [
+			'1010: Invalid Transaction: Inability to pay some fees (e.g. account balance too low)',
+			'gearVoucher.VoucherExpired: Voucher has expired and couldn’t be used.',
+			'{"module":{"index":104,"error":"0x03000000"},"name":"InexistentVoucher"} voucher',
+			'balances.InsufficientBalance',
+			'Invalid Transaction: Payment',
+		]) {
+			expect(isVoucherPaymentRefusal(new SubmitError(text)), text).toBe(true)
+		}
+		// The same text from after inclusion (a lost reply, a contract refusal) is never retried.
+		expect(isVoucherPaymentRefusal(new Error('1010: Invalid Transaction: Inability to pay some fees'))).toBe(false)
+		expect(isVoucherPaymentRefusal('voucher expired')).toBe(false)
+		// A cancelled signature is not a payment refusal, whatever else it says.
+		for (const text of ['Cancelled', 'Rejected by user', 'User rejected the request', 'Transaction declined', 'something unrelated']) {
+			expect(isVoucherPaymentRefusal(new SubmitError(text)), text).toBe(false)
+		}
+	})
+
+	it('the payment refusal no longer needs the word "voucher", and a refused voucher is not picked up again', async () => {
+		const { readFileSync } = await import('node:fs')
+		const hook = readFileSync(`${__dirname}/../src/lib/sails/use-launchpad.ts`, 'utf8')
+		expect(hook).not.toMatch(/\/voucher\/i\.test/)
+		expect(hook).toMatch(/if \(!isVoucherPaymentRefusal\(e\)\) throw e\s*refusedVouchers\.add\(voucher\.toLowerCase\(\)\)/)
+		expect(hook).toMatch(/refusedVouchers\.has\(id\.toLowerCase\(\)\)\) continue/)
+		// Only the signAndSend stage is wrapped: an error after inclusion is never a SubmitError.
+		const run = hook.slice(hook.indexOf('async function run<T>'), hook.indexOf('function unwrap<T>'))
+		expect(run).toMatch(/tx\.signAndSend\(\)\.catch\(\(e: unknown\) => \{\s*throw new SubmitError\(/)
+		expect(run.match(/new SubmitError\(/g)).toHaveLength(1)
+		expect(run.indexOf('new SubmitError(')).toBeLessThan(run.indexOf('await withTimeout(response()'))
+	})
+})
