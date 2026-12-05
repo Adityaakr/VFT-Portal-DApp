@@ -4,7 +4,7 @@
  * downloaded blob must pass before the gtests may load it.
  */
 import { generateCodeHash } from '@gear-js/api'
-import { EXPECTED_FACTORY_CODE_ID, EXPECTED_WVARA_CODE_ID, sha256 } from './mainnet-checks.js'
+import { EXPECTED_FACTORY_CODE_ID, EXPECTED_PAIR_CODE_ID, EXPECTED_WVARA_CODE_ID, sha256 } from './mainnet-checks.js'
 
 /** The programs the launchpad is wired to on mainnet (same addresses as deploy-mainnet.ts). */
 export const MAINNET_WVARA = '0x29c42c668012b1ce20720e4615229215023281ef4676fdc77bf047d7fbcb9d17'
@@ -14,8 +14,9 @@ export const MAINNET_RIVR_FACTORY = '0x943b74e9655497ee984022c7ecd6c5016edacc8ea
  * Code id of every pair the mainnet RivrDEX factory has created, read on 2026-12-03 (audit,
  * `gearProgram.programStorage` of a wVARA pair) and on 2026-12-04 (all pairs of `Factory.Pairs`).
  * The factory has no query for the code it instantiates, so its pairs are the evidence.
+ * Defined in mainnet-checks.ts, which deploy-mainnet.ts checks the live pairs against.
  */
-export const EXPECTED_PAIR_CODE_ID = '0x8c0c03e478a0d73be8bfa6396cb2ba94eb06438d48d71a8416b7b3e17384d715'
+export { EXPECTED_PAIR_CODE_ID }
 
 /**
  * Live wVARA settings the gtest harness reproduces, because the constructor's defaults differ:

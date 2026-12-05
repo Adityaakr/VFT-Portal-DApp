@@ -11,6 +11,9 @@ importers:
       '@gear-js/api':
         specifier: 0.44.2
         version: 0.44.2(@polkadot/api@16.4.9)(@polkadot/wasm-crypto@7.5.4(@polkadot/util@13.5.9)(@polkadot/x-randomvalues@13.5.9(@polkadot/util@13.5.9)(@polkadot/wasm-util@7.5.4(@polkadot/util@13.5.9))))(rxjs@7.8.2)
+      '@noble/curves':
+        specifier: 1.9.7
+        version: 1.9.7
       '@polkadot/api':
         specifier: 16.4.9
         version: 16.4.9
