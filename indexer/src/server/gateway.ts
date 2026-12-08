@@ -195,10 +195,16 @@ function normalizeAddress(raw: string): string | undefined {
   return undefined;
 }
 
-/** The /48 of a `clientKey` IPv6 bucket (an IPv6 site usually holds a whole /48); IPv4 unchanged. */
+/**
+ * The network a `clientKey` belongs to: the /48 of an IPv6 bucket (an IPv6 site usually holds a
+ * whole /48) and the /24 of an IPv4 address, as the upload proxy groups its reading slots. Without
+ * the /24, 64 addresses of one IPv4 /24 held 256 times the server time of an IPv6 /48 and kept
+ * the public lane busy (G7-1). The cost: a CGNAT /24 shares one network budget.
+ */
 export function networkOf(key: string): string {
-  if (!key.endsWith("::/64")) return key;
-  return key.split(":").slice(0, 3).join(":") + "::/48";
+  if (key.endsWith("::/64")) return key.split(":").slice(0, 3).join(":") + "::/48";
+  if (net.isIP(key) === 4) return key.split(".").slice(0, 3).join(".") + ".0/24";
+  return key;
 }
 
 function ipv6Prefix64(address: string): string {
