@@ -81,6 +81,27 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 		for (const text of ['\u200Dlead', 'a\u200D\u200D\u200Db', 'a \uFE0F', '\uFE0E']) expect(descriptionOk(text), JSON.stringify(text)).toBe(false)
 	})
 
+	// contracts/launchpad/names/tests/g3_names_cases.rs and recheck_c_names.rs, stream G4-names: the
+	// re-check's stricter rules (RCC-02), the honest names and collisions G3 found (G3-C-01), and the
+	// remaining link and description cases (RCC-05).
+	it('applies the stricter reserved rules and keeps the honest names of G3-C-01 (G4)', () => {
+		for (const name of ['Vaara', 'Ether', 'Teether', 'Etherium', 'Binanse', 'B.T.C', 'Wrapped B.T.C', 'E T H', 'Bit Coins', 'Gear Technologies', 'sBTC', 'cbBTC', 'wstETH', 'jitoSOL', 'vDOT', 'DOTs', 'Btcat'])
+			expect(nameReserved(name), name).toBe(true)
+		for (const symbol of ['BTCB', 'SBTC', 'WSTETH', 'MSOL', 'LDOT', 'XETHX', 'WWDOT', 'VAARA']) expect(symbolReserved(symbol), symbol).toBe(true)
+		for (const name of ['Dai', 'Samurai Dai', 'Dal Makhani', 'Bellwether', 'Wada', 'Stada', 'Xada', 'Seth', 'Teeth', 'Ethan', 'Finance', 'Triple', 'Locksmith', 'Ethereal', 'Gear Technology', 'Polka Dots'])
+			expect(nameReserved(name), name).toBe(false)
+		for (const symbol of ['DOTS', 'ADAM', 'GEARS', 'SOLAR', 'ETHAN']) expect(symbolReserved(symbol), symbol).toBe(false)
+		for (const [a, b] of [['Route 66', 'Route 88'], ['1984', '1964'], ['Agent 86', 'Agent 68'], ['Cat 2', 'Catz']]) expect(nameKey(a), `${a} / ${b}`).not.toBe(nameKey(b))
+		for (const copy of ['ThePepe', 'RealPepe', 'OfficialPepe', 'TokenPepe']) expect(nameKey(copy), copy).toBe(nameKey('Pepe'))
+		expect(nameKey('Theory')).not.toBe(nameKey('Ory'))
+		for (const link of ['https://127.0.0.1.nip.io/x', 'https://localtest.me/', 'https://a.localhost/', 'https://metadata.google.internal/', 'https://printer.local/', 'https://10.0.0.1.example.com/'])
+			expect(checkLink(link, true), link).toBe('BadLink')
+		expect(checkLinkAs('https://evil.example/invite', 'discord')).toBe('BadLink')
+		expect(checkLinkAs('https://discord.gg/tokenator', 'discord')).toBeNull()
+		for (const text of ['\u00A0\u00A0', '\u3000', '\n\n', '\uFFFC', '\uFFFD', 'a\u{1D173}b', 'a\u{1BCA0}b', `a${'\u0489'.repeat(3)}`]) expect(descriptionOk(text), JSON.stringify(text)).toBe(false)
+		for (const text of ['', '\u0E17\u0E35\u0E48', '\u05D0\u05B0\u05B0\u05B0']) expect(descriptionOk(text), JSON.stringify(text)).toBe(true)
+	})
+
 	it('checks each link with its own rules, like check_link_as (RCC-05)', () => {
 		for (const link of ['https://127.0.0.1/x', 'https://0x7f.1/x', 'https://xn--80ak6aa92e.com/x', 'https://a.1b/x', 'https://a.b/x']) expect(checkLink(link, false), link).toBe('BadLink')
 		expect(checkLinkAs('https://t.me/pepe', 'telegram')).toBeNull()
@@ -110,6 +131,9 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 			image: (s) => checkLink(s, true) ?? 'ok',
 			telegram: (s) => checkLinkAs(s, 'telegram') ?? 'ok',
 			twitter: (s) => checkLinkAs(s, 'twitter') ?? 'ok',
+			discord: (s) => checkLinkAs(s, 'discord') ?? 'ok',
+			website: (s) => checkLinkAs(s, 'website') ?? 'ok',
+			tokenomics: (s) => checkLinkAs(s, 'tokenomics') ?? 'ok',
 			description: (s) => String(descriptionOk(s)),
 		}
 		const differences: string[] = []
@@ -120,6 +144,7 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 			if (port[kind](input) !== contract) differences.push(`${kind} ${JSON.stringify(input)}`)
 		}
 		expect(differences.slice(0, 10)).toEqual([])
+		expect(differences.length).toBe(0)
 	}, 300_000)
 
 	// contracts/launchpad/names/src/lib.rs, unit test `m07_reviewed_lists_and_look_alikes`.
@@ -137,7 +162,7 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 		expect(nameReserved('The Official Vara Token')).toBe(true)
 		expect(nameKey('Pepe Coin')).toBe(nameKey('PEPE-OFFICIAL'))
 		expect(nameKey('D0GECOIN')).toBe(nameKey('Doge'))
-		expect([RESERVED_BRANDS.length, RESERVED_TICKERS.length, TICKER_AFFIXES.length]).toEqual([24, 11, 12])
+		expect([RESERVED_BRANDS.length, RESERVED_TICKERS.length, TICKER_AFFIXES.length]).toEqual([23, 14, 12])
 	})
 
 	it('accepts only plain names and symbols', () => {

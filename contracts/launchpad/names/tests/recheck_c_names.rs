@@ -1,8 +1,10 @@
 //! RECHECK (slice c) — `tokenator-names`: what still impersonates, what honest input is refused.
 //! The re-check's assertions stated the behaviour observed on commit d90eb60. Stream S3 of the
 //! fix plan inverts them: each test keeps its name and inputs, and asserts the fixed behaviour
-//! (plan section 5.5; "was:" notes say what d90eb60 did). Inputs a rule still lets through, or
-//! still refuses, on purpose are asserted as such, with the reason. Run:
+//! (plan section 5.5; "was:" notes say what d90eb60 did). Stream G4-names (fix round after the
+//! G3 review) adopts the re-check's stricter rules for RCC-02 and fixes the G3-C-01 refusals and
+//! collisions; "G4:" notes say what changed. Inputs a rule still lets through, or still refuses,
+//! on purpose are asserted as such, with the reason. Run:
 //!   cargo +1.91.0 test --release --locked --manifest-path contracts/launchpad/Cargo.toml \
 //!     -p tokenator-names --test recheck_c_names -- --nocapture
 use tokenator_names::*;
@@ -49,27 +51,36 @@ fn recheck_c_impersonations_that_still_pass() {
         println!("RECHECK impersonating name {name:?}: passes {}", name_passes(name));
         assert!(!name_passes(name), "{name} passes (RCC-02)");
     }
-    // Still passing, on purpose: a misspelling that is no brand and no ticker (`Vaara`), and an
-    // English word (`Ether`). Exact rules cannot catch every typo; the site marks the tokens on its
-    // verified list instead (owners' decision OD-8 (b)).
-    assert!(name_passes("Vaara") && name_passes("Ether"));
+    // G4 (RCC-02, the stricter rules): a brand with doubled letters (`Vaara`) and the unit `Ether`
+    // are refused too. Was: both passed.
+    assert!(!name_passes("Vaara") && !name_passes("Ether"));
     let symbols = ["VARA2", "VARAX", "XVARA", "WVARAX", "VARAS", "USDTV", "USDT2", "USDTE", "USDCE", "WETH2", "ETHX", "SOLX", "RIVRX", "TKNX", "GEARX"];
     for symbol in symbols {
         println!("RECHECK impersonating symbol {symbol:?}: passes {}", symbol_passes(symbol));
         assert!(!symbol_passes(symbol), "{symbol} passes (RCC-02)");
     }
-    // Still passing: a suffix that is not on the affix list (`b`, as in `BTCB`).
-    assert!(symbol_passes("BTCB"));
+    // G4: `BTC` with any letters around it (`BTCB`), and the affixes of wrapped and staked tokens
+    // (`sBTC`, `wstETH`). Was: `BTCB` passed.
+    for symbol in ["BTCB", "SBTC", "WSTETH", "CBBTC", "MSOL"] {
+        assert!(!symbol_passes(symbol), "{symbol} passes (RCC-02)");
+    }
 }
 
-/// RCC-02 (uniqueness side). Unchanged by the fix plan: a taken name is taken for its look-alike
-/// key only, so near copies get their own key (the developers' own test accepts `Pepe Classic`
-/// next to `Pepe Coin`). Owners' decision OD-8 (b): the page says names are not verified, and the
-/// frontend marks the tokens on its verified list.
+/// RCC-02 (uniqueness side). A taken name is taken for its look-alike key only, so near copies get
+/// their own key (the developers' own test accepts `Pepe Classic` next to `Pepe Coin`). Owners'
+/// decision OD-8 (b): the page says names are not verified, and the frontend marks the tokens on
+/// its verified list. G4: filler glued on in front is stripped too (the re-check's minimal fix),
+/// so `RealPepe`, `OfficialPepe`, `ThePepe` and `TokenPepe` take Pepe's key.
 #[test]
 fn recheck_c_copies_of_a_taken_name_that_get_their_own_key() {
     let original = name_key("Pepe");
-    for copy in ["Pepes", "Peppe", "Pepee", "RealPepe", "OfficialPepe", "ThePepe", "TokenPepe", "Pepe Inu", "Pepe X", "Pepe V2", "PepeToken2", "Qepe", "Pepe Classic", "Pepe on Vara", "PepeCoinToken X"] {
+    for same in ["RealPepe", "OfficialPepe", "ThePepe", "TokenPepe", "TheRealPepe", "OfficialPepeCoin"] {
+        assert_eq!(name_key(same), original, "{same}");
+    }
+    // A short rest keeps its prefix: `Theory` is not `Ory`, `Realtor` is not `Tor`.
+    assert_ne!(name_key("Theory"), name_key("Ory"));
+    assert_ne!(name_key("Realtor"), name_key("Tor"));
+    for copy in ["Pepes", "Peppe", "Pepee", "Pepe Inu", "Pepe X", "Pepe V2", "PepeToken2", "Qepe", "Pepe Classic", "Pepe on Vara", "PepeCoinToken X"] {
         println!("RECHECK copy {copy:?}: key {:?}", name_key(copy));
         assert!(name_ok(copy));
         assert_ne!(name_key(copy), original, "{copy} now collides with Pepe");
@@ -84,19 +95,22 @@ fn recheck_c_copies_of_a_taken_name_that_get_their_own_key() {
     }
 }
 
-/// Ordinary words that contain a reserved ticker. Most still pass. Refused now, by design of the
-/// fix (plan 5.5 item 2): a word containing a brand of four or more characters (`Varanus`,
+/// Ordinary words that contain a reserved ticker. Most still pass. Refused, by design of the fix
+/// (plan 5.5 item 2): a word containing a brand of four or more characters (`Varanus`,
 /// `Caravara`, `Rivrs`, `Usdtx`, symbol `VARAN`), a ticker with an affix (`Tknx`, `BNBX`), and a
-/// ticker that is no ordinary word standing as a word of its own (`Banana BNB Fan`, `Samurai Dai`).
+/// ticker that is no ordinary word standing as a word of its own (`Banana BNB Fan`). G4: `Dai` is
+/// an ordinary word now (`Samurai Dai` passes, G3-C-01), and a word that holds `BTC`, `BNB`,
+/// `KSM`, `XRP` or `TKN` with at most three more letters is refused (`Btcat`, `Bnbnb`, `Ksmile`,
+/// `Xrpl`: RCC-02, the stricter rules).
 #[test]
 fn recheck_c_ordinary_words_containing_a_reserved_ticker_pass() {
     for name in [
         "Solution", "Solar", "Solid", "Soldier", "Console", "Adam", "Adapt", "Nevada", "Canada", "Lambada", "Daisy", "Daily", "Dotty",
-        "Anecdote", "Ethan", "Ethics", "Method", "Teeth", "Gearbox", "Gears of Cat", "River", "Bnbnb", "Xrpl Cat", "Btcat", "Ksmile",
+        "Anecdote", "Ethan", "Ethics", "Method", "Teeth", "Gearbox", "Gears of Cat", "River", "Samurai Dai", "Locksmith", "Ethereal",
     ] {
         assert!(name_passes(name), "{name} is refused");
     }
-    for name in ["Varanus", "Caravara", "Rivrs", "Usdtx", "Tknx", "Banana BNB Fan", "Samurai Dai"] {
+    for name in ["Varanus", "Caravara", "Rivrs", "Usdtx", "Tknx", "Banana BNB Fan", "Bnbnb", "Xrpl Cat", "Btcat", "Ksmile"] {
         assert!(!name_passes(name), "{name} passes");
     }
     for symbol in ["SOLAR", "ADAM", "DAISY", "DOTS", "ETHAN", "GEARS", "SOLID", "RIVER"] {
@@ -110,24 +124,34 @@ fn recheck_c_ordinary_words_containing_a_reserved_ticker_pass() {
 /// RCC-03, inverted. Was: these honest names were refused. Now short tickers that are ordinary
 /// words (`dot`, `sol`, `ada`, `gear`) are refused only with an affix, and `polkadot` only as one
 /// word. Still refused, by design: a ticker with an affix (`Dot Coin`, `Gear Token`, `Sol Coin`),
-/// a look-alike of a ticker that is no word (`Dal` = `DAI`), and a brand inside a word
-/// (`Polkadot Dress`, `Tetherball`, `Untethered`, `Yayoi Kusama Art`, `Vara Ethics`,
-/// `Caravara Ethos`).
+/// and a brand inside a word (`Polkadot Dress`, `Tetherball`, `Untethered`, `Yayoi Kusama Art`,
+/// `Vara Ethics`, `Caravara Ethos`). G4 (G3-C-01): `Dai` is an ordinary word too, so `Dal` (its
+/// look-alike) and `Dal Makhani` pass; `WETH` is a ticker, not a brand refused inside any word, so
+/// `Bellwether` passes; an ordinary Title-case word that ends in a ticker after an affix letter
+/// passes (`Wada`, `Stada`, `Xada`, `Seth`), while `wADA`, `sETH` and `vDOT` do not.
 #[test]
 fn recheck_c_honest_names_that_are_refused() {
-    for name in ["Dot", "The Dot", "Gear", "Sol", "Ada", "50L", "Bob", "Polka Dot", "Polka Dots", "Gear Technology"] {
+    for name in [
+        "Dot", "The Dot", "Gear", "Sol", "Ada", "50L", "Bob", "Polka Dot", "Polka Dots", "Gear Technology", "Dal", "Dai", "Dal Makhani",
+        "Bellwether", "Wada", "Stada", "Xada", "Seth", "Finance", "Triple", "Tipple",
+    ] {
         println!("RECHECK honest name {name:?}: passes {}", name_passes(name));
         assert!(name_passes(name), "{name} is refused (RCC-03)");
     }
-    for name in ["Dot Coin", "Gear Token", "Sol Coin", "Dal", "Polkadot Dress", "Tetherball", "Untethered", "Yayoi Kusama Art", "Vara Ethics", "Caravara Ethos"] {
+    for name in ["wADA", "sETH", "vDOT", "stDOT"] {
+        assert!(!name_passes(name), "{name} passes");
+    }
+    for name in ["Dot Coin", "Gear Token", "Sol Coin", "Polkadot Dress", "Tetherball", "Untethered", "Yayoi Kusama Art", "Vara Ethics", "Caravara Ethos"] {
         assert!(!name_passes(name), "{name} passes");
     }
 }
 
 /// RCC-03, inverted. Was: these distinct honest names shared one key. Now the uniqueness keys no
 /// longer fold `rn`/`m` or `5`/`s`, and only `coin`, `token`, `official` and `original` are
-/// stripped as a suffix. Still one key, on purpose: the other look-alike digits, and a name with
-/// `coin` glued on (`Altcoin` = `Alt`, as `PepeCoin` = `Pepe`).
+/// stripped as a suffix. G4 (G3-C-01): a word made only of digits is a number and keeps its digits
+/// (`Route 66` / `Route 88`, `1984` / `1964`, `Cat 2` / `Catz`, `Apollo 11` / `Apolloll`). Still
+/// one key, on purpose: look-alike digits inside a word (`B00B` = `Boob`), `I` with `l`
+/// (`Ali` = `All`), and a name with `coin` glued on (`Altcoin` = `Alt`, as `PepeCoin` = `Pepe`).
 #[test]
 fn recheck_c_distinct_honest_names_collide() {
     for (a, b) in [
@@ -140,26 +164,27 @@ fn recheck_c_distinct_honest_names_collide() {
         ("Soothe", "Soo"),
         ("Surreal", "Sur"),
         ("Ethereal", "Ethe"),
+        ("Cat 2", "Catz"),
+        ("Moon 10", "Moon IO"),
+        ("Apollo 11", "Apolloll"),
+        ("Dog 6", "Dog 8"),
+        ("Route 66", "Route 88"),
+        ("1984", "1964"),
+        ("Agent 86", "Agent 68"),
+        ("2008", "2006"),
+        ("Club 86", "Club BB"),
     ] {
         println!("RECHECK distinct {a:?} / {b:?}: {:?} / {:?}", name_key(a), name_key(b));
         assert_ne!(name_key(a), name_key(b), "{a} / {b}");
     }
-    for (a, b) in [
-        ("Cat 2", "Catz"),
-        ("Moon 10", "Moon IO"),
-        ("Altcoin", "Alt"),
-        ("Memecoin", "Meme"),
-        ("Stablecoin", "Stable"),
-        ("Bitcoin", "Bit"),
-        ("Apollo 11", "Apolloll"),
-        ("B00B", "Boob"),
-        ("Dog 6", "Dog 8"),
-    ] {
+    for (a, b) in [("Altcoin", "Alt"), ("Memecoin", "Meme"), ("Stablecoin", "Stable"), ("Bitcoin", "Bit"), ("B00B", "Boob"), ("Ali", "All"), ("P3P3", "Pepe")] {
         assert_eq!(name_key(a), name_key(b), "{a} / {b}");
     }
     assert_ne!(name_key("Cat 1"), name_key("Cat 2"));
-    // Symbols: `5` and `S` are apart now; the other look-alike digits still fold.
+    // Symbols: `5` and `S` are apart now, and a symbol of digits only keeps them; the other
+    // look-alike digits still fold.
     assert_ne!(symbol_key("CAT5"), symbol_key("CATS"));
+    assert_ne!(symbol_key("1984"), symbol_key("1964"));
     for (a, b) in [("M00N", "MOON"), ("A1", "AI"), ("B2B", "BZB"), ("X6", "X8"), ("G9", "GG")] {
         assert_eq!(symbol_key(a), symbol_key(b), "{a} / {b}");
     }
@@ -167,7 +192,10 @@ fn recheck_c_distinct_honest_names_collide() {
 
 /// RCC-05, inverted. Sound, as before: userinfo, ports, an empty host, a scheme in capitals,
 /// markup characters, a trailing dot. Was accepted, now refused: IP addresses in any notation and
-/// punycode hosts; the Telegram and X links accept only their own sites.
+/// punycode hosts; the Telegram and X links accept only their own sites. G4 (G3's RCC-05 list):
+/// private top-level names (`.local`, `.localhost`, `.internal`), loopback wildcard domains
+/// (`127.0.0.1.nip.io`, `localtest.me`), an IPv4 address spelled as labels, and a Discord link
+/// off Discord's hosts are refused too.
 #[test]
 fn recheck_c_link_rules() {
     let bad = [
@@ -190,6 +218,19 @@ fn recheck_c_link_rules() {
         "https://xn--80ak6aa92e.com/",
         "https://xn--tokenatr-0ya.club/",
         "https://shop.XN--p1ai/",
+        // G4.
+        "https://127.0.0.1.nip.io/",
+        "https://169.254.169.254.nip.io/",
+        "https://0177.0.0.1.sslip.io/",
+        "https://localtest.me/",
+        "https://app.lvh.me/",
+        "https://a.localhost/",
+        "https://metadata.google.internal/computeMetadata/v1/",
+        "https://instance-data.ec2.internal/",
+        "https://printer.local/",
+        "https://router.lan/",
+        "https://site.test/",
+        "https://10.0.0.1.example.com/",
     ];
     for link in now_refused {
         assert_eq!(check_link(link, false), Err("BadLink"), "{link}");
@@ -204,6 +245,9 @@ fn recheck_c_link_rules() {
         "https://evil.example/..%2f..%2f",
         "https://t.me.evil.example/tokenator",
         "https://a1.io/",
+        "https://nip.io.example.com/",
+        "https://local.example.com/",
+        "https://1.2.3.example.com/",
     ];
     for link in accepted {
         assert_eq!(check_link(link, false), Ok(()), "{link}");
@@ -218,7 +262,13 @@ fn recheck_c_link_rules() {
     assert_eq!(check_link_as("https://twitter.com/tokenator", LinkKind::Twitter), Ok(()));
     assert_eq!(check_link_as("https://x.com.evil.example/tokenator", LinkKind::Twitter), Err("BadLink"));
     assert_eq!(check_link_as("https://example.com/", LinkKind::Twitter), Err("BadLink"));
-    assert_eq!(check_link_as("https://example.com/", LinkKind::Discord), Ok(()));
+    // G4: Discord's own hosts only. Was: any host.
+    assert_eq!(check_link_as("https://example.com/", LinkKind::Discord), Err("BadLink"));
+    assert_eq!(check_link_as("https://discord.gg.evil.example/x", LinkKind::Discord), Err("BadLink"));
+    for ok in ["https://discord.gg/tokenator", "https://discord.com/invite/x", "https://DISCORD.GG/x", "https://discordapp.com/invite/x"] {
+        assert_eq!(check_link_as(ok, LinkKind::Discord), Ok(()), "{ok}");
+    }
+    assert_eq!(check_link_as("https://example.com/", LinkKind::Tokenomics), Ok(()));
     assert_eq!(
         check_external_links("ipfs://bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku", None, Some("https://evil.example"), None, None, None),
         Err("BadLink")
@@ -289,24 +339,37 @@ fn recheck_c_description_rules() {
     }
     assert!(description_ok("\u{1F680}\u{1F315} to the moon \u{1F438}"));
 
-    // RCC-05 (Info): what the "no invisible / no stacking" rule still misses, unchanged.
+    // RCC-05 (Info). G4: refused now, blank-only text, the object replacement character, the
+    // invisible format characters (U+1D173 and its block) and stacked Cyrillic and Thai marks.
+    // Still accepted, on purpose: pointed Hebrew needs three stacked marks, so its points are not
+    // counted; Hangul vowels alone and right-to-left letters are visible text.
     let thai_zalgo: String = core::iter::once('\u{0E01}').chain("\u{0E47}\u{0E49}\u{0E4A}\u{0E4B}\u{0E4C}\u{0E4D}".chars().cycle().take(400)).collect();
     let cyrillic_marks: String = core::iter::once('a').chain(core::iter::repeat_n('\u{0489}', 300)).collect();
     let hebrew_points: String = core::iter::once('\u{05D0}').chain(core::iter::repeat_n('\u{05B0}', 300)).collect();
-    let missed = [
+    let now_refused = [
         ("400 stacked Thai marks", thai_zalgo.as_str()),
         ("300 Cyrillic combining signs", cyrillic_marks.as_str()),
-        ("300 Hebrew points", hebrew_points.as_str()),
         ("only no-break spaces", "\u{00A0}\u{00A0}\u{00A0}"),
         ("only ideographic spaces", "\u{3000}\u{3000}"),
         ("en/em/thin spaces", "\u{2000}\u{2001}\u{2002}\u{2003}\u{2009}\u{200A}\u{205F}"),
         ("object replacement char", "\u{FFFC}"),
-        ("Hangul jungseong alone", "\u{1161}\u{1161}"),
-        ("right-to-left text without a control", "\u{05D0}\u{05D1}\u{05D2} tokenator.club"),
+        ("replacement char", "\u{FFFD}"),
+        ("noncharacter", "a\u{FFFF}"),
         ("20 empty lines", "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"),
         ("U+1D173 musical formatting", "a\u{1D173}b"),
+        ("shorthand format controls", "a\u{1BCA0}b"),
     ];
-    for (what, text) in missed {
+    for (what, text) in now_refused {
+        assert!(!description_ok(text), "{what} is accepted");
+    }
+    let still = [
+        ("300 Hebrew points", hebrew_points.as_str()),
+        ("Hangul jungseong alone", "\u{1161}\u{1161}"),
+        ("right-to-left text without a control", "\u{05D0}\u{05D1}\u{05D2} tokenator.club"),
+        ("Thai with a vowel and a tone mark", "\u{0E17}\u{0E35}\u{0E48}\u{0E19}\u{0E35}\u{0E48}"),
+        ("an empty description", ""),
+    ];
+    for (what, text) in still {
         println!("RECHECK description accepted: {what}");
         assert!(description_ok(text), "{what} is now refused");
     }
@@ -332,7 +395,8 @@ fn recheck_c_name_and_symbol_shape() {
         println!("RECHECK filler-only name {filler_only:?}: key {key:?}");
         assert!(!key.is_empty() && name_passes(filler_only));
     }
-    assert_eq!(name_key("Thetoken"), name_key("The"));
+    // G4: `the` glued on in front goes too, so `Thetoken` is `Token` (was: `The`).
+    assert_eq!(name_key("Thetoken"), name_key("Token"));
     assert_ne!(name_key("The Token"), name_key("Thetoken"));
 }
 
@@ -383,6 +447,7 @@ fn hex(s: &str) -> String {
 /// (`frontend/src/lib/curve/launch-rules.ts`) over the same inputs and reports every difference.
 /// Without the variable the test only checks that the generator runs. S3: the reserved answers
 /// come from `name_reserved` / `symbol_reserved`, and the Telegram and X link kinds are added.
+/// G4: the stricter rules' edge material, and the Discord link kind.
 #[test]
 fn recheck_c_write_frontend_parity_corpus() {
     let words = [
@@ -390,6 +455,12 @@ fn recheck_c_write_frontend_parity_corpus() {
         "Bitcoin", "Ethereum", "Tether", "Polka", "Dot", "Sol", "Ada", "Dai", "BNB", "Kusama", "Binance", "Tokenator", "Network", "Wrapped", "Bridge",
         "rn", "m", "vv", "w", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "I", "l", "O", "o", "Z", "S", "B", "G", "T", "E", "A", "Inu", "Moon", "Cat",
         "x", "X", "Staked", "Classic", "st", "ETH", "BTC", "USD", "Foundation", "Tech", "Supporters", "DAO", "Solana",
+        // G4: the stricter rules' edges (doubled letters, one edit, glued affixes, capital runs,
+        // strong tickers, Title-case exemption, numbers, glued filler prefixes, plurals).
+        "Vaara", "Vvara", "Ether", "Etherium", "Binanse", "Finance", "Bellwether", "Wada", "Stada", "Seth", "Teeth", "sETH", "cbBTC",
+        "wstETH", "jitoSOL", "vDOT", "DOTs", "BTCB", "Btcat", "Locksmith", "Triple", "Ripple", "Ripplle", "WETH", "wbtc", "Dai", "s", "r",
+        "cb", "frx", "Technologies", "Coins", "Ras", "Va", "Thermal", "Theory", "ThePepe", "RealPepe", "66", "88", "1984", "1964", "007",
+        "Ethereal", "Teether", "Solano", "XETHX", "STX", "WW",
     ];
     let seps = ["", " ", "  ", "-", ".", ",", "'", "&", "!", "?", "_", "/", "\u{00e9}", "\n", "\t", "\u{200b}", "<", "$"];
     let link_parts = [
@@ -397,6 +468,9 @@ fn recheck_c_write_frontend_parity_corpus() {
         "user@", "user:pw@", ":8443", "/", "?", "#", "/path", "?q=1", "#frag", "@evil.example", "\\", "\"", "'", "<", ">", "`", " ", "%20", "\u{0440}", "\t",
         "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku", "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz", "z",
         "t.me", "x.com", "twitter.com", "telegram.me", "XN--P1AI", "1", "a1", "0x7f",
+        // G4: private and loopback names, IPv4 labels, Discord hosts.
+        "discord.gg", "DISCORD.com", "discordapp.com", "nip.io", "sslip.io", "localtest.me", "lvh.me", ".local", ".localhost", ".internal",
+        ".test", ".lan", "10.0.0.1.", "1.2.3.", "127.", "localhost",
     ];
     let desc_parts = [
         "a", "word ", "\n", "\r", "\r\n", "\t", "\u{00a0}", "\u{00ad}", "\u{034f}", "\u{061c}", "\u{115f}", "\u{1160}", "\u{17b4}", "\u{180b}", "\u{180f}", "\u{1810}", "\u{200a}", "\u{200b}",
@@ -404,6 +478,10 @@ fn recheck_c_write_frontend_parity_corpus() {
         "\u{fe10}", "\u{feff}", "\u{ffa0}", "\u{ffef}", "\u{fff0}", "\u{fffb}", "\u{fffc}", "\u{fffd}", "\u{e0000}", "\u{e0fff}", "\u{e1000}", "\u{dffff}", "\u{0300}", "\u{036f}", "\u{0370}",
         "\u{1ab0}", "\u{1aff}", "\u{1dc0}", "\u{20d0}", "\u{20e3}", "\u{20ff}", "\u{fe20}", "\u{fe2f}", "\u{fe30}", "\u{0e47}", "\u{0489}", "\u{1f680}", "\u{2764}", "\u{007f}", "\u{0080}", "\u{009f}",
         "\u{00a1}", "\u{0000}", "\u{001f}", "\u{0020}", " ",
+        // G4: replacement and noncharacters, invisible format characters, blanks, stacking marks.
+        "\u{fffd}", "\u{fffe}", "\u{ffff}", "\u{fdd0}", "\u{fdef}", "\u{fdf0}", "\u{1fffe}", "\u{1d173}", "\u{1d17a}", "\u{1d17b}",
+        "\u{1bca0}", "\u{1bca3}", "\u{0600}", "\u{0605}", "\u{06dd}", "\u{070f}", "\u{0890}", "\u{08e2}", "\u{110bd}", "\u{110cd}",
+        "\u{13430}", "\u{1343f}", "\u{3000}", "\u{2003}", "\u{0e31}", "\u{0e48}", "\u{0e4e}", "\u{0e4f}", "\u{0483}", "\u{05b0}", "\u{1161}",
     ];
     let mut rng = XorShift(0x5EED_C0DE);
     let mut out = String::new();
@@ -442,6 +520,7 @@ fn recheck_c_write_frontend_parity_corpus() {
         emit("image", &s, answer(check_link(&s, true)));
         emit("telegram", &s, answer(check_link_as(&s, LinkKind::Telegram)));
         emit("twitter", &s, answer(check_link_as(&s, LinkKind::Twitter)));
+        emit("discord", &s, answer(check_link_as(&s, LinkKind::Discord)));
     }
     for _ in 0..40_000 {
         let mut s = String::new();
