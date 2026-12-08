@@ -1524,7 +1524,10 @@ async fn recheck_c_rcc13_a_sell_never_delivered_is_paid_from_donated_tokens() {
     let committed = h.svc().reconcile(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap().unwrap();
     system.run_to_block(system.block_height() + 2);
     assert!(committed, "a delivered sell must be committed");
-    assert!(h.balance(BUYER) as i128 - before as i128 > quote.low_u128() as i128 - vara(1) as i128);
+    // Paid the quote, less the seller's gas for the 300 Ggas sell that stalled. G4: since the
+    // stricter name rules made the programs' code larger, that gas is 1.009 VARA, just over the
+    // old allowance of 1 VARA, so the allowance is 2 VARA (the attacker above pays 1.94 VARA).
+    assert!(h.balance(BUYER) as i128 - before as i128 > quote.low_u128() as i128 - vara(2) as i128);
     assert!(h.program_balance() >= h.liabilities().await + ED);
 }
 

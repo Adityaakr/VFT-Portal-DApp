@@ -217,6 +217,22 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 		expect(form({ description: 'zero​width' })).toBe(false)
 		expect(form({ external_links: { website: 'https://tokenator.club@evil.example/x', telegram: '', twitter: '', discord: '', tokenomics: '' } })).toBe(false)
 		expect(form({ external_links: { website: '', telegram: '@tokenator_fan', twitter: '@fan', discord: '', tokenomics: '' } })).toBe(true)
+		// G4 (RCC-05): Discord's own hosts only, with a message that says so; private hosts refused.
+		const links = (over: Record<string, string>) => ({ external_links: { website: '', telegram: '', twitter: '', discord: '', tokenomics: '', ...over } })
+		expect(form(links({ discord: 'https://discord.gg/tokenator' }))).toBe(true)
+		const evil = createCurveTokenSchema.safeParse({
+			name: 'Fresh Name',
+			symbol: 'FRSH',
+			description: 'A token',
+			image: { size: 10, type: 'image/png' },
+			first_buy: '',
+			accept_terms: true,
+			...links({ discord: 'https://discord.gg.evil.example/x' }),
+		})
+		expect(evil.success).toBe(false)
+		expect(evil.error?.issues.map((i) => i.message)).toContain('Use an https:// link on discord.gg, discord.com, discordapp.com')
+		expect(form(links({ website: 'https://127.0.0.1.nip.io/' }))).toBe(false)
+		expect(form(links({ tokenomics: 'https://printer.local/doc' }))).toBe(false)
 	})
 
 	it('the Classic form applies the same name and symbol rules, which the new Classic factory enforces (P3-11)', () => {

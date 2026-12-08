@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-import { checkLinkAs, descriptionOk, type LinkKind, nameOk, nameReserved, symbolOk, symbolReserved } from '@/lib/curve/launch-rules'
+import { checkLinkAs, DISCORD_HOSTS, descriptionOk, type LinkKind, nameOk, nameReserved, symbolOk, symbolReserved } from '@/lib/curve/launch-rules'
 
 const MAX_FILE_SIZE = 5000000
 const ACCEPTED_IMAGE_TYPES = [
@@ -64,11 +64,15 @@ const LINK_MESSAGE = {
 	LinkTooLong: 'At most 256 characters',
 } as const
 
+const DISCORD_MESSAGE = `Use an https:// link on ${DISCORD_HOSTS.filter((h) => !h.startsWith('www.')).join(', ')}`
+
 /** The contract's check for one kind of link (`check_link_as`), on a non-empty field. */
 function launchpadLink(kind: LinkKind) {
 	return (value: string, ctx: z.core.$RefinementCtx<string>) => {
 		const err = value === '' ? null : checkLinkAs(value, kind)
-		if (err) ctx.addIssue({ code: 'custom', message: LINK_MESSAGE[err] })
+		// The contracts take a Discord link only on Discord's own hosts (RCC-05, G4).
+		const message = err === 'BadLink' && kind === 'discord' ? DISCORD_MESSAGE : err && LINK_MESSAGE[err]
+		if (message) ctx.addIssue({ code: 'custom', message })
 	}
 }
 

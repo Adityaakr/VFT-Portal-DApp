@@ -1,6 +1,6 @@
 //! G3 (independent re-check of 1d7f4a1): every case of the ORIGINAL re-check PoC
 //! `recheck_c_names.rs` (d90eb60), one line each instead of stopping at the first assertion,
-//! plus new attacks against the RCC-01..RCC-05 fixes. Printing only; the report reads the lines.
+//! plus new attacks against the RCC-01..RCC-05 fixes. G3 printed only and its report read the lines.
 //!   cargo +1.91.0 test --release --locked -p tokenator-names --test g3_names_cases -- --nocapture --test-threads=1
 //!
 //! Ported by stream G4-names (fix round after G3) from the G3 report, Appendix B, with the same
@@ -493,12 +493,8 @@ fn g3_orig_cases_rcc04_rcc05_descriptions() {
                 .take(400),
         )
         .collect();
-    let cyrillic_marks: String = core::iter::once('a')
-        .chain(core::iter::repeat('\u{0489}').take(300))
-        .collect();
-    let hebrew_points: String = core::iter::once('\u{05D0}')
-        .chain(core::iter::repeat('\u{05B0}').take(300))
-        .collect();
+    let cyrillic_marks: String = core::iter::once('a').chain(core::iter::repeat_n('\u{0489}', 300)).collect();
+    let hebrew_points: String = core::iter::once('\u{05D0}').chain(core::iter::repeat_n('\u{05B0}', 300)).collect();
     let missed = [
         ("400 stacked Thai marks", thai_zalgo),
         ("300 Cyrillic combining signs", cyrillic_marks),
@@ -1023,9 +1019,7 @@ fn g3_new_descriptions() {
             _ => stego.push_str("\u{200C}\u{200D}"),
         }
     }
-    let invisible_only: String = core::iter::repeat("\u{1D173}\u{200D}\u{200D}")
-        .take(100)
-        .collect();
+    let invisible_only: String = "\u{1D173}\u{200D}\u{200D}".repeat(100);
     let shorthand_invisible: String = "\u{1BCA0}\u{1BCA1}\u{1BCA2}\u{1BCA3}".repeat(50);
     let cases = [
         ("joiner steganography (2 bits per visible letter)", stego),
