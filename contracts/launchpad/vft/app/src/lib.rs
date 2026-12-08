@@ -28,6 +28,12 @@
 //! gas only); the metadata setters apply the creation rules of `tokenator-names` (RCC-09); and
 //! each role is held by at most `MAX_ROLE_HOLDERS` accounts (RCE-07: the indexer stores the
 //! admins of every token).
+//!
+//! G3 review (stream G4-names, RCC-09, G3-C-03): the constructors apply the same rules as the
+//! launchpad and the Classic factory (`tokenator-names`: name, symbol, reserved names, links,
+//! description), so a program of this code id never carries a brand name, a `javascript:` image
+//! or a bidi override, also when someone instantiates the code directly instead of through a
+//! factory. Uniqueness is the factories' (a direct instance is in no registry).
 #![no_std]
 
 use sails_rs::{
@@ -36,7 +42,9 @@ use sails_rs::{
     gstd::msg,
     prelude::*,
 };
-use tokenator_names::{check_external_links, check_link_as, description_ok, LinkKind};
+use tokenator_names::{
+    check_external_links, check_link_as, description_ok, name_ok, name_reserved, symbol_ok, symbol_reserved, LinkKind,
+};
 
 /// Most accounts that may hold one role at once (RCE-07).
 pub const MAX_ROLE_HOLDERS: usize = 16;
@@ -119,14 +127,40 @@ pub struct State {
     last_admin_seq: u64,
 }
 
+/// The creation rules of `tokenator-names`, in the launchpad's order, with its error names.
+fn check_metadata(init: &Init) {
+    if !name_ok(&init.name) {
+        panic!("BadName")
+    }
+    if !symbol_ok(&init.symbol) {
+        panic!("BadSymbol")
+    }
+    if name_reserved(&init.name) || symbol_reserved(&init.symbol) {
+        panic!("ReservedName")
+    }
+    let l = &init.external_links;
+    if let Err(reason) = check_external_links(
+        &l.image,
+        l.website.as_deref(),
+        l.telegram.as_deref(),
+        l.twitter.as_deref(),
+        l.discord.as_deref(),
+        l.tokenomics.as_deref(),
+    ) {
+        panic!("{reason}")
+    }
+    if !description_ok(&init.description) {
+        panic!("BadDescription")
+    }
+}
+
 impl State {
     fn seed(init: Init, transfers_locked: bool) -> Self {
         if init.initial_supply > init.max_supply {
             panic!("SupplyError");
         }
-        if init.description.chars().count() > 500 {
-            panic!("DescriptionError");
-        }
+        // RCC-09: the same rules as every factory, also for a direct instantiation of this code.
+        check_metadata(&init);
         let mut balances = BTreeMap::new();
         let mut total_supply = U256::zero();
         if !init.initial_supply.is_zero() {
