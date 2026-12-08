@@ -76,6 +76,12 @@ deployment.
 1. `FINAL_ADMIN=<multisig address>` and `FINAL_ADMIN_SIGNATORIES=<a>,<b>,<c>` are both required.
    The script derives the 2-of-3 multisig of the three signatories and stops if it differs from
    `FINAL_ADMIN`, if a signatory repeats, is the deployer or is a dev account.
+   `FINAL_ADMIN_SIGNATORY_PROOFS=<sa>,<sb>,<sc>` is required too (G3-D-07): each signatory, in the
+   same order, signs the text the script prints when the proofs are missing
+   (`Tokenator: I hold this key and approve it as a signatory of FINAL_ADMIN <multisig hex>`) with
+   polkadot.js apps (Developer > Sign and verify), the extension or `subkey sign`. The script
+   stops unless each signature verifies against its signatory: a mistyped key nobody holds would
+   otherwise turn the 2-of-3 into a 2-of-2.
 2. It also needs `TREASURY`, `RAISE_TARGET_VARA` and `LAUNCH_FEE_VARA`. The launch fee has no
    default: it is a business choice (M-05), capped at 100 VARA by the contract.
 3. Optional: `SNIPE_WINDOW_BLOCKS` (default 100, about 5 minutes), `SNIPE_MAX_BUY_BPS` (default

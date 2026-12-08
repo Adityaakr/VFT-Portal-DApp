@@ -3,7 +3,7 @@
  */
 import { createHash } from 'node:crypto'
 import { RistrettoPoint, ed25519 } from '@noble/curves/ed25519'
-import { createKeyMulti, decodeAddress, mnemonicValidate } from '@polkadot/util-crypto'
+import { createKeyMulti, decodeAddress, mnemonicValidate, signatureVerify } from '@polkadot/util-crypto'
 import { u8aToHex } from '@polkadot/util'
 
 /** The public development phrase every Substrate node ships with: never a real key. */
@@ -100,6 +100,40 @@ export function signatoryKeyProblem(key: string): string | undefined {
 	} catch {
 		return 'is not an sr25519 or ed25519 public key: nobody holds its key'
 	}
+}
+
+/**
+ * The text each FINAL_ADMIN signatory signs to show it holds its key (G3-D-07, RCD-10 a). It names
+ * the multisig, so a proof made for one handover is not a proof for another.
+ */
+export function signatoryProofMessage(finalAdmin: string): string {
+	return `Tokenator: I hold this key and approve it as a signatory of FINAL_ADMIN ${finalAdmin.toLowerCase()}`
+}
+
+/**
+ * Why `proofs` do not show that every one of `signatories` holds its key, or undefined (G3-D-07).
+ * A public key alone cannot show it: about half of all 32-byte values decode as a curve point, so
+ * a mistyped or invented key passes `signatoryKeyProblem`. `proofs[i]` must be the signature of
+ * `signatoryProofMessage(finalAdmin)` by `signatories[i]` (sr25519, ed25519 or ecdsa; signed raw
+ * or wrapped in <Bytes> as the polkadot.js extension and apps "Sign and verify" do).
+ * Call after `cryptoWaitReady()`.
+ */
+export function signatoryProofProblem(finalAdmin: string, signatories: string[], proofs: string[]): string | undefined {
+	const message = signatoryProofMessage(finalAdmin)
+	if (proofs.length !== signatories.length) {
+		return `FINAL_ADMIN_SIGNATORY_PROOFS must hold one signature per FINAL_ADMIN_SIGNATORIES entry, in the same order (got ${proofs.length} for ${signatories.length})`
+	}
+	for (const [i, signatory] of signatories.entries()) {
+		const proof = proofs[i].trim()
+		let valid = false
+		try {
+			valid = /^0x[0-9a-fA-F]+$/.test(proof) && signatureVerify(message, proof, signatory.trim()).isValid
+		} catch {
+			// malformed signature or address: not a proof
+		}
+		if (!valid) return `FINAL_ADMIN_SIGNATORY_PROOFS: entry ${i + 1} is not ${signatory.trim()}'s signature of "${message}"`
+	}
+	return undefined
 }
 
 /**

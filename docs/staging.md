@@ -194,7 +194,8 @@ hash with `contracts/launchpad/wasm-hashes.txt`. Deploy with `devnet/src/deploy-
 `tokenator_vft.opt.wasm` as the token code, uses the mainnet RivrDEX factory and wVARA and
 `lp_dead = 0x0101…01`, takes a staging `TREASURY`, `RAISE_TARGET_VARA`, `LAUNCH_FEE_VARA` (no default; at most 100) and
 `FINAL_ADMIN` with its `FINAL_ADMIN_SIGNATORIES` (`FINAL_ADMIN` must be the 2-of-3 multisig of
-those three accounts, M-22), optionally `SNIPE_WINDOW_BLOCKS`, `SNIPE_MAX_BUY_BPS` and
+those three accounts, M-22) and `FINAL_ADMIN_SIGNATORY_PROOFS` (each signatory's signature of the
+text the script prints, G3-D-07; `docs/OPERATIONS.md`), optionally `SNIPE_WINDOW_BLOCKS`, `SNIPE_MAX_BUY_BPS` and
 `CREATOR_MAX_BPS` (defaults 100, 100, 500; M-09). The constructor nominates `FINAL_ADMIN`; the
 script tops up the reserve and does not finish until `FINAL_ADMIN` has accepted the admin role.
 Use a staging multisig of staging keys. After deployment every config change waits 24 h in the

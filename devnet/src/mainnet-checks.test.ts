@@ -4,8 +4,18 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { RistrettoPoint, ed25519 } from '@noble/curves/ed25519'
-import { createKeyMulti, encodeAddress } from '@polkadot/util-crypto'
-import { u8aToHex } from '@polkadot/util'
+import { createHash } from 'node:crypto'
+import {
+	blake2AsU8a,
+	createKeyMulti,
+	cryptoWaitReady,
+	ed25519PairFromSeed,
+	ed25519Sign,
+	encodeAddress,
+	sr25519PairFromSeed,
+	sr25519Sign,
+} from '@polkadot/util-crypto'
+import { stringToU8a, u8aToHex, u8aWrapBytes } from '@polkadot/util'
 import {
 	DEV_ACCOUNTS,
 	devKeyProblem,
@@ -16,6 +26,8 @@ import {
 	reserveTopUp,
 	seedProblem,
 	signatoryKeyProblem,
+	signatoryProofMessage,
+	signatoryProofProblem,
 } from './mainnet-checks.js'
 import { EXPECTED_PAIR_CODE_ID } from './mainnet-wasm.js'
 
@@ -122,4 +134,49 @@ test('RCD-10: a resumed run tops the reserve up to RESERVE_VARA, never down', ()
 	assert.equal(reserveTopUp(1200n, 5000n), 3800n)
 	assert.equal(reserveTopUp(5000n, 5000n), 0n)
 	assert.equal(reserveTopUp(9000n, 5000n), 0n)
+})
+
+/** A signatory that holds its key: its address and a signer of raw or <Bytes>-wrapped text. */
+async function holder(type: 'sr25519' | 'ed25519', name: string) {
+	await cryptoWaitReady()
+	const seed = blake2AsU8a(name)
+	const pair = type === 'sr25519' ? sr25519PairFromSeed(seed) : ed25519PairFromSeed(seed)
+	const sign = (m: Uint8Array) => (type === 'sr25519' ? sr25519Sign(m, pair) : ed25519Sign(m, pair))
+	return {
+		address: u8aToHex(pair.publicKey),
+		ss58: encodeAddress(pair.publicKey, 137),
+		sign: (text: string, wrap = true) => u8aToHex(sign(wrap ? u8aWrapBytes(stringToU8a(text)) : stringToU8a(text))),
+	}
+}
+
+test('G3-D-07 (RCD-10 a): every signatory must prove it holds its key by signing the proof text', async () => {
+	const [a, b, c] = [await holder('sr25519', '//G3a'), await holder('ed25519', '//G3b'), await holder('sr25519', '//G3c')]
+	const multi = u8aToHex(createKeyMulti([a.address, b.address, c.address], 2))
+	const text = signatoryProofMessage(multi)
+	assert.match(text, new RegExp(multi))
+	// Wrapped in <Bytes> (polkadot.js extension, apps "Sign and verify") or raw (subkey): both pass.
+	assert.equal(signatoryProofProblem(multi, [a.address, b.ss58, c.address], [a.sign(text), b.sign(text, false), c.sign(text)]), undefined)
+	// A signature of another text, by another signatory, in another order, or missing: refused.
+	const other = signatoryProofMessage(`0x${'99'.repeat(32)}`)
+	assert.match(signatoryProofProblem(multi, [a.address, b.address, c.address], [a.sign(text), b.sign(other), c.sign(text)]) ?? '', /entry 2 is not/)
+	assert.match(signatoryProofProblem(multi, [a.address, b.address, c.address], [a.sign(text), a.sign(text), c.sign(text)]) ?? '', /entry 2 is not/)
+	assert.match(signatoryProofProblem(multi, [a.address, b.address, c.address], [b.sign(text), a.sign(text), c.sign(text)]) ?? '', /entry 1 is not/)
+	assert.match(signatoryProofProblem(multi, [a.address, b.address, c.address], [a.sign(text), b.sign(text)]) ?? '', /one signature per/)
+	assert.match(signatoryProofProblem(multi, [a.address, b.address, c.address], [a.sign(text), b.sign(text), 'nonsense']) ?? '', /entry 3 is not/)
+	assert.match(signatoryProofProblem(multi, [a.address, b.address, c.address], [a.sign(text), b.sign(text), '0x']) ?? '', /entry 3 is not/)
+})
+
+test('G3-D-07 (RCD-10 a, inverted): 32 bytes nobody holds pass the curve check but cannot be proved', async () => {
+	const [a, b] = [await holder('sr25519', '//G3d'), await holder('ed25519', '//G3e')]
+	const h = (s: string) => '0x' + createHash('sha256').update(s).digest('hex')
+	// The G3 residual: about half of all random 32-byte values decode as a curve point.
+	const decoding = Array.from({ length: 200 }, (_, i) => h('random-' + i)).filter((k) => !signatoryKeyProblem(k))
+	assert.ok(decoding.length > 50, `${decoding.length} of 200 random values decode as a key`)
+	for (const nobody of [`0x${'ee'.repeat(32)}`, ...decoding.slice(0, 3)]) {
+		assert.equal(signatoryKeyProblem(nobody), undefined, 'the curve check alone lets it through')
+		const multi = u8aToHex(createKeyMulti([a.address, b.address, nobody], 2))
+		const text = signatoryProofMessage(multi)
+		// The best anyone can offer for a key nobody holds is someone else's signature.
+		assert.match(signatoryProofProblem(multi, [a.address, b.address, nobody], [a.sign(text), b.sign(text), a.sign(text)]) ?? '', /entry 3 is not/)
+	}
 })
