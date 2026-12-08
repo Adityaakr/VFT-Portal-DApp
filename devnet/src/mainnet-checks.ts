@@ -114,7 +114,8 @@ export function signatoryProofMessage(finalAdmin: string): string {
  * Why `proofs` do not show that every one of `signatories` holds its key, or undefined (G3-D-07).
  * A public key alone cannot show it: about half of all 32-byte values decode as a curve point, so
  * a mistyped or invented key passes `signatoryKeyProblem`. `proofs[i]` must be the signature of
- * `signatoryProofMessage(finalAdmin)` by `signatories[i]` (sr25519, ed25519 or ecdsa; signed raw
+ * `signatoryProofMessage(finalAdmin)` by `signatories[i]` (sr25519, ed25519 or blake2 ecdsa, never
+ * an `ethereum` keccak signature (G5-D-10); signed raw
  * or wrapped in <Bytes> as the polkadot.js extension and apps "Sign and verify" do).
  * Call after `cryptoWaitReady()`.
  */
@@ -127,7 +128,11 @@ export function signatoryProofProblem(finalAdmin: string, signatories: string[],
 		const proof = proofs[i].trim()
 		let valid = false
 		try {
-			valid = /^0x[0-9a-fA-F]+$/.test(proof) && signatureVerify(message, proof, signatory.trim()).isValid
+			// Only the schemes a Vara account signs with. `ethereum` (keccak) compares just the last 20
+			// bytes of the signatory, so a key nobody can use on Vara would "prove" a crafted 32-byte
+			// account (G5-D-10).
+			const r = /^0x[0-9a-fA-F]+$/.test(proof) ? signatureVerify(message, proof, signatory.trim()) : undefined
+			valid = !!r?.isValid && ['sr25519', 'ed25519', 'ecdsa'].includes(r.crypto)
 		} catch {
 			// malformed signature or address: not a proof
 		}
