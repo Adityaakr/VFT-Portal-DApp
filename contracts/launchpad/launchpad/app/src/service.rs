@@ -964,10 +964,8 @@ impl<'a> LaunchpadService<'a> {
                 panic!("DailyLaunchLimit")
             }
             st.last_launch_by_creator.insert(creator, now);
-            if buy_value != 0 {
-                if buy_value < st.config.min_trade_vara {
-                    panic!("BelowMinTrade")
-                }
+            if buy_value != 0 && buy_value < st.config.min_trade_vara {
+                panic!("BelowMinTrade")
             }
             let free = exec::value_available()
                 .saturating_sub(value)

@@ -532,7 +532,7 @@ async fn g3_rcb02_parked_entries_and_sell_gas() {
         let mut burned = 0;
         for _ in 0..3 {
             let res = h.system().run_next_block();
-            burned += res.gas_burned.iter().map(|(_, g)| *g).sum::<u64>();
+            burned += res.gas_burned.values().sum::<u64>();
         }
         burned
     };
