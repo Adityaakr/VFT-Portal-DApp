@@ -139,6 +139,10 @@ export function loadServeConfig(env: NodeJS.ProcessEnv): ServeConfig {
       trustedBurst: int(env, "GQL_TRUSTED_RATE_LIMIT_BURST", d.trustedBurst, 1, 100_000),
       responseBytesPerMinute: int(env, "GQL_RESPONSE_BYTES_PER_MINUTE", d.responseBytesPerMinute, 1024 * 1024, 2 ** 40),
       networkResponseBytesPerMinute: int(env, "GQL_NETWORK_RESPONSE_BYTES_PER_MINUTE", d.networkResponseBytesPerMinute, 1024 * 1024, 2 ** 40),
+      serverMsPerMinute: int(env, "GQL_SERVER_MS_PER_MINUTE", d.serverMsPerMinute, 1000, 3_600_000),
+      serverMsBurst: int(env, "GQL_SERVER_MS_BURST", d.serverMsBurst, 1000, 3_600_000),
+      networkServerMsPerMinute: int(env, "GQL_NETWORK_SERVER_MS_PER_MINUTE", d.networkServerMsPerMinute, 1000, 3_600_000),
+      networkServerMsBurst: int(env, "GQL_NETWORK_SERVER_MS_BURST", d.networkServerMsBurst, 1000, 3_600_000),
       trustProxyHops: int(env, "GQL_TRUST_PROXY_HOPS", 0, 0, 5),
       maxRequestBytes: int(env, "GQL_MAX_REQUEST_BYTES", d.maxRequestBytes, 1024, 256 * 1024),
       maxResponseBytes: int(env, "GQL_MAX_RESPONSE_BYTES", d.maxResponseBytes, 64 * 1024, 64 * 1024 * 1024),
@@ -199,7 +203,7 @@ export function describeServeConfig(c: ServeConfig): string {
     `${g.maxResponseBytes} B; body within ${g.bodyTimeoutMs} ms; error details ${g.exposeErrorDetails ? "EXPOSED" : "hidden"}; ` +
     `trusted client token ${c.trustedClientToken ? "set" : "not set"}; ` +
     `public lane: ${c.lanes.public.dbPoolSize} DB connections, statements <= ${c.lanes.public.statementTimeoutMs} ms, ` +
-    `${g.responseBytesPerMinute} response bytes/min per client; ` +
+    `${g.responseBytesPerMinute} response bytes/min and ${g.serverMsPerMinute} ms of server time/min per client; ` +
     (c.lanes.trusted
       ? `trusted lane: ${g.upstreamHost}:${c.lanes.trusted.port}, ${c.lanes.trusted.dbPoolSize} DB connections, ` +
         `statements <= ${c.lanes.trusted.statementTimeoutMs} ms, ${g.trustedRequestsPerMinute}/min`
