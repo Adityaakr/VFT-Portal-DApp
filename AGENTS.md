@@ -63,13 +63,18 @@ is Classic only.
 ## How Curve Launch works (the parts worth attacking)
 
 1. **Launch** takes the launch fee plus an optional first buy, then spawns a token with
-   constructor `NewLocked`. The launchpad is its only admin, minter and burner. While locked, a
-   transfer must have the launchpad as sender or recipient. Every launch keeps the fees,
-   anti-snipe window and creator cap it was created with.
+   constructor `NewLocked`. The fee's first part, up to the existential deposit, refills the
+   operating reserve and the rest is the treasury's (so the fee is 0, exactly 1 ED or at least
+   2 ED). No launch is created while buys are paused (`BuysPaused`). The launchpad is the token's
+   only admin, minter and burner. While locked, a transfer must have the launchpad as sender or
+   recipient. Every launch keeps the fees, anti-snipe window and creator cap it was created with.
 2. **Buy / Sell** move along a constant-product curve with virtual reserves. A trade takes a
    per-launch lock; a trade whose token transfer times out is marked stuck and anyone can call
-   `Reconcile`. During the anti-snipe window one buy may take only a capped share of the curve
-   (`SnipeLimit`), and the creator's wallet may buy only up to its cap (`CreatorCap`).
+   `Reconcile`. During the anti-snipe window each wallet may buy only a capped share of the
+   curve in total, the creator's first buy included (`SnipeLimit`; `SnipeBought` reads a
+   wallet's total), and the window's clock stops while buys are paused (`LaunchInfo.snipe_until`
+   is the end as of now, `snipe_window_blocks` the signed length). The creator's wallet may buy
+   only up to its cap (`CreatorCap`).
 3. The last buy puts the launch in **Ready**. Anyone can call `Graduate`; each call runs one
    step: `WrapVara → FindOrCreatePair → ApproveToken → ApproveWvara → AddLiquidity → BurnLp →
    UnlockTransfers → RevokeMinter → RevokeBurner → RevokeAdmin → Settle → Done`.
@@ -84,7 +89,10 @@ is Classic only.
 6. A graduation that keeps failing before the deposit can be **unwound**
    `graduation_timeout_blocks` after its first failure, and any launch whose pool is not
    deposited (Ready included) `listing_deadline_blocks` after it became Ready, whatever delayed
-   it; from then on `Graduate` refuses the steps before the deposit (`ListingDeadlinePassed`).
+   it, plus `listing_extension`: the blocks a message that could not finish its step held the
+   launch while another `Graduate` was refused (`GraduationInProgress`, now an error reply), so
+   starving a launch never brings its unwind closer. From then on `Graduate` refuses the steps
+   before the deposit (`ListingDeadlinePassed`).
    The pool VARA comes back and holders redeem the escrow pro-rata, without a fee. A launch whose
    pair kept the pool (`Stuck`) waits `stuck_timeout_blocks`, or none once `Reclaim` has booked
    all of its pool; VARA reclaimed after an unwind is claimed with `ClaimReclaimed`. A Graduate
@@ -103,7 +111,10 @@ Invariants that must always hold:
 - After graduation: the pair holds exactly `pool_vara` wVARA and `pool_tokens` tokens, the LP
   sits at the dead address (or, while `lp_burn_deferred`, with the launchpad until
   `BurnDeferredLp`), the launchpad holds no wVARA, no curve tokens and no token role.
-- No admin change reaches a live launch's terms, and none applies before its eta.
+- No admin change reaches a live launch's frozen terms (fees, treasury, raise, launch fee,
+  anti-snipe terms, graduation timeout and graduation terms, the pair settle wait included), and
+  none applies before its eta. `Gas` and the rest of `Limits` (minimum trade, reserve, cooldown)
+  apply to every launch, live ones included.
 - No state is a dead end: every launch can trade, graduate, be unwound, or is finished.
 
 ## Fast checks (no node needed)
@@ -201,7 +212,8 @@ Known gaps in the local tooling, so you do not lose time on them:
 | `Factory.CreatePair` then `Pair.AddLiquidity` by a holder before graduation | Pair is created, the deposit fails, reserves stay (0, 0) |
 | `Graduate` sent by an account that is not the keeper | Works; any account can drive every step |
 | `QueueChange`, then `ApplyChange` before the eta; `CancelChange` | `ChangeNotReady`; the change is dropped (`ChangeCancelled`) and the keeper logs an ALERT when it is queued |
-| A buy above the anti-snipe cap during the window; the creator buying past its cap | `SnipeLimit` (and `QuoteBuy` answers 0); `CreatorCap` |
+| A buy above the anti-snipe cap during the window, or one wallet's buys adding up past it; the creator buying past its cap | `SnipeLimit` (and `QuoteBuy` answers 0 for a single buy above the cap); `CreatorCap` |
+| `Launch` while buys are paused, with or without a first buy | `BuysPaused` |
 | `Launch` without the launch fee attached | `LaunchFeeRequired` |
 | RivrDEX admin pauses the pair's LP token (`Vft.Pause`) before `BurnLp`, then resumes it | Graduation reaches Done with `lp_burn_deferred`; `BurnDeferredLp` then burns the LP (`LpBurned`) |
 | Stop the keeper, sell out a curve, wait past the timeout, call `Unwind` | `NotUnwindable`; `Graduate` still completes |

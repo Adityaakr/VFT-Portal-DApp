@@ -141,7 +141,7 @@ export class CurveLaunch {
     createdAtBlock!: number | undefined | null
 
     /**
-     * Derived as the program does: createdAtBlock + snipeWindowBlocks (saturating at 2^32 - 1); a buy in an earlier block may take at most snipeMaxTokens
+     * createdAtBlock + snipeWindowBlocks (saturating at 2^32 - 1): where the anti-snipe window ends if buys are never paused. The window's clock stops while buys are paused, so the program's LaunchInfo.snipe_until may be later (G3 N-4). Until then each wallet may buy at most snipeMaxTokens in total
      */
     @IntColumn_({nullable: true})
     snipeUntilBlock!: number | undefined | null

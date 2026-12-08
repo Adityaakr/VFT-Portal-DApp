@@ -83,9 +83,13 @@ deployment.
    stops unless each signature verifies against its signatory: a mistyped key nobody holds would
    otherwise turn the 2-of-3 into a 2-of-2.
 2. It also needs `TREASURY`, `RAISE_TARGET_VARA` and `LAUNCH_FEE_VARA`. The launch fee has no
-   default: it is a business choice (M-05), capped at 100 VARA by the contract.
+   default: it is a business choice (M-05), capped at 100 VARA by the contract. Its first part, up
+   to the existential deposit (1 VARA), refills the operating reserve that pays for each token's
+   creation; the rest is the treasury's. So the contract accepts 0, exactly 1 VARA (all to the
+   reserve) or at least 2 VARA, never a treasury part below 1 VARA (G3 N-4).
 3. Optional: `SNIPE_WINDOW_BLOCKS` (default 100, about 5 minutes), `SNIPE_MAX_BUY_BPS` (default
-   100, 1 % of the curve per buy during the window) and `CREATOR_MAX_BPS` (default 500, 5 % of the
+   100, 1 % of the curve per wallet in total during the window; the window's clock stops while
+   buys are paused, G3 N-4) and `CREATOR_MAX_BPS` (default 500, 5 % of the
    curve for the creator's wallet) (M-09).
 4. The constructor nominates `FINAL_ADMIN` (`New(config, admin_nominee)`), so the handover does
    not wait for the timelock. The script checks `PendingAdmin`.
@@ -103,10 +107,12 @@ needs two signatures.
 - `QueueChange(change)` returns an id and emits `ChangeQueued { id, change, eta }`. The change can
   be applied from block `eta` = now + 28,800 (24 h at 3 s blocks).
 - `ApplyChange(id)` (admin, from `eta` until `eta` + 14 days) validates the change again. Config
-  changes emit `ConfigUpdated`. Fees, raise target, treasury, launch policy, launch fee and
-  anti-snipe terms reach only launches created afterwards: every launch keeps the terms it was
-  created with. `Gas` and `Limits` (minimum trade, reserve, cooldown) apply to every launch at
-  once, live ones included; only the graduation timeout in `Limits` is frozen per launch. An
+  changes emit `ConfigUpdated`. Fees, raise target, treasury, launch policy, launch fee,
+  anti-snipe terms and graduation terms (listing deadline, stuck timeout and pair settle wait, the
+  last one frozen per launch since G3 N-6) reach only launches created afterwards: every launch
+  keeps the terms it was created with. `Gas` and `Limits` (minimum trade, reserve, cooldown) apply
+  to every launch at once, live ones included; only the graduation timeout in `Limits` is frozen
+  per launch. An
   admin change nominates the new admin, who must `AcceptAdmin`. A ready change can be applied at
   any moment of its 14-day window, so watch the whole queue, not only new entries.
 - `CancelChange(id)` (admin) drops a queued change. `AcceptAdmin` by a new admin drops everything
@@ -120,11 +126,12 @@ needs two signatures.
   - `LaunchPolicy { graduation_creator_share_bps, max_launches_per_day }`;
   - `LaunchFee(u128)`;
   - `AntiSnipe { snipe_window_blocks, snipe_max_buy_bps, creator_max_bps }`;
+  - `Graduation { listing_deadline_blocks, stuck_timeout_blocks, pair_settle_blocks }`;
   - `Admin(actor_id)`.
 - Caps every change must respect:
   - trade fee at most 3 % (300 bps), graduation fee at most 25 % of the raise (M-06);
-  - launch fee at most 100 VARA;
-  - anti-snipe window at most 1,200 blocks, per-buy cap 0.1 % to 100 %;
+  - launch fee at most 100 VARA, and 0, 1 VARA or at least 2 VARA (G3 N-4);
+  - anti-snipe window at most 1,200 blocks, per-wallet cap 0.1 % to 100 %;
   - graduation timeout 600 to 86,400 blocks, 30 minutes to 3 days (P5-13);
   - gas budgets above the measured floors.
 - **Not timelocked**:
@@ -140,7 +147,8 @@ attacker can cancel or re-queue at will. What the 24 hours buy is time for users
 
 1. **Within the hour:** announce on every channel the site and the team use, with the decoded
    change, its id and its `eta` block. Say what it does to live launches: `Gas` and `Limits`
-   reach them; fee, raise, treasury, launch-fee and anti-snipe changes reach only new launches;
+   reach them; fee, raise, treasury, launch-fee, anti-snipe and graduation-term changes reach
+   only new launches;
    an `Admin` change hands over the launchpad (pausing buys, queueing anything).
 2. **Ask users to act before `eta`:** do not launch; sellers and holders decide whether to exit
    while the current terms hold. Graduation, unwinds, sells and claims keep working; the admin
@@ -220,6 +228,7 @@ in `GET /health`. Ship its logs to an alerting channel and page on every `ALERT`
 | A launch is `Stuck` (the RivrDEX pair kept the pool without issuing LP) | keeper `ALERT … Ask RivrDEX to return it`; the token page's banner | Follow "Stuck launches" below. Do not unwind it. |
 | A pair error at `AddLiquidity` (the pair is busy with someone else's operation, RCA-01) | keeper `ALERT` on the first error of a launch and hourly while it lasts (keeper change of the re-check fix plan, stream S4) | The launch retries; nothing is lost. Check whether a third party keeps the pair busy; if it lasts, tell RivrDEX (`docs/rivrdex-asks.md`, message 2) and note the listing deadline (OD-3). |
 | A launch held for the day (`ALERT the keeper's budget for … today is spent`, `/health` "held for the day") | keeper `ALERT`, `/health.keeper.problems` | Follow "A launch held or obstructed by a third party" below. |
+| A launch unwound with part of its pool written off (`ALERT … was unwound with … written off`, once, G3-D-09) | keeper `ALERT` | "Stuck launches" below, step 5: ask RivrDEX to return it, then `Reclaim`. |
 | A launch over its budget while the pair refuses its deposit (`ALERT … Not holding it`) | keeper `ALERT` hourly, `/health.keeper.problems` | Same runbook. The keeper keeps sending; nothing to stop. |
 | `ALERT PAGE: … reached its listing deadline while its graduation was being obstructed` | keeper `ALERT`, `/health.keeper.problems` "unwind withheld" | Same runbook, step 4: someone may be forcing an unwind. Act within the day. |
 
@@ -238,6 +247,11 @@ issued no LP. Holders cannot trade; the pool comes back only if RivrDEX's admin 
 3. Tell holders on the token page's channel what happened and that the team has asked RivrDEX.
 4. **If RivrDEX returns the pool before the timeout**, call `Reclaim(token)` (anyone can; stream
    S2) to book it back to the launch, then `Graduate` or `Unwind` as the launch's state allows.
+   `Reclaim` books at most what the launch's own pair has dropped by since the write-off, and
+   never more than the launchpad's wVARA above its books (G3 N-3). With two `Stuck` launches,
+   ask RivrDEX which pool it returned and reclaim that launch first: if RivrDEX's admin sent one
+   launch's wVARA elsewhere and returned the other's, the contract cannot tell them apart, and a
+   `Reclaim` of the first would book the second's pool (G3 N-3 case (b), disclosed in the terms).
 5. **If the timeout passes without an answer**, the owners decide whether to unwind (anyone can
    from then on). If the pool comes back after the unwind, `Reclaim(token)` books it to the
    launch and every holder, including those who already redeemed, claims a pro-rata share
@@ -247,9 +261,17 @@ issued no LP. Holders cannot trade; the pool comes back only if RivrDEX's admin 
 graduation one step per message. Someone can get in its way in two ways: by holding the launch
 with their own message every block (the keeper's `Graduate` panics `GraduationInProgress`), or by
 keeping the RivrDEX pair busy with a dust operation so the pair refuses the deposit
-(`GraduationRetry` at `AddLiquidity`). Neither loses VARA; both delay the listing, and a delay that
-lasts until the listing deadline (`listing_deadline_blocks` after `Ready`, 7 days by default)
-ends in an unwind.
+(`GraduationRetry` at `AddLiquidity`). Neither loses VARA; both delay the listing. Holding the
+launch never brings the unwind closer: every block in which a message that could not finish its
+step held the launch while another `Graduate` was refused moves the listing deadline one block
+later (`listing_extension`, G3 N-5), so it only costs the griefer gas for as long as they keep it
+up (about 0.64 VARA a block in the G3 review's node run). The residual: while someone pays that,
+the launch neither lists nor reaches its listing deadline, so holders wait (a launch whose own
+step failed can still be unwound after its graduation timeout). Whether the refused `Graduate`
+carried enough gas is not checked: a gas check the gas estimator can pass is not possible in the
+contract. Keeping the pair busy does not move the deadline: a
+pair obstruction that lasts until the listing deadline (`listing_deadline_blocks` after `Ready`,
+7 days by default, plus `listing_extension`) ends in an unwind.
 
 What the keeper does on its own:
 - Its tip doubles per lost race up to 5 % of the launch's daily share (`KEEPER_TIP_SHARE_BPS`),
@@ -265,7 +287,8 @@ What the keeper does on its own:
   memory of obstructions is in process: a keeper restart forgets it.
 
 What to do:
-1. Read the launch (`LaunchInfo`): its state and step, `ready_at`, `listing_deadline_blocks`.
+1. Read the launch (`LaunchInfo`): its state and step, `ready_at`, `listing_deadline_blocks`,
+   `listing_extension` (the deadline is their sum).
    Find who sends the competing messages or the pair's dust operations (the explorer, by block).
 2. If it is the pair: tell RivrDEX with the pair id and blocks (`docs/rivrdex-asks.md`,
    message 2). Each refused deposit costs the griefer about 4 VARA, and the keeper keeps trying.

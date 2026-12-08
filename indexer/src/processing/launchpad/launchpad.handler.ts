@@ -81,7 +81,9 @@ export const bpsOf = (supply: bigint, bps: number) => (supply * BigInt(bps)) / 1
 /**
  * The launch terms of Launched (M-05, M-09) and the caps the program derives from them at the
  * same block (service.rs, launch): snipe_until = created_at + snipe_window_blocks (saturating),
- * snipe_max_tokens and creator_max_tokens = bps_of(curve_supply, bps). Launched is emitted in the
+ * the window's end if buys are never paused (its clock stops while they are, so the program's
+ * `LaunchInfo` may give a later end, G3 N-4), snipe_max_tokens (each wallet's total in the
+ * window) and creator_max_tokens = bps_of(curve_supply, bps). Launched is emitted in the
  * execution that reads created_at, so its block is created_at. Terms an event lacks stay null.
  */
 export function launchTerms(event: LaunchedEvent, block: number) {
