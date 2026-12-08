@@ -6,13 +6,19 @@ import {
 } from '@gear-js/react-hooks'
 import { CONTRACT_ADDRESS } from '../consts'
 import { useCallback } from 'react'
-import { SailsProgram, Init } from './meme-factory'
+import { SailsProgram, Init, type SpawnResolution } from './meme-factory'
 import { ActorId, TransactionBuilder } from 'sails-js'
 import { useAuth } from '../hooks/use-auth'
 import { WouldFailError } from './use-launchpad'
 import { ContractError, rawErrorText } from '../curve/errors'
 import { INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT, REPLY_TIMEOUT_MS, replyTimeoutText, withTimeout } from '../timeout'
-import { createdTokenId, explainClassicError } from './classic-tx'
+import { ClassicSpawnPendingError, createdTokenId, explainClassicError, spawnPendingFor } from './classic-tx'
+import { formatVara } from '../curve'
+
+/** How long to look for the factory's `SpawnPending` after a zero reply: it is emitted by the same message. */
+const SPAWN_PENDING_WAIT_MS = 6_000
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 export enum MessageTypes {
 	CREATE_FUNGIBLE_PROGRAM = 'createFungibleProgram',
@@ -21,7 +27,8 @@ export enum MessageTypes {
 const executeTransaction = async (
 	transaction: TransactionBuilder<ActorId>,
 	account: Account,
-	alert: AlertContainerFactory
+	alert: AlertContainerFactory,
+	program: SailsProgram
 ) => {
 	transaction.withAccount(account.address, { signer: account.signer })
 	transaction.withValue(BigInt(1e12))
@@ -31,13 +38,38 @@ const executeTransaction = async (
 		throw new WouldFailError(explainClassicError(rawErrorText(e)).slice(0, 200))
 	}
 
-	const { response, blockHash } = await withTimeout(transaction.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
-	const reply = await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash)).catch((e: unknown) => {
-		// A refusal in the reply (a name taken meanwhile): the factory panicked, so the VARA came back.
-		throw e instanceof Error && e.name === 'TimeoutError' ? e : new ContractError(explainClassicError(rawErrorText(e)))
-	})
-	// A zero-address reply is a failed spawn whose VARA came back with the reply, not a token.
-	const result = createdTokenId(reply)
+	// The new factory answers a creation whose token did not reply in time with the zero address,
+	// like a failed one, and tells them apart only by `SpawnPending` (RCC-07, G3-FE-05): listen
+	// for it from before the send. The live factory has no such event; nothing is then seen.
+	const pendingEvents: { creator: string; program: string; value: number | string | bigint }[] = []
+	const unsubscribe = await program.memeFactory
+		.subscribeToSpawnPendingEvent((e) => {
+			pendingEvents.push(e)
+		})
+		.catch(() => undefined)
+	let result: ActorId
+	try {
+		const { response, blockHash } = await withTimeout(transaction.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
+		const reply = await withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash)).catch((e: unknown) => {
+			// A refusal in the reply (a name taken meanwhile): the factory panicked, so the VARA came back.
+			throw e instanceof Error && e.name === 'TimeoutError' ? e : new ContractError(explainClassicError(rawErrorText(e)))
+		})
+		try {
+			// A zero-address reply is a failed spawn whose VARA came back with the reply, not a token,
+			// unless the factory announced the creation as pending.
+			result = createdTokenId(reply)
+		} catch (notCreated) {
+			for (let waited = 0; waited <= SPAWN_PENDING_WAIT_MS; waited += 500) {
+				const pending = spawnPendingFor(pendingEvents, account.decodedAddress)
+				if (pending)
+					throw new ClassicSpawnPendingError(pending.program as `0x${string}`, BigInt(pending.value), (v) => formatVara(v))
+				await sleep(500)
+			}
+			throw notCreated
+		}
+	} finally {
+		unsubscribe?.()
+	}
 
 	alert.success('Successfully')
 
@@ -64,7 +96,8 @@ export const useMessages = () => {
 				const resultTransaction = await executeTransaction(
 					transactionBuilder,
 					account,
-					alert
+					alert,
+					program
 				)
 				return resultTransaction
 			}
@@ -83,4 +116,40 @@ export const useMessages = () => {
 	)
 
 	return sendMessage
+}
+
+/** Readable text for a `ResolveSpawn` refusal (new Classic factory). */
+const resolveSpawnError = (e: unknown) => {
+	const text = rawErrorText(e)
+	if (/NotPending/.test(text)) return 'This creation is no longer pending: it was already settled. Check your tokens.'
+	if (/SpawnInFlight/.test(text)) return 'This creation is still waiting for the token program and will settle by itself. Try again in a few minutes.'
+	return explainClassicError(text)
+}
+
+/**
+ * Sends `ResolveSpawn(program)` to the Classic factory (G3-FE-05): lists a token that was
+ * created, or frees the name and refunds one that was not. Anyone may call it.
+ */
+export const useResolveSpawn = () => {
+	const { api } = useApi()
+	const { walletAccount: account } = useAuth()
+	return useCallback(
+		async (program: `0x${string}`): Promise<SpawnResolution> => {
+			if (!account) throw new Error('Connect a wallet first')
+			if (!api) throw new Error('Api is not ready')
+			const factory = new SailsProgram(api, CONTRACT_ADDRESS.ADDRESS)
+			const tx = factory.memeFactory.resolveSpawn(program)
+			tx.withAccount(account.address, { signer: account.signer })
+			try {
+				await tx.calculateGas(false, 10)
+			} catch (e) {
+				throw new WouldFailError(resolveSpawnError(e).slice(0, 200))
+			}
+			const { response, blockHash } = await withTimeout(tx.signAndSend(), INCLUSION_TIMEOUT_MS, INCLUSION_TIMEOUT_TEXT)
+			return withTimeout(response(), REPLY_TIMEOUT_MS, replyTimeoutText(blockHash)).catch((e: unknown) => {
+				throw e instanceof Error && e.name === 'TimeoutError' ? e : new ContractError(resolveSpawnError(e))
+			})
+		},
+		[api, account]
+	)
 }

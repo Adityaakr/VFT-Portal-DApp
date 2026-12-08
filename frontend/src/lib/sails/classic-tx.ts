@@ -61,6 +61,58 @@ export function createdTokenId<T>(reply: T): T {
 	return reply
 }
 
+/**
+ * The new Classic factory answered with the zero address but announced `SpawnPending` for this
+ * creator (RCC-07, G3-FE-05): the token program did not answer within the factory's wait. Nothing
+ * was sent back yet; the name stays taken and the VARA attached is held until anyone calls
+ * `ResolveSpawn(program)`, which lists the token or frees the name and refunds. Retrying the
+ * same name meanwhile is refused (`NameTaken`), so the page offers the settlement instead.
+ */
+export const classicSpawnPendingText = (value: string) =>
+	`Your token’s creation is still pending: the token program did not answer within the factory’s wait. Nothing is lost: the factory holds your ${value} VARA and keeps the name reserved for this creation. Once the token program has answered, anyone can settle it: the token is then listed (and the VARA above the existential deposit sent back), or, if it was not created, the name is freed and all ${value} VARA is refunded. Do not create it again under the same name meanwhile: that is refused.`
+
+export class ClassicSpawnPendingError extends ContractError {
+	constructor(
+		public readonly program: `0x${string}`,
+		public readonly value: bigint,
+		formatVara: (v: bigint) => string
+	) {
+		super(classicSpawnPendingText(formatVara(value)))
+	}
+}
+
+type SpawnPendingEvent = { creator: string; program: string; value: number | string | bigint }
+
+/** This creator's `SpawnPending`, if the factory announced one (newest first wins). */
+export function spawnPendingFor(events: readonly SpawnPendingEvent[], creator: string): SpawnPendingEvent | undefined {
+	const me = creator.toLowerCase()
+	return [...events].reverse().find((e) => String(e.creator).toLowerCase() === me)
+}
+
+/** `ResolveSpawn`'s answer in words; `listed` true when the token now exists. */
+export function spawnResolutionText(
+	res: unknown,
+	formatVara: (v: bigint) => string
+): { listed: boolean; settled: boolean; text: string } {
+	const [variant, value] = Object.entries((res ?? {}) as Record<string, unknown>)[0] ?? ['', null]
+	switch (variant.toLowerCase()) {
+		case 'listed':
+			return { listed: true, settled: true, text: 'Your token was created and is now listed. The VARA above the existential deposit was sent back.' }
+		case 'refunded':
+			return {
+				listed: false,
+				settled: true,
+				text: `Your token was not created. The name is free again and ${formatVara(BigInt(value as string | number | bigint))} VARA was refunded to you.`,
+			}
+		default:
+			return {
+				listed: false,
+				settled: false,
+				text: 'The token program has not answered yet, so nothing changed. Try again in a few minutes.',
+			}
+	}
+}
+
 /** The new Classic factory's name refusals (P3-11), in Classic words: the shared texts speak of curve tokens. */
 export const CLASSIC_ERRORS: Record<string, string> = {
 	NameTaken:
