@@ -335,13 +335,32 @@ describe('DailyCaps network shares and returning-client reserve (re-check 2026-1
     expect(d.usage(DAY).count).toBe(100);
   });
 
-  it('a returning client is not held to its network share, but its uploads count toward it', () => {
+  it('a returning client has a network share of its own, apart from the fresh one (G3 review, RCE-06)', () => {
     const d = caps(10_000, 10 ** 9, { softCount: 1000, softBytes: 10 ** 9 });
     for (let n = 0; n < 20; n++)
       expect(d.tryReserve(`2001:db8:1:${n}::/64`, 1, DAY)).toBe('ok');
     expect(d.tryReserve('2001:db8:1:99::/64', 1, DAY)).toBe('client');
+    // the fresh share is used up; a returning client of that site still uploads
     expect(d.tryReserve('2001:db8:1:99::/64', 1, DAY, 'cookie')).toBe('ok');
     expect(d.tryReserve('2001:db8:1:98::/64', 1, DAY)).toBe('client');
+  });
+
+  it('farmed returning cookies of one /48 stop at its returning share, far below the ceiling (G3 review, RCE-06)', () => {
+    // G3: one /48 with 100 farmed cookies reached the day's ceiling; honest users then got 503.
+    const d = caps(10_000, 10 ** 9, { softCount: 1000, softBytes: 10 ** 9 });
+    let ok = 0;
+    for (let c = 0; c < 100; c++)
+      for (let i = 0; i < 5; i++)
+        if (d.tryReserve(`2001:db8:2:${c}::/64`, 1, DAY, `farm-${c}`) === 'ok')
+          ok++;
+    expect(ok).toBe(20);
+    expect(d.check('203.0.113.1', DAY)).toBe('ok');
+    // a refund gives the returning share its upload back
+    d.refund('2001:db8:2:0::/64', 1, DAY, DAY, 'farm-0');
+    expect(d.tryReserve('2001:db8:2:fff::/64', 1, DAY, 'farm-x')).toBe('ok');
+    expect(d.tryReserve('2001:db8:2:ffe::/64', 1, DAY, 'farm-y')).toBe(
+      'client',
+    );
   });
 });
 

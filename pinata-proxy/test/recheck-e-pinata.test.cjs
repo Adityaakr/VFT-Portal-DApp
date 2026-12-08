@@ -28,7 +28,10 @@ test('RCE-06a inverted: one IPv6 /48 gets a fiftieth of the shared budget; an ho
     await pool(jobs, 6)
     console.log(`RECHECK RCE-06a one /48 (2001:db8:a0::/48), 50 of its /64s x 20 uploads: ${ok} accepted; refused: ${JSON.stringify(other)}`)
     assert.equal(ok, 20, 'a fiftieth of MAX_UPLOADS_PER_DAY (1 000)')
-    assert.equal(other.DAILY_CLIENT_LIMIT, 980)
+    // G3 review (RCE-09): the /48 also has 600 attempts an hour, so its last 400 requests are refused
+    // before the daily check
+    assert.equal(other.RATE_LIMITED, 1000 - 600)
+    assert.equal(other.DAILY_CLIENT_LIMIT, 600 - 20)
     assert.doesNotMatch(proxy.output(), /daily soft cap reached/)
     const honest = []
     for (let i = 0; i < 3; i++) honest.push(await upload(4710, GIF, { ip: '203.0.113.77' }))
@@ -115,7 +118,10 @@ test('RCE-09 inverted: slow bodies hold reading slots only; an honest upload get
     console.log(`RECHECK RCE-09 a body that never completes: ${stalled.status} after ${(stalled.ms / 1000).toFixed(1)} s (penalised: ${/not complete after/.test(proxy.output())})`)
     assert.ok(stalled.ms < 4000)
     assert.match(proxy.output(), /not complete after 3000 ms/)
-    console.log('RECHECK RCE-09 at the defaults (16 reading slots, 2 per bucket, 3 s + 256 KiB/s per body, 10 attempts per refused token): holding all 16 reading slots takes about 960 buckets without solved tokens, or 80 buckets solving 120 tokens an hour each; the 8 upload slots are taken only by bodies that have arrived (was: 13 buckets, no token)')
+    // The estimate this line printed (960 buckets) was wrong: bodies that failed in the upload
+    // parser cost nothing, so 169 /64s of one /48 held every slot (G3 review, RCE-09). See
+    // test/g4-rce06-09.test.cjs for what the charges and the per-/48 reading slots change.
+    console.log('RECHECK RCE-09 at the defaults (16 reading slots, 2 per bucket and 4 per IPv6 /48, 3 s + 256 KiB/s per body, 10 or 20 attempts charged to the bucket and its /48 for a body that fails, misses its deadline or has no solved token): an IPv6 site holds at most 4 reading slots, so holding all 16 takes 4 /48s or 8 IPv4 addresses at a time, each spending its attempts at 10 to 20 per body')
   } finally { await proxy.stop() }
 })
 

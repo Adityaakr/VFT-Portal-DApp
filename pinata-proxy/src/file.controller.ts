@@ -22,7 +22,7 @@ import { AnyFilesInterceptor } from '@nestjs/platform-express';
 import { Express } from 'express';
 import { Observable, throwError } from 'rxjs';
 import { catchError, finalize } from 'rxjs/operators';
-import { clientKey } from './client-key';
+import { clientKey, networkKey } from './client-key';
 import { inspectImage } from './image-check';
 import { reencodeImage, ReencodeError } from './image-reencode';
 import { OriginPolicy } from './origin';
@@ -50,6 +50,25 @@ export const MAX_BODY_BYTES = MAX_FILE_BYTES + MAX_FIELD_BYTES + 16 * 1024;
 // RCE-09): with the default 120 attempts an hour a client without solved tokens gets about ten
 // tries an hour, not 120.
 export const TURNSTILE_FAIL_PENALTY = 10;
+// Attempts charged to a client (and its IPv6 /48) whose body failed in the upload parser or the
+// image check, or that hung up before its body was complete (G3 review 2026-12-08, RCE-09): such a
+// body cost nothing before, so 100 of them in a row were followed by an accepted upload, and small
+// bodies sent just under the deadline kept every reading slot busy.
+export const FAILED_BODY_PENALTY = 10;
+
+/** Marks a refusal of the uploaded body itself (RCE-09): the upload gate charges it. */
+const BODY_FAILED = Symbol('uploadBodyFailed');
+export function bodyFailure<E extends HttpException>(e: E): E {
+  (e as unknown as Record<symbol, boolean>)[BODY_FAILED] = true;
+  return e;
+}
+export function isBodyFailure(e: unknown): boolean {
+  return Boolean(
+    e && typeof e === 'object' && (e as Record<symbol, boolean>)[BODY_FAILED],
+  );
+}
+/** Set on the request once multer has parsed the whole body (UploadProcessingInterceptor). */
+const BODY_PARSED = Symbol('uploadBodyParsed');
 
 /** Every rejection added by the limits carries a stable `code` next to Nest's usual fields. */
 export function reject(
@@ -108,10 +127,7 @@ export class UploadRateGuard implements CanActivate {
       );
     }
     const key = clientKey(req.ip);
-    if (
-      !this.limits.attempts.tryRecord(key) ||
-      !this.limits.accepted.hasRoom(key)
-    ) {
+    if (!this.limits.tryAttempt(key) || !this.limits.accepted.hasRoom(key)) {
       throw reject(
         HttpStatus.TOO_MANY_REQUESTS,
         'RATE_LIMITED',
@@ -231,8 +247,23 @@ export class UploadGateInterceptor implements NestInterceptor {
         'too many uploads from your network at the same time, try again shortly',
       );
     }
+    // An IPv6 /48 holds 65 536 client buckets: it gets a few reading slots, not 2 per bucket (RCE-09).
+    const network = networkKey(key);
+    const releaseNetwork =
+      network === undefined
+        ? () => undefined
+        : this.limits.perNetworkReadingGate.tryEnter(network);
+    if (!releaseNetwork) {
+      releaseClient();
+      throw reject(
+        HttpStatus.TOO_MANY_REQUESTS,
+        'PARALLEL_LIMIT',
+        'too many uploads from your network at the same time, try again shortly',
+      );
+    }
     const releaseGlobal = this.limits.readingGate.tryEnter();
     if (!releaseGlobal) {
+      releaseNetwork();
       releaseClient();
       throw reject(
         HttpStatus.SERVICE_UNAVAILABLE,
@@ -244,12 +275,20 @@ export class UploadGateInterceptor implements NestInterceptor {
     const release = () => {
       disarm();
       releaseGlobal();
+      releaseNetwork();
       releaseClient();
+    };
+    // One charge per request, whichever way its body fails (RCE-09).
+    let charged = false;
+    const charge = (n: number) => {
+      if (charged) return;
+      charged = true;
+      this.limits.penalize(key, n);
     };
     if (typeof req?.once === 'function' && typeof req.destroy === 'function') {
       const ms = this.limits.bodyDeadline(length);
       disarm = armBodyDeadline(req as BodyRequest, ms, () => {
-        this.limits.attempts.penalize(key, SLOW_BODY_PENALTY);
+        charge(SLOW_BODY_PENALTY);
         this.logger.warn(
           `upload body from ${key} (${length} bytes declared) not complete after ${ms} ms, dropped`,
         );
@@ -258,12 +297,31 @@ export class UploadGateInterceptor implements NestInterceptor {
       // The body has arrived: the reading slots are free for the next client.
       req.once('end', release);
     }
-    // A client that disconnects mid-body may never complete the stream below.
+    // A client that disconnects mid-body may never complete the stream below; one that hangs up
+    // before its body is complete is charged like a failed body (RCE-09).
     http
       .getResponse<{ once?: (e: string, cb: () => void) => void }>()
-      ?.once?.('close', release);
+      ?.once?.('close', () => {
+        if (!(req?.complete || req?.readableEnded)) charge(FAILED_BODY_PENALTY);
+        release();
+      });
     return next.handle().pipe(
-      catchError((error) => throwError(() => multerToHttp(error))),
+      catchError((error) => {
+        const answer = multerToHttp(error);
+        // Refused by the upload parser (before the controller ran) or by the image check.
+        const parserRefused =
+          !(req as Record<symbol, unknown>)?.[BODY_PARSED] &&
+          answer instanceof HttpException &&
+          (answer.getStatus() === HttpStatus.BAD_REQUEST ||
+            answer.getStatus() === HttpStatus.PAYLOAD_TOO_LARGE);
+        if (parserRefused || isBodyFailure(error)) {
+          charge(FAILED_BODY_PENALTY);
+          this.logger.warn(
+            `upload body from ${key} refused (${answer?.message ?? 'error'}): charged ${FAILED_BODY_PENALTY} attempts`,
+          );
+        }
+        return throwError(() => answer);
+      }),
       finalize(release),
     );
   }
@@ -280,6 +338,8 @@ export class UploadProcessingInterceptor implements NestInterceptor {
 
   intercept(ctx: ExecutionContext, next: CallHandler): Observable<any> {
     const req = ctx.switchToHttp().getRequest<{ ip?: string }>();
+    // Multer has parsed the whole body: a refusal from here on is not the parser's (RCE-09).
+    if (req) (req as Record<symbol, unknown>)[BODY_PARSED] = true;
     const key = clientKey(req?.ip);
     const releaseClient = this.limits.perClientGate.tryEnter(key);
     if (!releaseClient) {
@@ -359,7 +419,7 @@ export class FileController {
     const cookie = this.limits.returning.read(req.headers?.cookie);
     // A missing or refused token costs extra attempts (RCE-09).
     const turnstileFailed = (e: HttpException) => {
-      this.limits.attempts.penalize(key, TURNSTILE_FAIL_PENALTY);
+      this.limits.penalize(key, TURNSTILE_FAIL_PENALTY);
       return e;
     };
     // The token comes in the multipart body (frontend/src/lib/utils.ts), so it can be read only
@@ -400,18 +460,20 @@ export class FileController {
       }
     }
     if (!files?.length) {
-      throw new BadRequestException('no file');
+      throw bodyFailure(new BadRequestException('no file'));
     }
     const types: string[] = [];
     const images: Buffer[] = [];
     for (const file of files) {
       if (!file.size || !file.buffer?.length)
-        throw new BadRequestException('empty file');
+        throw bodyFailure(new BadRequestException('empty file'));
       // The whole file is checked, not only its first bytes (see image-check.ts).
       const check = inspectImage(file.buffer);
       if (check.ok === false) {
-        throw new BadRequestException(
-          `only jpeg, png, webp or gif images (${check.reason})`,
+        throw bodyFailure(
+          new BadRequestException(
+            `only jpeg, png, webp or gif images (${check.reason})`,
+          ),
         );
       }
       // What is pinned is a fresh encode of the pixels, never the uploaded bytes (RCE-10).
@@ -420,8 +482,10 @@ export class FileController {
         image = await reencodeImage(file.buffer, check.type);
       } catch (e) {
         if (e instanceof ReencodeError)
-          throw new BadRequestException(
-            `only jpeg, png, webp or gif images (${e.message})`,
+          throw bodyFailure(
+            new BadRequestException(
+              `only jpeg, png, webp or gif images (${e.message})`,
+            ),
           );
         throw e;
       }
