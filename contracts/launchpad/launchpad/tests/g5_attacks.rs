@@ -317,7 +317,7 @@ async fn g5_a1_extension_per_contest_scan() {
     println!("G5 N5: attacker gas that starves the keeper's call (gas, extension, blocks since Ready): {contests:?}");
     assert!(!contests.is_empty(), "no starved message refused the keeper's call");
     assert!(
-        contests.iter().all(|(_, ext, since)| *ext == (*since).min(CONTEST_GAP_CAP_BLOCKS).max(1) && *ext > 3),
+        contests.iter().all(|(_, ext, since)| *ext == (*since).clamp(1, CONTEST_GAP_CAP_BLOCKS) && *ext > 3),
         "one contest stops the clock for the blocks since Ready"
     );
 }
