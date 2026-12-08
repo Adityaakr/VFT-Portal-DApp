@@ -28,8 +28,11 @@ is Classic only.
   graduation resumed after 60 underfunded calls. The gtests also pass against the mainnet
   RivrDEX and wVARA binaries (`TOKENATOR_MAINNET_WASM=1`, M-14). On 2026-12-05 the branch with
   the re-check fixes merged (gate G2) passed the same run on 2.1.1, plus the indexer against the
-  node and the re-check's live attack scripts. **Not** run on a node: the browser flows. The
-  Docker images were not built.
+  node and the re-check's live attack scripts. On 2026-12-08 the G4 branch passed `deploy:local`
+  and `smoke` on 2.1.1, after a size pass: with the names merge the launchpad had grown past
+  Gear's limit on instrumented code (524,288 bytes; the upload failed with `CodeTooLarge`), which
+  gtest does not check. `launchpad/tests/code_size.rs` checks it now. **Not** run on a node: the
+  browser flows. The Docker images were not built.
 - **One external audit, of the code before its fixes.** An external audit reviewed commit
   `d00963e` on 2026-12-03. `docs/audit-2026-12-03-fixes.md` lists every finding, its fix, the
   owners' decision of 2026-12-04 where there was one, and the test for it. A re-check of the fix
@@ -125,8 +128,8 @@ Invariants that must always hold:
 # with --manifest-path, or the wasm link fails with undefined gr_* symbols.
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
-cargo test --release                    # expect 245 passed, 0 failed, 9 ignored (slow scale runs,
-                                        # the fuzz's stall map, and one open finding's repro)
+cargo test --release                    # expect 284 passed, 0 failed, 8 ignored (slow scale runs
+                                        # and the fuzz's stall map)
 # Same suite against the code that runs on Vara mainnet (RivrDEX factory and pair, wVARA).
 # Read-only fetch, no key: writes tests-wasm/mainnet_*.wasm after checking the code ids.
 pnpm -C ../../devnet install && pnpm -C ../../devnet fetch:mainnet-wasm
@@ -135,10 +138,10 @@ cargo clippy --release --all-targets    # expect no warnings
 ./scripts/wasm-hashes.sh --check        # needs binaryen 132, python3, rsync; builds in /tmp/tokenator-wasm-build;
                                         # the wasm lands in target/deploy/ and matches wasm-hashes.txt
 
-cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 130 pass
-cd ../indexer && npm ci && npm test                                      # 125 pass
-cd ../pinata-proxy && npm ci && npm run build && npm test                # 92 + 8 pass
-cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 209 pass, 1 skipped
+cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 151 pass
+cd ../indexer && npm ci && npm test                                      # 143 pass
+cd ../pinata-proxy && npm ci && npm run build && npm test                # 93 + 13 pass
+cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 249 pass, 1 skipped
 ```
 
 In `frontend`, `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
@@ -297,7 +300,8 @@ what the G4 round did about each are in the record's last section.
   on purpose when their reply deposit fails, so the queued message is discarded with them, and
   the hooks restore the launch (RCA-06), though a sell left stuck this way emits no `TradeStuck`
   until someone calls `Reconcile`; `Launch` panics with `ReplyDepositFailed` and `ReplyWaitFailed` after sending the spawn; and
-  `.expect("event")` is reachable after awaits (RCB-08). Do not add new cases.
+  the event trap (`emit_or_trap`, which panics with `event`) is reachable after awaits (RCB-08).
+  Do not add new cases.
 - Keep the launchpad address in environment variables, never in code. Never commit seeds,
   `deployed*.json`, `.env` files or wasm.
 - Do not deploy, push to `main` or `staging`, or touch production services without the owners

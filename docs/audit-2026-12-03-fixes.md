@@ -421,7 +421,7 @@ the section "G3 review of 2026-12-06 and the G4 fixes" below.
 | RCB-05 | Low | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | G2 suites (`BadConfig: min trade`) | yes: G3 2026-12-06, closed |
 | RCB-06 | Info | **Not fixed** | 7.1 | S1/S2 (contract), S6 (disclosure) | disclosure: e615c64; contract unchanged (Info) | `frontend/test/admin-timelock.test.ts` (wording) | yes: G3 2026-12-06, unchanged, disclosure |
 | RCB-07 | Info | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | `recheck_s1::recheck_b_m05_a_sub_ed_fee_cannot_be_claimed_alone` (rewritten in G4 for the fee split) | yes: G3 2026-12-06, closed |
-| RCB-08 | Info | **Not fixed** | 7.1 | S6 (`AGENTS.md`), S2 (`expect("event")` after awaits) | `AGENTS.md`: 431fadb; `expect("event")` after awaits: not changed | no | yes: G3 2026-12-06, closed (reviewer steering) |
+| RCB-08 | Info | **Not fixed** | 7.1 | S6 (`AGENTS.md`), S2 (`expect("event")` after awaits) | `AGENTS.md`: 431fadb; the event trap after awaits: not changed (G4 moved it from `expect("event")` into one function, `emit_or_trap`, for code size) | no | yes: G3 2026-12-06, closed (reviewer steering) |
 | RCB-09 | Low | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | `recheck_c_rcc11` port (G3 §2.2) | yes: G3 2026-12-06, closed |
 | RCC-01 | Low | **Not fixed** | 5.5 | S3 | yes: merged in G2 (1d7f4a1) | G3 sub-review C (`g3_names_cases.rs`) | yes: G3 2026-12-06, closed |
 | RCC-02 | Medium | **Not fixed** | 5.5 | S3 | G4 1aad08c: the re-check's stricter rules (doubled letters, one edit from 6 letters, brands across words, wrapped and staked affixes, glued filler in the key) | `names/tests/recheck_c_names.rs` (`recheck_c_impersonations_that_still_pass`, `recheck_c_copies_of_a_taken_name_that_get_their_own_key`), `names/tests/g3_names_cases.rs` (`g3_orig_cases_rcc02`, `g3_new_impersonation_names`, `g3_new_uniqueness_copies`; residual inputs asserted) | no: G3 2026-12-06, owners' call (G3 §5 item 9); G4 fix not re-reviewed |
@@ -489,16 +489,27 @@ Re-reviewed column above) and new findings of its own (below). The G4 round (202
 `fm/tokenator-g4-fixes`) wrote fixes for G3's recommendations 1 to 8, in five streams merged here:
 contract and keeper (this branch), voucher server, site, indexer and proxy, and names.
 
-**Open blocker, found by the G4 gate on 2026-12-08: the merged launchpad does not deploy.** On a
-Gear 2.1.1 dev node (the mainnet runtime) `deploy:local` fails with `CodeTooLarge`. Gear checks the
-code after its gas and stack instrumentation against the schedule's `codeLen` (524,288 bytes).
-Measured with gear-core's own instrumentation, the launchpad grew from about 495 to 498 KB
-instrumented (294,310 bytes raw) at `1d7f4a1`, to about 519 to 523 KB (308,912 raw, still
-accepted by the node) with the G4 contract fixes, to about 528 to 532 KB (313,947 raw, refused)
-with the stricter name rules. The contract suites pass in both builds because gtest does not
-enforce this limit. Until the launchpad is made smaller, the merged branch has no node run, and
-the size limit needs a test of its own. The token (about 184 KB) and the Classic factory (about
-278 KB) are well inside the limit.
+**Code size, found by the G4 gate on 2026-12-08: fix written / tested.** On a Gear 2.1.1 dev node
+(the mainnet runtime), `deploy:local` of the merged branch failed with `CodeTooLarge`. Gear checks
+the code after its gas and stack instrumentation against the schedule's `codeLen` (524,288 bytes);
+gtest does not enforce that limit, so every contract test passed. Measured with gear-core 1.10's
+instrumentation and the node's instruction weights, the launchpad was 498,374 bytes instrumented
+(294,310 raw) at `1d7f4a1`, 522,545 (308,912 raw, accepted) with the G4 contract fixes, and 532,158
+(313,947 raw, refused) with the stricter name rules. A size pass (`228535e`) with no change in
+behaviour or interface (the IDLs are unchanged) brought it to 496,365 bytes instrumented (293,213 raw), 27,923
+below the limit. RCC-02's rules stay in the launchpad and the build pipeline is unchanged. In the
+pass, `payouts`, `redemptions` and the anti-snipe totals share one value type (`Book`), and the
+two maps of messages awaiting a reply share one (`Tracked`): each B-tree value type added its own
+copy of the map code. The events whose failure traps go through one function (`emit_or_trap`).
+The maps keep the RCB-02 property: entries are created before an await and only updated after
+it. `launchpad/tests/code_size.rs` (`deployable_wasm_fits_the_node_code_limit`) instruments the
+launchpad, the token (186,211 bytes) and the Classic factory (280,324) as the node does and fails
+above 500 KiB (512,000 bytes). It fails on the merged code and passes after the pass. On a fresh
+2.1.1 dev node, `deploy:local` and `smoke` then passed (SMOKE OK, 2026-12-08). Two G3 tests
+(`g3_attacks2.rs`, the Reclaim ones) searched G3's fixed stall counts, and the mainnet RivrDEX
+build now strands the pool at another count. They try G3's counts first, then every count from
+20 to 160. In the two-launch test, a try that left its deposit in flight is settled first: wVARA
+in flight blocks every launch's `Reclaim` (C-01) and would hide the residual the test asserts.
 
 The words in the G4 column:
 
