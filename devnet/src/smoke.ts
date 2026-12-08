@@ -43,11 +43,16 @@ async function main() {
 	const token = launched.ok as HexString
 	console.log('launched', token, 'launch fee', fmtVara(fee))
 	const terms: any = await Launchpad.queries.LaunchInfo(token).call()
-	assert(BigInt(terms.launch_fee) === fee && BigInt(terms.protocol_fees) >= fee, 'launch fee booked to the treasury')
-	assert(Number(terms.snipe_until) === Number(terms.created_at) + Number(cfg.snipe_window_blocks), 'anti-snipe window frozen')
+	// G3 N-4: the fee's first part, up to the existential deposit, refills the operating reserve;
+	// only the rest is the treasury's.
+	const toTreasury = fee - (fee < api.existentialDeposit.toBigInt() ? fee : api.existentialDeposit.toBigInt())
+	assert(BigInt(terms.launch_fee) === fee && BigInt(terms.protocol_fees) >= toTreasury, 'launch fee split between the reserve and the treasury')
+	// The signed window length is frozen; its end moves only while buys are paused (G3 N-4).
+	assert(Number(terms.snipe_window_blocks) === Number(cfg.snipe_window_blocks), 'anti-snipe window frozen')
+	assert(Number(terms.snipe_until) === Number(terms.created_at) + Number(cfg.snipe_window_blocks), 'anti-snipe window ends on time (buys never paused)')
 	assert(BigInt(terms.creator_bought) > 0n && BigInt(terms.creator_bought) <= BigInt(terms.creator_max_tokens), 'creator buy within its cap')
 
-	// 1b. Inside the anti-snipe window a buy above the per-buy cap is refused (M-09).
+	// 1b. Inside the anti-snipe window a buy above the per-wallet cap is refused (M-09, G3 N-4).
 	if (Number(cfg.snipe_window_blocks) > 0) {
 		assert((await blockNumber(api)) < Number(terms.snipe_until), 'still inside the anti-snipe window')
 		const refused = await send(Launchpad.functions.Buy(token, 0n, 4_294_967_295), sniper, 1_000n * UNITS).then(
