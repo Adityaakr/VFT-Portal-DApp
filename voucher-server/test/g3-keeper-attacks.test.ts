@@ -341,13 +341,16 @@ test('G3-D-04 (fix): with more actionable launches than maxInFlight, every one i
 	}
 })
 
-test('G3 N-1: Stuck after a full Reclaim, and Aborted with a pool still written off: the keeper sends nothing for either', async () => {
+test('G3 N-1, G3-D-09: Stuck after a full Reclaim, and Aborted with a pool still written off: the keeper sends nothing for either and reports the written-off pool once', async () => {
 	const lp = new MockLaunchpad()
 	lp.add(1, { state: 'Stuck', step: 'AddLiquidity', failed_since: 900, stuck_timeout_blocks: 7 * DAY_BLOCKS, pool_written_off: '0', fail_reason: 'the pair kept the pool' })
 	lp.add(2, { state: 'Aborted', step: 'AddLiquidity', pool_written_off: (1000n * VARA).toString() })
 	const k = mainnetKeeper(lp)
 	for (let i = 0; i < 50; i++) await block(lp, k.keeper)
 	assert.equal(lp.calls.filter((c) => c.sent).length, 0)
+	// G3-D-09: the written-off pool of the Aborted launch is reported once, for a human.
+	const alerts = k.logs.filter((l) => l.includes('written off: ask RivrDEX to return it'))
+	assert.equal(alerts.length, 1, k.logs.join('\n'))
 })
 
 test('G3 N-1: ListingDeadlinePassed at the estimate is a re-read; without obstruction the next pass unwinds at the base tip', async () => {
@@ -373,6 +376,17 @@ test('G3 N-5: blocks a starved message held the lock move the listing deadline, 
 	await block(lp, k.keeper)
 	const sent = lp.calls.filter((c) => c.sent).map((c) => c.fn)
 	assert.ok(sent.length > 0 && sent.every((fn) => fn === 'Graduate'), `before the moved deadline: ${JSON.stringify(sent)}`)
+})
+
+test('G3 N-5: the typed GraduationInProgress refusal is contention: no backoff, no own failure, sent again next block', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Graduating', step: 'FindOrCreatePair', ready_at: H0, pool_vara: POOL_VARA.toString(), listing_deadline_blocks: 7 * DAY_BLOCKS })
+	lp.outcome = (_t, fn) => (fn === 'Graduate' ? { err: { graduationInProgress: null } } : { ok: null })
+	const k = mainnetKeeper(lp)
+	for (let i = 0; i < 6; i++) await block(lp, k.keeper)
+	const sent = lp.calls.filter((c) => c.sent && c.fn === 'Graduate')
+	assert.ok(sent.length >= 5, `Graduate every block while contested: ${sent.length}`)
+	assert.ok(k.logs.some((l) => l.includes('another message holds this launch')), k.logs.join('\n'))
 })
 
 test('G3 N-1: the unwind withheld at the deadline turns /health red and says why', async () => {

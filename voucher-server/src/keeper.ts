@@ -107,8 +107,14 @@ const PAIR_CHECK_STEPS = ['ApproveToken', 'ApproveWvara', 'AddLiquidity']
 export const MAINNET_PAIR_CODE_ID = '0x8c0c03e478a0d73be8bfa6396cb2ba94eb06438d48d71a8416b7b3e17384d715'
 const ZERO_ACTOR = `0x${'00'.repeat(32)}`
 
+/**
+ * Since G3 N-5 the launchpad answers a `Graduate` refused for the lock with a typed error, which
+ * sails-js decodes with a camelCase key (`{"graduationInProgress":null}`), not a panic: match
+ * either spelling.
+ */
 export function isContention(message: string): boolean {
-	return CONTENTION_PANICS.some((p) => message.includes(p))
+	const m = message.toLowerCase()
+	return CONTENTION_PANICS.some((p) => m.includes(p.toLowerCase()))
 }
 
 export function isReread(message: string): boolean {
@@ -940,7 +946,19 @@ export class Keeper {
 
 	private classify(token: HexString, info: LaunchView) {
 		if (info.busy || ACTIVE_STATES.includes(info.state)) return this.setPlace(token, 'hot')
-		if (isTerminal(info)) return this.setPlace(token, 'terminal')
+		if (isTerminal(info)) {
+			// Unwound with part of its pool still written off: only RivrDEX can return it, and then
+			// anyone books it with `Reclaim`. The keeper cannot see the return, so it tells a human
+			// once, when it finds the launch (G3-D-09); OPERATIONS.md has the Stuck runbook.
+			if (info.state === 'Aborted' && BigInt(info.pool_written_off ?? 0) > 0n) {
+				this.alert(
+					`writtenoff:${token}`,
+					`${token} was unwound with ${String(info.pool_written_off)} planck of its pool written off: ask RivrDEX to return it, then send Reclaim(${token}) so its holders can claim it`,
+					Number.MAX_SAFE_INTEGER
+				)
+			}
+			return this.setPlace(token, 'terminal')
+		}
 		// A deferred LP burn is retried hourly, so its launch is re-read in the trading rotation.
 		if (info.state !== 'Trading' && !info.lp_burn_deferred && !this.unknownStates.has(info.state)) {
 			this.unknownStates.add(info.state)
