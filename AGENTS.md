@@ -46,6 +46,8 @@ is Classic only.
   them (G4, G6) are in the record's last two sections; nobody has re-reviewed the G6 fixes yet.
   `docs/OPERATIONS.md` covers keys, the admin timelock and monitoring.
   `docs/audit/audit-2026-12.md` is an earlier internal AI-assisted review.
+- **Early mainnet beta:** what such a run would rely on, the trade-offs the owners accepted and
+  what is not met yet are in "Early mainnet beta" below. Access is not restricted by code.
 - **Never use real keys.** Local testing needs only the node's built-in dev accounts
   (`//Alice`, `//Bob`, `//Charlie`). Do not put a mainnet seed in any file or command here.
 
@@ -284,6 +286,89 @@ what the G4 round did about each are in the record's section "G3 review of 2026-
 | Whoever drives UnlockTransfers can trade first on the DEX; sandwiching is bounded by the buyer's slippage | Accepted (owners, 2026-12-04) | record §4 |
 | Approved spenders can push tokens into the launchpad while transfers are locked | Accepted; `Reconcile` reads that balance | RCC-13 |
 | With gas sponsorship on, a voucher pays any launchpad call and the operator pays the gas of what passes Turnstile | Not fixed (OD-11) | M-20, RCD-08 |
+
+## Early mainnet beta: scope, explicit trade-offs and limits
+
+What a first mainnet run of Curve Launch would rely on, as the code and the mainnet deploy script
+(`devnet/src/deploy-mainnet.ts`) stand at the G6 gate (`7efeaf0`). Each line names where it is
+enforced; "operational" means that no code enforces it. Every id is in
+`docs/audit-2026-12-03-fixes.md`.
+
+**Access: not restricted by code.** `Launch`, `Buy`, `Sell`, `Graduate`, `Unwind`, `Reclaim`,
+`Reconcile` and the claims accept any account (`launchpad/app/src/service.rs`). There is no
+allowlist, invite or access gate in the contract, the frontend or the voucher server, and anyone
+can call the program without the site. "Limited access" is therefore operational only (who is
+told). What the code bounds is how much and how fast:
+
+| Bound | Enforced by | Mainnet script |
+|---|---|---|
+| VARA one launch can raise; frozen per launch | `Config::raise_target_vara`; `validate_config`: at least `MIN_RAISE_VARA` (100 VARA), **no maximum** | `RAISE_TARGET_VARA`, required, no default |
+| New launches | `max_launches_per_day` per `DAY_BLOCKS` (`DailyLaunchLimit`); `MAX_LAUNCHES` 10,000 in total (`LaunchCapReached`) | default 200 a day |
+| One launch per creator wallet per cooldown | `launch_cooldown_blocks` (`LaunchCooldown`) | 28,800 blocks (24 h) |
+| Launch fee; frozen per launch | `launch_fee_vara` ≤ `MAX_LAUNCH_FEE_VARA` (100 VARA); a launch without it fails (`LaunchFeeRequired`) | `LAUNCH_FEE_VARA`, 1 to 100, required |
+| Per wallet in the anti-snipe window | window ≤ `MAX_SNIPE_WINDOW_BLOCKS` (1,200); each wallet's total ≤ `snipe_max_buy_bps` (`SnipeLimit`) | 100 blocks, 1 % of the curve |
+| Creator's own wallet (not its other wallets) | `creator_max_bps` (`CreatorCap`) | 5 % of the curve |
+| Fees; frozen per launch | `MAX_FEE_BPS` 3 %, graduation fee ≤ 25 % of the raise | 1 % (0.5 % to the creator); a sixth of the raise |
+| Small amounts | `min_trade_vara`; payouts below the existential deposit are parked per (account, launch) and a partial sell below it is refused (signed terms, `SMALL_AMOUNTS`) | 1 VARA |
+
+Gas sponsorship is off on a public chain unless `SPONSORSHIP=on` (`voucher-server/src/main.ts`,
+OD-11); with it on, issuing needs `TURNSTILE_SECRET` unless `ALLOW_VOUCHERS_WITHOUT_TURNSTILE=yes`.
+
+**Switches, admin, upgrades.** The admin is a 2-of-3 multisig: `deploy-mainnet.ts` refuses to
+deploy without `FINAL_ADMIN`, its three signatories and their signed proofs, nominates it in the
+constructor and waits for its `AcceptAdmin` (M-22). `SetPausedBuys` acts at once and stops buys
+and new launches; selling, graduation, unwinds and claims stay open, and no admin switch stops
+them.
+Every other change waits 28,800 blocks (`QueueChange` / `ApplyChange`), lapses 14 days later and
+never reaches a live launch's frozen terms (H-03). No admin function pays VARA out; there is no
+withdrawal path. There is no upgrade path in code: the launchpad has no upgrade or migration entry
+point, so a new version is a new program, launches on the old one stay there, and the site points
+at one program (`NEXT_PUBLIC_LAUNCHPAD_ADDRESS`).
+
+**Keeper and monitoring.** The keeper (`voucher-server`, `MODE=keeper`) has no privilege in the
+contract: anyone can send what it sends. It spends a hot key's VARA within
+`KEEPER_DAILY_BUDGET_VARA` (default 2,000) and `KEEPER_LAUNCH_BUDGET_VARA` (default 200 a launch);
+if it stops, a graduation waits for anyone's `Graduate`. It never unwinds a `Stuck` launch, and at
+the listing deadline it pages (`ALERT PAGE`) instead of unwinding a launch obstructed in the last
+24 h. Alerts, monitoring and runbooks: `docs/OPERATIONS.md` §4 and §6.
+
+**Accepted trade-offs** (owners' decisions: record §4 and "Re-check of 2026-12-04"):
+
+| Id | Accepted | Bound |
+|---|---|---|
+| OD-3 (N-5, G5-A1) | Whoever contests every `Graduate` of a launch delays its listing, and its unwind while its pool is also kept busy | That launch only, for as long as they pay for each refused `Graduate` (about 0.67 VARA a contest on the 2.1.1 node); each contest moves the deadline by the blocks since the previous one, capped at 1,200; no VARA is lost, the escrow stays booked |
+| RCA-01 (not fixed) | A RivrDEX pair kept busy until the listing deadline ends in an unwind, not a listing | Holders redeem pro-rata what the launch holds, less the trade fees paid and the 1 VARA pair fee |
+| OD-4 (b) (H-02, RCA-04, N-3 (b)) | A pair that keeps a deposit leaves the launch `Stuck`; only RivrDEX's admin can return the pool; unwindable after `stuck_timeout_blocks` (7 days) | That launch's pool, about five sixths of its raise, until returned; with two launches `Stuck`, the first booked may take the other's |
+| Decision 18, OD-1 | No withdrawal path; payouts below the existential deposit parked; rounding stays in the contract | Below one existential deposit per (account, launch) |
+| Record §4 | A day's launch quota used up by paying wallets; transfers locked before graduation; front-running at `UnlockTransfers` | New launches wait a day (costs the spammer `launch_fee × max_launches_per_day`); the buyer's slippage |
+| OD-11 (M-20, RCD-08) | With sponsorship on, a voucher pays any launchpad call | `DAILY_BUDGET_VARA` (default 700) |
+| Decision 2 (H-04) | wVARA's admin can pause it or change its roles | Monitored (`WVARA_EXPECTED_ROLES`, indexer `BridgeEvent`); a pause holds graduations and unwinds that move wVARA, not curve trading |
+| Code size | Gear's limit on instrumented code is 524,288 bytes | Launchpad 498,601 (25,687 below); `code_size.rs` fails above 512,000 |
+
+Open Lows and Infos (among them G5-A7, G5-C-04 to G5-C-13, G5-D-03, G5-D-11, G5-D-12, G5-FE-01,
+G5-FE-09, G3-C-05, G3-C-06, G3E-02, G3E-03, G3E-05, G3E-07) are in the record with their status.
+
+**Not met, or outside this repo:**
+- C-02 (owners' gate, OD-5 (i)): no launch with real funds until RivrDEX's admin is a timelocked
+  multisig. Today that key can move or take any graduated pool and any kept deposit. The record
+  lists the asks in `docs/rivrdex-asks.md` as drafts, not yet approved.
+- No independent review has read the G6 fixes. The record keeps every re-check row at Not fixed
+  until one has, RCB-02 (Critical) included.
+- Never deployed on mainnet or a public testnet. Not run: the browser flows on a node, the Docker
+  images, the G4 and G6 indexer migrations on real Postgres (stand-in database only).
+- The owners' actions in the record §4 "Left for the owners": multisig setup and handover
+  rehearsal, Turnstile, wVARA monitoring settings, the Classic factory's admin, branch
+  protection, staging, the legal review of the terms.
+
+**Evidence.** The record's id tables give each finding's fix commit, test and status: sections 1
+and 2 (external audit), "Re-check of 2026-12-04", "G3 review of 2026-12-06" and "G5 review of
+2026-12-08", which ends with the G6 gate. Tests: `contracts/launchpad/launchpad/tests/` (one file
+per round: `audit_2026_12_03.rs`, `recheck_*.rs`, `g3_attacks*.rs`, `g5_attacks.rs`),
+`voucher-server/test/`, and `frontend/test/g3-terms-vs-contract.test.ts` for the signed terms
+(`frontend/src/lib/terms.ts`, v6) against the contract. Deployable bytes:
+`contracts/launchpad/wasm-hashes.txt` (`scripts/wasm-hashes.sh --check`). Reproduce: "Fast
+checks" (both gtest builds) and "Full local run" (node deploy and smoke) above, then
+`pnpm -C devnet g5:contest 60 6` on the same node.
 
 ## Rules for changing this repo
 
