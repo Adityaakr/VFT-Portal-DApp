@@ -42,9 +42,13 @@ export const WVARA_RISK =
 /**
  * Holding up a graduation (audit H-01; owners' decision 17). A step that only ran out of gas is not
  * a failure (service.rs `graduate`), so paying gas every block delays a graduation without failing it.
+ * The listing deadline is the launch's frozen `listing_deadline_blocks` from `ready_at` (OD-3); what
+ * an unwind leaves to redeem is the escrow: the raise less the trade fees already paid out and the
+ * pair creation fee if this launch created its pair (service.rs `step_find_pair`), not the whole
+ * raise (G3-FE-07, RCF-09). A delay kept up to the deadline therefore ends in an unwind (G3 N-5).
  */
 export const GRADUATION_DELAY_RISK =
-	'Anyone can hold up a graduation by keeping it, or the RivrDEX pool it deposits into, busy, and paying gas for every block they do so. That delays this launch only: it does not fail the graduation, other launches go on, and graduation continues once they stop. If a sold-out launch has not reached the RivrDEX pool 7 days after it sold out, anyone can unwind it, and holders redeem pro-rata, without a fee, all the VARA it raised.'
+	'Anyone can hold up a graduation by keeping it, or the RivrDEX pool it deposits into, busy, and paying gas for every block they do so. That delays this launch only: it does not fail the graduation and other launches go on. If they stop, graduation continues. If they keep it up until the launch’s listing deadline (7 days after it sold out with the default settings; the launch screen and the token page show each launch’s own) and the pool has not reached RivrDEX by then, the launch can no longer list: from then on anyone can unwind it, and holders redeem pro-rata, without a fee, the VARA the launch still holds: what the curve raised, less the trade fees already paid and, if the launch had created its RivrDEX pair, RivrDEX’s pair creation fee.'
 
 /**
  * A RivrDEX pair that keeps a deposit (audit H-02; owners' decision 17): the launch becomes `Stuck`,
@@ -114,13 +118,51 @@ export const LP_BURN_DEFERRED =
  * pool the RivrDEX pair kept is written off for now, and holders redeem only what the launch
  * still holds. `escrow` and `pool_vara` are the launch's own fields.
  */
-export function stuckUnwindText(launch: { escrow: bigint | number | string; pool_vara: bigint | number | string }): string {
+export function stuckUnwindText(launch: {
+	escrow: bigint | number | string
+	pool_vara: bigint | number | string
+	/** What is still off the books after any `Reclaim` (absent in older clients: the whole pool). */
+	pool_written_off?: bigint | number | string
+}): string {
 	const left = BigInt(launch.escrow)
-	const kept = BigInt(launch.pool_vara)
+	const kept = launch.pool_written_off === undefined ? BigInt(launch.pool_vara) : BigInt(launch.pool_written_off)
+	// Booked back in full by `Reclaim`: `unwind_allowed` opens at once and nothing is written off.
+	if (launch.pool_written_off !== undefined && kept === BigInt(0))
+		return `RivrDEX’s pool VARA has been booked back to this launch in full. Unwinding writes nothing off: holders then redeem pro-rata, without a fee, the ${varaAmount(left)} VARA this launch holds.`
 	const total = left + kept
 	const share = total > BigInt(0) ? formatBps(Number((left * BigInt(10_000)) / total)) : '0 %'
 	return `Unwinding writes off the ${varaAmount(kept)} VARA the RivrDEX pool kept, for now: holders then redeem pro-rata only the ${varaAmount(left)} VARA this launch still holds, about ${share} of what reached the contract. If RivrDEX returns the kept VARA later, anyone can book it back to this launch, and every holder, including those who already redeemed, can claim a share of it.`
 }
+
+/** Blocks as an approximate duration at Vara's 3-second blocks ("7 days", "24 hours"). */
+const blocksAsTime = (blocks: number) => {
+	const hours = (blocks * 3) / 3600
+	if (hours >= 48 && Number.isInteger(hours / 24)) return `${hours / 24} days`
+	if (hours >= 1) return `${Number(hours.toFixed(1))} hours`
+	return `${Math.round((blocks * 3) / 60)} minutes`
+}
+
+/**
+ * The graduation terms a new launch freezes, for the launch screen and the token page (G3-FE-04):
+ * the graduation timeout, the listing deadline (OD-3) and the stuck timeout (OD-4), each as the
+ * contract counts it (`Launch::unwind_allowed`).
+ */
+export const graduationTermsText = (t: { graduationTimeoutBlocks: number; listingDeadlineBlocks: number; stuckTimeoutBlocks: number }) =>
+	`if a graduation step fails before the pool reaches RivrDEX, anyone can unwind ${t.graduationTimeoutBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.graduationTimeoutBlocks)}) after the first failure · if the pool has not reached RivrDEX ${t.listingDeadlineBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.listingDeadlineBlocks)}) after the curve sold out, it is no longer listed and anyone can unwind · if the RivrDEX pair keeps the pool, anyone can unwind ${t.stuckTimeoutBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.stuckTimeoutBlocks)}) after that, or at once if the pool has been booked back in full`
+
+/**
+ * `Reclaim` at the button that sends it (G3-FE-03, RCF-01): what it does and that it changes
+ * nothing when RivrDEX has not returned the pool. `pool_written_off` is the launch's own field.
+ */
+export const reclaimText = (writtenOff: bigint, aborted: boolean) =>
+	`The RivrDEX pair kept ${varaAmount(writtenOff)} VARA of this launch’s pool. If RivrDEX has sent it back to the launchpad, anyone can book it to this launch for the cost of gas: ${
+		aborted
+			? 'it is then shared pro-rata by every token sold when the launch was unwound, and each holder, including those who already redeemed, claims their share on this page.'
+			: 'it goes back into what holders redeem once the launch is unwound.'
+	} If nothing has come back yet, the call books nothing and changes nothing.`
+
+/** The claim row of a holder's share of reclaimed VARA (`ClaimReclaimed`). */
+export const RECLAIMED_SHARE_LABEL = 'Your share of the returned pool VARA'
 
 /** The banner of a stuck launch (re-check RCF-01). */
 export const STUCK_BANNER =

@@ -25,7 +25,7 @@ export const curveStatusLabel = (status: string) => CURVE_STATUS_LABEL[status as
 
 /** One line for a token page or tooltip. */
 export const CURVE_STATUS_HINT: Partial<Record<CurveStatus, string>> = {
-	POOL_STUCK: 'Graduation stuck: the RivrDEX pair kept the pool. No trading; anyone can unwind it after the graduation timeout, then holders redeem.',
-	FAILED: 'A graduation step failed. Anyone can retry it, or unwind it after the graduation timeout if no liquidity reached the pool.',
+	POOL_STUCK: 'Graduation stuck: the RivrDEX pair kept the pool. No trading; anyone can unwind it after its stuck timeout, then holders redeem.',
+	FAILED: 'A graduation step failed. Anyone can retry it, or, if no liquidity reached the pool, unwind it after the graduation timeout or once the listing deadline has passed.',
 	ABORTED: 'Graduation was unwound. Holders can redeem their tokens for their share of the VARA the curve holds.',
 }

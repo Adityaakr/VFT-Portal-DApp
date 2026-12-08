@@ -20,7 +20,7 @@ import {
 } from '@/lib/curve/market'
 import type { Launch } from '@/lib/sails/launchpad'
 import { QueuedChangesNotice } from './queued-changes'
-import { ADMIN_POWERS, ALLOWANCE_RISK, POOL_RISK, STUCK_BANNER, WVARA_RISK } from '@/lib/curve/disclosures'
+import { ADMIN_POWERS, ALLOWANCE_RISK, POOL_RISK, RECLAIMED_SHARE_LABEL, STUCK_BANNER, WVARA_RISK } from '@/lib/curve/disclosures'
 import { formatBps, launchRaiseSplit } from '@/lib/curve/terms'
 import { claimButtonText, claimable } from '@/lib/curve/claims'
 import {
@@ -30,6 +30,7 @@ import {
 	useLaunchpad,
 	usePendingPayout,
 	useRaiseTarget,
+	useReclaimedOwed,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
 import { getSafeSocialUrl, linkLabel, type SocialPlatform } from '@/lib/sanitize'
@@ -413,7 +414,17 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 			`${formatVara(split.graduationFeeVara, 0)} VARA, ${formatBps(split.graduationFeeBps)} of the raise. After RivrDEX’s pair creation fee, ${formatBps(split.graduationCreatorShareBps)} of it to the creator`,
 		],
 		['Goes into the RivrDEX pool', `${formatVara(big(launch.pool_vara), 0)} VARA, ${formatBps(split.poolBps)} of the raise`],
-		['Graduation timeout', `${Number(launch.graduation_timeout_blocks).toLocaleString('en-US')} blocks`],
+		// The graduation terms this launch froze (G3-FE-04), as `unwind_allowed` counts them.
+		['Graduation timeout', `${Number(launch.graduation_timeout_blocks).toLocaleString('en-US')} blocks after a failed step`],
+		[
+			'Listing deadline',
+			`${Number(launch.listing_deadline_blocks).toLocaleString('en-US')} blocks after the curve sells out${
+				Number(launch.ready_at) > 0 && launch.state !== 'Trading'
+					? ` (block ${(Number(launch.ready_at) + Number(launch.listing_deadline_blocks)).toLocaleString('en-US')})`
+					: ''
+			}`,
+		],
+		['Stuck timeout', `${Number(launch.stuck_timeout_blocks).toLocaleString('en-US')} blocks after the RivrDEX pair kept the pool`],
 		[
 			'Token roles',
 			launch.roles_renounced
@@ -577,7 +588,9 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 	const { walletAccount } = useAuth()
 	const me = walletAccount?.decodedAddress as HexString | undefined
 	const { data: pending } = usePendingPayout(token, me)
-	const { claimCreatorFees, claimPayout } = useLaunchpad()
+	// Reclaimed pool VARA is owed only on an unwound launch (`Launch::reclaimed`, RCA-04).
+	const { data: reclaimedOwed } = useReclaimedOwed(token, me, launch.state === 'Aborted' && big(launch.reclaimed) > ZERO)
+	const { claimCreatorFees, claimPayout, claimReclaimed } = useLaunchpad()
 	const ed = useExistentialDeposit()
 	const alert = useAlert()
 	const [busy, setBusy] = useState(false)
@@ -585,7 +598,8 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 	const creatorFees = big(launch.creator_fees)
 	const showPayout = !!me && (pending ?? ZERO) > ZERO
 	const showFees = isCreator && creatorFees > ZERO
-	if (!showPayout && !showFees) return null
+	const showReclaimed = !!me && (reclaimedOwed ?? ZERO) > ZERO
+	if (!showPayout && !showFees && !showReclaimed) return null
 
 	const claim = async (fn: (t: HexString) => Promise<bigint>, what: string) => {
 		setBusy(true)
@@ -616,6 +630,8 @@ function ClaimsCard({ token, launch }: { token: HexString; launch: Launch }) {
 		<Panel title="Claimable" className="border-[#B4FF69]/40" bodyClassName="flex flex-col gap-3 p-4 text-[12px]">
 			{showPayout && row('From small sells', pending!, () => claim(claimPayout, 'from small sells'))}
 			{showFees && row('Your creator fees', creatorFees, () => claim(claimCreatorFees, 'in creator fees'))}
+			{showReclaimed &&
+				row(RECLAIMED_SHARE_LABEL, reclaimedOwed!, () => claim(claimReclaimed, 'of the returned pool VARA'))}
 		</Panel>
 	)
 }

@@ -9,6 +9,9 @@
  * owners' decisions OD-1, OD-3, OD-4, OD-9, OD-10 and OD-12 (stuck pools, the listing deadline,
  * per-wallet buy caps, small sells, the reserve, the timelock); "open source" removed until the
  * source is published (it lives in a fork no page links to).
+ * v5 (2026-12-08, G3 review): the listing deadline and the stuck timeout are named as terms each
+ * launch freezes and shows, not as a fixed 7 days; an unwind redeems what the launch still holds,
+ * not "all the VARA it raised" (G3-FE-04, G3-FE-07, RCF-09).
  */
 import {
 	ADMIN_POWERS,
@@ -25,7 +28,7 @@ import {
 } from './curve/disclosures'
 import { formatBps } from './curve/terms'
 
-export const TERMS_VERSION = 'tokenator-curve-terms-v4'
+export const TERMS_VERSION = 'tokenator-curve-terms-v5'
 
 export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] = [
 	[
@@ -45,7 +48,7 @@ export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] =
 			`When the curve sells out, anyone can trigger graduation. The contract keeps a graduation fee out of the pool: with the default settings ${graduationFeeText(DEFAULT_SPLIT)}. It adds the rest of the VARA the curve raised (about ${formatBps(DEFAULT_SPLIT.poolBps)} of the raise) and the reserved tokens to a RivrDEX pool at the curve’s final price, sends the LP tokens to a burn address and gives up every mint, burn and admin role on the token. Each launch keeps the fee terms it was created with; its token page shows them.`,
 			POOL_RISK,
 			WVARA_RISK,
-			'If graduation keeps failing before any liquidity reaches the pool, anyone can unwind it once the launch’s graduation timeout has passed, and holders can then redeem their tokens for the VARA the curve holds. Buying stays closed after an unwind. Redemption is pro-rata per token, not per VARA paid: those who bought early redeem more than they paid per token, those who bought late less.',
+			'If graduation keeps failing before any liquidity reaches the pool, anyone can unwind it once the launch’s graduation timeout has passed since the first failure, and holders can then redeem their tokens for the VARA the launch still holds. Each launch keeps the graduation timeout, listing deadline and stuck timeout it was created with; the launch screen shows them before you sign, and the token page shows each launch’s own. Buying stays closed after an unwind. Redemption is pro-rata per token, not per VARA paid: those who bought early redeem more than they paid per token, those who bought late less.',
 			STUCK_POOL_RISK,
 			GRADUATION_DELAY_RISK,
 		],

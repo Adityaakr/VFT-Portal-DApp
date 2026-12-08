@@ -25,6 +25,8 @@ function gasText(v: Raw): string {
 	if (fields.length === 0) return 'values not shown'
 	return fields
 		.map(([k, x]) => {
+			// `reply_timeout` is a block count, not gas (G3-FE-06: it read "0 Ggas").
+			if (k === 'reply_timeout') return `reply timeout ${blocks(x)}`
 			const n = BigInt(x as Num)
 			const ggas = Number((n * BigInt(100)) / BigInt(1_000_000_000)) / 100
 			return `${k.replace(/^gas_for_/, '').replace(/_/g, ' ')} ${ggas.toLocaleString('en-US')} Ggas`
@@ -53,6 +55,10 @@ export function describeAdminChange(change: unknown): string {
 			return `Limits for every launch, live ones included: minimum trade ${vara(v.min_trade_vara)} VARA, operating reserve ${vara(v.min_free_balance, 0)} VARA, launch cooldown ${blocks(v.launch_cooldown_blocks)}; graduation timeout for new launches ${blocks(v.graduation_timeout_blocks)}`
 		case 'launchpolicy':
 			return `Launch policy: creator’s share of the graduation fee for new launches ${formatBps(Number(v.graduation_creator_share_bps))}, at most ${Number(v.max_launches_per_day).toLocaleString('en-US')} launches a day`
+		case 'graduation':
+			// Listing deadline and stuck timeout are frozen by each launch at creation; the pair
+			// settle wait is read by live launches too (G3 N-6).
+			return `Graduation terms for new launches: listing deadline ${blocks(v.listing_deadline_blocks)} after the curve sells out, stuck timeout ${blocks(v.stuck_timeout_blocks)}; wait for a RivrDEX pair to settle a deposit, for every launch, live ones included: ${blocks(v.pair_settle_blocks)}`
 		case 'launchfee':
 			return `Launch fee: ${vara(value)} VARA`
 		case 'antisnipe':
@@ -82,7 +88,7 @@ export function pendingChanges(list: readonly QueuedChangeLike[], headBlock: num
 }
 
 /** Change kinds a new launch freezes (everything but gas budgets and the admin role). */
-const NEW_LAUNCH_TERMS = ['raisetarget', 'treasury', 'fees', 'limits', 'launchpolicy', 'launchfee', 'antisnipe']
+const NEW_LAUNCH_TERMS = ['raisetarget', 'treasury', 'fees', 'limits', 'launchpolicy', 'launchfee', 'antisnipe', 'graduation']
 
 /**
  * Queued changes to the terms of new launches that can be applied right now (re-check RCF-03).

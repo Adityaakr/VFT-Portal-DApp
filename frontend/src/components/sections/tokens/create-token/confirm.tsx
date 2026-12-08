@@ -10,7 +10,8 @@ import { useAlert } from '@gear-js/react-hooks'
 import { createdTokenAtom, launchModeAtom, stepAtom } from '.'
 import { Created } from './created'
 import { cn, getGatewayUrl, parseUnits, uploadToIpfs } from '@/lib/utils'
-import { useMessages } from '@/lib/sails/use-send-message-factory'
+import { useMessages, useResolveSpawn } from '@/lib/sails/use-send-message-factory'
+import { ClassicSpawnPendingError, spawnResolutionText } from '@/lib/sails/classic-tx'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Input } from '@/components/ui/input'
 import { describeError, useLaunchpad, vouchersEnabled } from '@/lib/sails/use-launchpad'
@@ -20,7 +21,7 @@ import { quoteFirstBuy } from '@/lib/curve/math'
 import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
 import { POOL_RISK, raiseSplitText } from '@/lib/curve/disclosures'
 import { formatBps, launchPayment, raiseSplit } from '@/lib/curve/terms'
-import { launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
+import { graduationTermsText, launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
 import { approxDuration, bindingCap, buyCapError, capText, firstBuyCaps, firstBuyMaxGross } from '@/lib/curve/caps'
 import Link from 'next/link'
 import { QueuedChangesNotice } from '@/components/sections/tokens/curve/queued-changes'
@@ -55,6 +56,10 @@ export const ConfirmCreate = ({ data }: Props) => {
 	const [imageLink, setImageLink] = useState('')
 	const [firstBuy, setFirstBuy] = useState('')
 	const [acceptTerms, setAcceptTerms] = useState(false)
+	// A Classic creation the factory reported as `SpawnPending` (G3-FE-05): settled with `ResolveSpawn`.
+	const [pendingSpawn, setPendingSpawn] = useState<{ program: `0x${string}`; text: string } | undefined>()
+	const [resolving, setResolving] = useState(false)
+	const resolveSpawn = useResolveSpawn()
 	const [slippageBps, setSlippageBps] = useState(100)
 	const { walletAccount } = useAuth()
 	const sendMessage = useMessages()
@@ -157,10 +162,34 @@ export const ConfirmCreate = ({ data }: Props) => {
 				setIsCreated(true)
 			}
 		} catch (error) {
+			if (error instanceof ClassicSpawnPendingError) {
+				setPendingSpawn({ program: error.program, text: error.message })
+				return
+			}
 			console.error('Error sending message:', error)
 			alert.error(describeError(error))
 		} finally {
 			setIsPending(false)
+		}
+	}
+
+	const onResolveSpawn = async () => {
+		if (!pendingSpawn) return
+		setResolving(true)
+		try {
+			const outcome = spawnResolutionText(await resolveSpawn(pendingSpawn.program), (v) => formatVara(v))
+			if (outcome.listed) {
+				alert.success(outcome.text)
+				setPendingSpawn(undefined)
+				setIsCreated(true)
+			} else if (outcome.settled) {
+				alert.info(outcome.text)
+				setPendingSpawn(undefined)
+			} else alert.info(outcome.text)
+		} catch (error) {
+			alert.error(describeError(error))
+		} finally {
+			setResolving(false)
 		}
 	}
 
@@ -361,6 +390,10 @@ export const ConfirmCreate = ({ data }: Props) => {
 												label="Lists on RivrDEX"
 												value={curveConfig ? `when the curve sells out · ${raiseSplitText(raiseSplit(curveConfig))}` : 'Loading…'}
 											/>
+											<InfoRow
+												label="Graduation deadlines"
+												value={curveConfig ? graduationTermsText(curveConfig) : 'Loading…'}
+											/>
 											<InfoRow label="Token roles" value="held by the launchpad until graduation, then given up" />
 											{curveConfig && (
 												<InfoRow
@@ -469,6 +502,21 @@ export const ConfirmCreate = ({ data }: Props) => {
 							</div>
 						)}
 
+						{pendingSpawn && (
+							<div className="font-poppins flex flex-col gap-3 rounded-lg border-2 border-[#2E3B55] p-4 text-[12px]">
+								<p className="text-[#FDFDFD]/85">{pendingSpawn.text}</p>
+								<p className="break-all text-[#FDFDFD]/60">Token program: {pendingSpawn.program}</p>
+								<button
+									type="button"
+									className="bg-primary w-full rounded-lg py-3 text-black disabled:bg-[#D0D3D9]"
+									onClick={onResolveSpawn}
+									disabled={resolving}
+								>
+									{resolving ? 'Settling…' : 'Settle the creation'}
+								</button>
+							</div>
+						)}
+
 						<div className="mt-7 flex gap-3">
 							<button
 								className="mx-auto w-full rounded-lg bg-[#0F1B34] py-3 text-white max-sm:text-[3vw]"
@@ -480,7 +528,7 @@ export const ConfirmCreate = ({ data }: Props) => {
 							<button
 								className="bg-primary mx-auto w-full rounded-lg py-3 text-black disabled:bg-[#D0D3D9]"
 								onClick={onCreate}
-								disabled={!canConfirm}
+								disabled={!canConfirm || !!pendingSpawn}
 							>
 								{isPending ? (
 									<span className="mx-auto flex w-1/2 max-sm:w-4/5 max-sm:text-[3vw]">

@@ -47,6 +47,25 @@ export interface MemeRecord {
 	admins: Array<ActorId>
 }
 
+/**
+ * A creation whose token has not answered yet (new Classic factory, RCC-07). Hand-added with
+ * `ResolveSpawn`, `PendingSpawn` and `SpawnPending` below, from
+ * contracts/launchpad/classic-factory/app/src/lib.rs; the rest of this client is the live
+ * factory's IDL, which has none of them (G3-FE-05).
+ */
+export interface PendingSpawn {
+	creator: ActorId
+	value: number | string | bigint
+	timed_out: boolean
+	created: boolean | null
+}
+
+/** What `ResolveSpawn` found. */
+export type SpawnResolution =
+	| { listed: number | string | bigint }
+	| { refunded: number | string | bigint }
+	| { unresolved: null }
+
 export class SailsProgram {
 	public readonly registry: TypeRegistry
 	public readonly memeFactory: MemeFactory
@@ -88,6 +107,8 @@ export class SailsProgram {
 				meme_program_id: '[u8;32]',
 				admins: 'Vec<[u8;32]>',
 			},
+			PendingSpawn: { creator: '[u8;32]', value: 'u128', timed_out: 'bool', created: 'Option<bool>' },
+			SpawnResolution: { _enum: { Listed: 'u64', Refunded: 'u128', Unresolved: 'Null' } },
 		}
 
 		this.registry = new TypeRegistry()
@@ -175,6 +196,36 @@ export class MemeFactory {
 			'Init',
 			'[u8;32]',
 			this._program.programId
+		)
+	}
+
+	/** Settles a creation the factory reported as `SpawnPending` (new Classic factory, RCC-07). Anyone may call it. */
+	public resolveSpawn(program: ActorId): TransactionBuilder<SpawnResolution> {
+		if (!this._program.programId) throw new Error('Program ID is not set')
+		return new TransactionBuilder<SpawnResolution>(
+			this._program.api,
+			this._program.registry,
+			'send_message',
+			'MemeFactory',
+			'ResolveSpawn',
+			program,
+			'[u8;32]',
+			'SpawnResolution',
+			this._program.programId
+		)
+	}
+
+	/** A creation waiting for its token's answer, by the token's address (new Classic factory). */
+	public pendingSpawn(program: ActorId): QueryBuilder<PendingSpawn | null> {
+		return new QueryBuilder<PendingSpawn | null>(
+			this._program.api,
+			this._program.registry,
+			this._program.programId,
+			'MemeFactory',
+			'PendingSpawn',
+			program,
+			'[u8;32]',
+			'Option<PendingSpawn>'
 		)
 	}
 
@@ -365,6 +416,23 @@ export class MemeFactory {
 				}
 			}
 		)
+	}
+
+	/** The token did not answer in time: the name and the creator's value are held until `ResolveSpawn(program)`. */
+	public subscribeToSpawnPendingEvent(
+		callback: (data: { creator: ActorId; program: ActorId; value: number | string | bigint }) => void | Promise<void>
+	): Promise<() => void> {
+		return this._program.api.gearEvents.subscribeToGearEvent('UserMessageSent', ({ data: { message } }) => {
+			if (!message.source.eq(this._program.programId) || !message.destination.eq(ZERO_ADDRESS)) return
+			const payload = message.payload.toHex()
+			if (getServiceNamePrefix(payload) === 'MemeFactory' && getFnNamePrefix(payload) === 'SpawnPending') {
+				callback(
+					this._program.registry
+						.createType('(String, String, {"creator":"[u8;32]","program":"[u8;32]","value":"u128"})', message.payload)[2]
+						.toJSON() as unknown as { creator: ActorId; program: ActorId; value: number | string | bigint }
+				)
+			}
+		})
 	}
 
 	public subscribeToMemeRemovedEvent(

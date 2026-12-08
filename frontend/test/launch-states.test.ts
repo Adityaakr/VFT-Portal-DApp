@@ -42,10 +42,11 @@ describe('launch states the UI did not know about', () => {
 		expect(isUnwindableNow(l, 10_000)).toBe(false)
 	})
 
-	it('offers Unwind on a Stuck launch only after its timeout', () => {
-		const l = withState('Stuck', { failed_since: 100, graduation_timeout_blocks: 50 })
-		expect(isUnwindableNow(l, 149)).toBe(false)
-		expect(isUnwindableNow(l, 150)).toBe(true)
-		expect(isUnwindableNow({ ...l, busy: null, lock: true, lock_expires_at: 1000 }, 150)).toBe(false)
+	it('offers Unwind on a Stuck launch only after its stuck timeout, not the graduation timeout (G3-FE-02)', () => {
+		const l = withState('Stuck', { failed_since: 100, graduation_timeout_blocks: 50, stuck_timeout_blocks: 500, pool_written_off: BigInt(7) })
+		expect(isUnwindableNow(l, 150)).toBe(false)
+		expect(isUnwindableNow(l, 599)).toBe(false)
+		expect(isUnwindableNow(l, 600)).toBe(true)
+		expect(isUnwindableNow({ ...l, busy: null, lock: true, lock_expires_at: 1000 }, 600)).toBe(false)
 	})
 })
