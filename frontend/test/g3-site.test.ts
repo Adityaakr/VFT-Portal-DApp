@@ -110,7 +110,8 @@ describe('G3-FE-07 / RCF-09: statements no stronger than the code', () => {
 
 	it('a stuck launch is unwindable after its stuck timeout, not its graduation timeout', () => {
 		expect(src('lib/curve/indexer-status.ts')).toMatch(/anyone can unwind it after its stuck timeout/)
-		expect(src('components/sections/tokens/curve/trade-panel.tsx')).toMatch(/unwindable after the stuck timeout/)
+		expect(src('lib/curve/disclosures.ts')).toMatch(/'Graduation stuck: unwindable after the stuck timeout'/)
+		expect(src('components/sections/tokens/curve/trade-panel.tsx')).toMatch(/blocker = stuckBlockerText\(/)
 	})
 
 	it('the small-sell notice reads the chain’s existential deposit instead of a hard-coded 1 VARA', () => {
@@ -152,7 +153,7 @@ describe('G3-FE-03 / RCF-01 / RCC-12: Reclaim and ClaimReclaimed are offered', (
 	})
 
 	it('the button text says what booking does, before and after the unwind, and that it can book nothing', () => {
-		expect(reclaimText(BigInt(591) * VARA, true)).toMatch(/kept 591 VARA of this launch’s pool.*shared pro-rata by every token sold when the launch was unwound, and each holder, including those who already redeemed, claims their share on this page\. If nothing has come back yet, the call books nothing and changes nothing\.$/)
+		expect(reclaimText(BigInt(591) * VARA, true)).toMatch(/kept 591 VARA of this launch’s pool.*shared pro-rata by every token sold when the launch was unwound\. A holder claims its share on this page once it has redeemed its tokens; one that already redeemed can claim at once\. If nothing has come back yet, the call books nothing and changes nothing\.$/)
 		expect(reclaimText(BigInt(591) * VARA, false)).toMatch(/goes back into what holders redeem once the launch is unwound/)
 	})
 

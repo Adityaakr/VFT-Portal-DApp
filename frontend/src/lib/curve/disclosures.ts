@@ -160,13 +160,30 @@ export const graduationTermsText = (t: { graduationTimeoutBlocks: number; listin
 export const reclaimText = (writtenOff: bigint, aborted: boolean) =>
 	`The RivrDEX pair kept ${varaAmount(writtenOff)} VARA of this launch’s pool. If RivrDEX has sent it back to the launchpad, anyone can book it to this launch for the cost of gas: ${
 		aborted
-			? 'it is then shared pro-rata by every token sold when the launch was unwound, and each holder, including those who already redeemed, claims their share on this page.'
+			? 'it is then shared pro-rata by every token sold when the launch was unwound. A holder claims its share on this page once it has redeemed its tokens; one that already redeemed can claim at once.'
 			: 'it goes back into what holders redeem once the launch is unwound.'
 	} If nothing has come back yet, the call books nothing and changes nothing.`
+
+/** The alert after `Reclaim` booked `booked` VARA (formatted); a share follows the tokens redeemed (G5-FE-04). */
+export const reclaimBookedText = (booked: string, aborted: boolean) =>
+	aborted
+		? `Booked ${booked} VARA of returned pool to this launch. Each holder can claim its share on this page once it has redeemed its tokens.`
+		: `Booked ${booked} VARA of returned pool to this launch. Holders redeem it once the launch is unwound.`
+
+/**
+ * The trade panel's line on a Stuck launch (G5-FE-02): the contract lets it be unwound at once
+ * when no pool is written off any more, otherwise after the stuck timeout (`unwind_allowed`).
+ */
+export const stuckBlockerText = (writtenOff: bigint, allowedNow: boolean) =>
+	!allowedNow
+		? 'Graduation stuck: unwindable after the stuck timeout'
+		: writtenOff === BigInt(0)
+			? 'Graduation stuck: its pool was booked back in full, so it can be unwound now'
+			: 'Graduation stuck: its stuck timeout has passed, so it can be unwound now'
 
 /** The claim row of a holder's share of reclaimed VARA (`ClaimReclaimed`). */
 export const RECLAIMED_SHARE_LABEL = 'Your share of the returned pool VARA'
 
 /** The banner of a stuck launch (re-check RCF-01). */
 export const STUCK_BANNER =
-	'Graduation is stuck: the RivrDEX pair kept the pool VARA without creating the pool. Trading is closed. Tokenator’s keeper does not unwind a stuck launch; the team asks RivrDEX to return the VARA. Once the stuck timeout has passed, anyone can unwind it from the trade panel: read what that writes off before you do.'
+	'Graduation is stuck: the RivrDEX pair kept the pool VARA without creating the pool. Trading is closed. Tokenator’s keeper does not unwind a stuck launch; the team asks RivrDEX to return the VARA. Once the stuck timeout has passed, or at once when all of its pool has been booked back, anyone can unwind it from the trade panel: read what that writes off before you do.'
