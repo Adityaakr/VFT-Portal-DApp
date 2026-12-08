@@ -84,6 +84,28 @@ describe('the create form mirrors the launchpad launch checks (M-07, P2C-07, P2C
 	// contracts/launchpad/names/tests/g3_names_cases.rs and recheck_c_names.rs, stream G4-names: the
 	// re-check's stricter rules (RCC-02), the honest names and collisions G3 found (G3-C-01), and the
 	// remaining link and description cases (RCC-05).
+	it('refuses glued brand look-alikes and staked tickers, and keys look-alike numbers as numbers (G5-C-01..03, G6)', () => {
+		// G5-C-01: a part set apart by case or digits, and doubled letters anywhere.
+		for (const n of ['VaaraCat', 'Vaara2', 'XVaara', 'RivvrSwap', 'TeetherCash', 'KusammaInu', 'Binanse2', 'EtheriumCat']) expect(nameReserved(n)).toBe(true)
+		for (const n of ['Triple', 'Grapple', 'Rippling', 'Solanum', 'Christiana', 'Cardamom', 'McDonald', 'iPhone']) expect(nameReserved(n)).toBe(false)
+		expect(nameReserved('Etheriumx')).toBe(false) // residual: no change of case or digit
+		// G5-C-02: symbols ending with a ticker, beginning with a strong one, real prefixes.
+		for (const s of ['OSETH', 'EZETH', 'ANKRETH', 'SOLVBTC', 'PUMPBTC', 'BTCPUMP', 'BNBCHAIN', 'JUPSOL', 'BONKSOL', 'XCDOT', 'CDAI', 'WXDAI', 'TEETH']) {
+			expect(symbolReserved(s)).toBe(true)
+		}
+		for (const s of ['INF', 'XRPLEDGER', 'ETHICS', 'METHOD', 'NADA', 'DOTS']) expect(symbolReserved(s)).toBe(false)
+		expect(nameReserved('Kenneth')).toBe(false)
+		// G5-C-03: look-alike numbers and glued numbers of two digits or more.
+		for (const [a, b] of [['1984', 'I984'], ['420', '42O'], ['2008', '2OO8'], ['Area 51', 'Area 5l'], ['Route 66', 'Route66'], ['Agent 47', 'Agent47']]) {
+			expect(nameKey(a)).toBe(nameKey(b))
+		}
+		expect(symbolKey('1OOO')).toBe(symbolKey('1000'))
+		expect(nameKey('P3P3')).toBe(nameKey('Pepe'))
+		expect(nameKey('L0L')).toBe(nameKey('Lol'))
+		expect(nameKey('Pepe2')).not.toBe(nameKey('Pepe 2')) // residual: one digit may be a look-alike letter
+		expect(nameKey('Route 66')).not.toBe(nameKey('Route 88'))
+	})
+
 	it('applies the stricter reserved rules and keeps the honest names of G3-C-01 (G4)', () => {
 		for (const name of ['Vaara', 'Ether', 'Teether', 'Etherium', 'Binanse', 'B.T.C', 'Wrapped B.T.C', 'E T H', 'Bit Coins', 'Gear Technologies', 'sBTC', 'cbBTC', 'wstETH', 'jitoSOL', 'vDOT', 'DOTs', 'Btcat'])
 			expect(nameReserved(name), name).toBe(true)

@@ -49,11 +49,31 @@ export const skeleton = (s: string) => fold(s, true)
 /** Skeleton for uniqueness keys: as `skeleton`, but 5/s, rn/m and vv/w stay apart (RCC-03). */
 export const uniqueSkeleton = (s: string) => fold(s, false)
 
-/** `squeezed`: every run of one letter cut to one. */
-const squeezed = (s: string) => s.replace(/(.)\1+/gu, '$1')
-
-/** `doubled_brand`: the word is the brand with doubled letters (`Vaara`, `Teether`). */
-const doubledBrand = (word: string, brand: string) => squeezed(word) === squeezed(brand)
+/** `holds_doubled`: the word contains the brand, some letters perhaps doubled (`Vaara`, `VaaraCat`, `TeetherCash`). */
+function holdsDoubled(word: string, brand: string): boolean {
+	const runAt = (s: string, at: number, c: string) => {
+		let n = 0
+		while (at + n < s.length && s[at + n] === c) n++
+		return n
+	}
+	for (let start = 0; start < word.length; start++) {
+		let i = start
+		let j = 0
+		let held = true
+		while (j < brand.length) {
+			const run = runAt(brand, j, brand[j])
+			const have = runAt(word, i, brand[j])
+			if (have < run) {
+				held = false
+				break
+			}
+			i += have
+			j += run
+		}
+		if (held) return true
+	}
+	return false
+}
 
 /** `one_edit`: one letter added, dropped, changed (not the first), or two neighbours swapped. */
 function oneEdit(a: string, b: string): boolean {
@@ -102,6 +122,15 @@ export const STRONG_TICKER_SLACK = 3
 export const TICKER_AFFIXES = ['x', 'w', 'st', 'real', 'official', 'classic', 'wrapped', 'bridged', 'staked', 'original', 'token', 'coin'] as const
 /** Affixes of wrapped and staked tokens, glued on: in front of every ticker, behind the non-word ones. */
 export const GLUED_AFFIXES = ['s', 'r', 'a', 'b', 'e', 'h', 'l', 'm', 't', 'v', 'z', 'cb', 'wst', 'ren', 'frx', 'jito', 're'] as const
+/** Real prefixes of staked and wrapped SOL, DOT and DAI, for that ticker only (`jupSOL`, `xcDOT`, `cDAI`; G5-C-02). */
+export const WORD_TICKER_PREFIXES: readonly (readonly [string, readonly string[]])[] = [
+	['sol', ['jup', 'bonk', 'laine', 'd', 'j', 'scn', 'bb', 'bn', 'pico', 'hub', 'dao', 'fwd', 'phase']],
+	['dot', ['xc', 'n', 'q', 'c', 'lc']],
+	['dai', ['wx', 'c', 'sp', 'yv']],
+]
+/** Tickers a symbol may not end with after up to `SYMBOL_TICKER_SLACK` letters; the strong ones may not begin one (G5-C-02). */
+export const SYMBOL_SUFFIX_TICKERS = ['tkn', 'btc', 'eth', 'ksm', 'bnb', 'xrp'] as const
+export const SYMBOL_TICKER_SLACK = 5
 
 const FILLER = FILLER_WORDS.map(uniqueSkeleton)
 const FILLER_SUFFIX = FILLER_SUFFIXES.map(uniqueSkeleton)
@@ -113,6 +142,8 @@ const WORD_TICKER = WORD_TICKERS.map(skeleton)
 const STRONG = STRONG_TICKERS.map(skeleton)
 const AFFIXES = TICKER_AFFIXES.map(skeleton)
 const GLUED = GLUED_AFFIXES.map(skeleton)
+const REAL_PREFIXES = WORD_TICKER_PREFIXES.map(([t, p]) => [skeleton(t), p.map(skeleton)] as const)
+const SYMBOL_SUFFIX = SYMBOL_SUFFIX_TICKERS.map(skeleton)
 
 const words = (s: string) => s.split(/[^A-Za-z0-9]/u).filter((w) => w !== '')
 
@@ -129,8 +160,19 @@ function joinedWords(s: string): string[] {
 	return out
 }
 
-/** `key_word`: a number keeps its digits, anything else is `unique_skeleton`. */
-const keyWord = (word: string) => (/^[0-9]+$/u.test(word) ? word : uniqueSkeleton(word))
+/**
+ * `key_word`: a number keeps its digits, also written with O, o, I, i or l when it starts with a
+ * digit or has more digits than letters (`I984` = `1984`; G5-C-03); two or more digits glued to the
+ * end are a number (`Route66`); anything else is `unique_skeleton`.
+ */
+function keyWord(word: string): string {
+	const digits = word.replace(/[^0-9]/gu, '').length
+	if (digits > 0 && /^[0-9OoIil]+$/u.test(word) && (/^[0-9]/u.test(word) || 2 * digits > word.length)) {
+		return word.replace(/[Oo]/gu, '0').replace(/[Iil]/gu, '1')
+	}
+	const tail = /[0-9]*$/u.exec(word)?.[0] ?? ''
+	return tail.length >= 2 ? uniqueSkeleton(word.slice(0, word.length - tail.length)) + tail : uniqueSkeleton(word)
+}
 
 /** Uniqueness key of a name: what `name_taken` compares. */
 export function nameKey(name: string): string {
@@ -175,7 +217,8 @@ function tickerWithAffix(raw: string, folded: string, ticker: string, title: boo
 		const before = folded.slice(0, at)
 		const after = folded.slice(at + ticker.length)
 		const afterOk = after === '' || AFFIXES.includes(after) || (!wordTicker && GLUED.includes(after))
-		if ((before !== '' || after !== '') && afterOk && prefixAffixes(before) && !(exempt && at > 0)) return true
+		const realPrefix = REAL_PREFIXES.some(([t, p]) => t === ticker && p.includes(before))
+		if ((before !== '' || after !== '') && afterOk && (prefixAffixes(before) || realPrefix) && !(exempt && at > 0)) return true
 	}
 	const stem = raw.replace(/[0-9]+$/u, '')
 	return stem.length < raw.length && stem !== '' && skeleton(stem) === ticker
@@ -190,9 +233,36 @@ function capitalRunIsTicker(raw: string): boolean {
 /** `holds_strong_ticker`: a strong ticker with at most `STRONG_TICKER_SLACK` more letters. */
 const holdsStrongTicker = (folded: string) => STRONG.some((t) => folded.length <= t.length + STRONG_TICKER_SLACK && folded.includes(t))
 
-/** `word_is_brand`: contains a brand, or is one with doubled letters or (six letters on) one edit. */
+/** `word_is_brand`: contains a brand, also with doubled letters, or is one with (six letters on) one edit. */
 const wordIsBrand = (folded: string, strong: string) =>
-	BRANDS.some((brand) => folded.includes(brand) || doubledBrand(strong, brand) || (brand.length >= MIN_EDIT_BRAND && oneEdit(folded, brand)))
+	BRANDS.some((brand) => folded.includes(brand) || holdsDoubled(strong, brand) || (brand.length >= MIN_EDIT_BRAND && oneEdit(folded, brand)))
+
+/** `parts`: a word cut where its case or digits change (`VaaraCat`, `XVaara`, `Binanse2`). */
+function parts(raw: string): string[] {
+	const out: string[] = []
+	let start = 0
+	const digit = (c: string) => c >= '0' && c <= '9'
+	const lower = (c: string) => c >= 'a' && c <= 'z'
+	const upper = (c: string) => c >= 'A' && c <= 'Z'
+	for (let i = 1; i <= raw.length; i++) {
+		const cut =
+			i === raw.length ||
+			digit(raw[i - 1]) !== digit(raw[i]) ||
+			(lower(raw[i - 1]) && upper(raw[i])) ||
+			(upper(raw[i - 1]) && upper(raw[i]) && i + 1 < raw.length && lower(raw[i + 1]))
+		if (cut) {
+			out.push(raw.slice(start, i))
+			start = i
+		}
+	}
+	return out
+}
+
+/** `part_is_edited_brand`: a part of a word that has several is a brand of six letters or more with one edit (G5-C-01). */
+function partIsEditedBrand(raw: string): boolean {
+	const ps = parts(raw)
+	return ps.length > 1 && ps.some((part) => BRANDS.some((brand) => brand.length >= MIN_EDIT_BRAND && oneEdit(skeleton(part), brand)))
+}
 
 /** Whether a run of consecutive whole words spells `brand`, the last perhaps with a plural `s`. */
 function wordsSpell(ws: string[], brand: string): boolean {
@@ -221,7 +291,7 @@ export function nameReserved(name: string): boolean {
 	}
 	const isAffix = (j: number) => j >= 0 && j < folded.length && AFFIXES.includes(folded[j])
 	for (let i = 0; i < folded.length; i++) {
-		if (wordIsBrand(folded[i], foldLetters(raw[i], true)) || holdsStrongTicker(folded[i]) || capitalRunIsTicker(raw[i])) return true
+		if (wordIsBrand(folded[i], foldLetters(raw[i], true)) || partIsEditedBrand(raw[i]) || holdsStrongTicker(folded[i]) || capitalRunIsTicker(raw[i])) return true
 		for (const ticker of TICKERS) {
 			if (tickerWithAffix(raw[i], folded[i], ticker, true)) return true
 			if (folded[i] === ticker && (!WORD_TICKER.includes(ticker) || isAffix(i - 1) || isAffix(i + 1))) return true
@@ -230,10 +300,18 @@ export function nameReserved(name: string): boolean {
 	return false
 }
 
-/** `symbol_reserved`: a brand (also doubled or one edit), a ticker, a ticker with affixes or a version, a strong ticker. */
+/** `symbol_reserved`: a brand (also doubled or one edit), a ticker, a ticker with affixes or a version, a strong ticker, a ticker ending it after a few letters. */
 export function symbolReserved(symbol: string): boolean {
 	const s = skeleton(symbol)
-	return wordIsBrand(s, foldLetters(symbol, true)) || holdsStrongTicker(s) || TICKERS.some((t) => s === t || tickerWithAffix(symbol, s, t, false))
+	const beside = (t: string) => s.length > t.length && s.length <= t.length + SYMBOL_TICKER_SLACK
+	return (
+		wordIsBrand(s, foldLetters(symbol, true)) ||
+		partIsEditedBrand(symbol) ||
+		holdsStrongTicker(s) ||
+		SYMBOL_SUFFIX.some((t) => beside(t) && s.endsWith(t)) ||
+		STRONG.some((t) => beside(t) && s.startsWith(t)) ||
+		TICKERS.some((t) => s === t || tickerWithAffix(symbol, s, t, false))
+	)
 }
 
 /** 1-64 Latin letters, digits, spaces and `. , ' & ! ? -`, starting with a letter or digit. */
