@@ -116,8 +116,9 @@ service MemeFactory {
   /// bounds is refused here.
   QueueChange : (change: FactoryChange) -> u64;
   /// Admin: delists a token at once (owners' decision OD-6) and announces it with
-  /// `MemeRemoved`. The token program is untouched, and its name and symbol stay taken because
-  /// the token still exists (it has no `Kill`).
+  /// `MemeRemoved`. The token program is untouched. Its name and symbol are free again (RCC-08):
+  /// delisting is how a name held for squatting goes back to everyone, and a token the factory
+  /// no longer lists is not shown as the name's holder.
   RemoveMeme : (meme_id: u64) -> null;
   /// Settles a creation whose token did not answer in time (`SpawnPending`), from the
   /// creation's own reply, which `handle_reply` records whenever it comes (Gear answers every

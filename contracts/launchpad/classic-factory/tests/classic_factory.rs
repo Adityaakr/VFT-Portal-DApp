@@ -588,14 +588,16 @@ fn admin_functions_keep_their_events_and_refuse_everyone_else() {
     assert!(env.query::<Vec<classic_factory_app::QueuedChange>>("QueuedChanges", ()).is_empty());
     env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(GAS_FOR_PROGRAM), 0).assert_err("Unauthorized");
 
-    // Removing a token only drops the record, at once and with an event; its name stays taken
-    // because the token exists.
+    // Removing a token drops the record, at once and with an event, and frees its name and
+    // symbol (G4, RCC-08: was, the name stayed taken for good); the token program is untouched.
+    assert!(env.query::<bool>("NameTaken", "Pepe".to_string()));
     let out = env.factory(OTHER, "RemoveMeme", 1u64, 0);
     assert_eq!(out.events, vec![Ev::MemeRemoved { removed_by: actor(OTHER), meme_id: 1 }]);
     assert!(env.query::<Vec<(u64, ActorId)>>("IdToAddress", ()).is_empty());
     assert!(env.query::<Vec<(ActorId, Vec<(u64, OldMemeRecord)>)>>("MemeCoins", ()).is_empty());
     assert_eq!(env.query::<Option<u64>>("MemeIdOf", token), None);
-    assert!(env.query::<bool>("NameTaken", "Pepe".to_string()));
+    assert!(!env.query::<bool>("NameTaken", "Pepe".to_string()));
+    assert!(!env.query::<bool>("NameTaken", "P3P3".to_string()));
     env.factory(OTHER, "RemoveMeme", 1u64, 0).assert_err("MemeNotFound");
     assert_eq!(env.token_query::<String>(token, "Name", ()), "Pepe");
 }
