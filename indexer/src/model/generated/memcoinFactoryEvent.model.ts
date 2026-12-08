@@ -15,7 +15,7 @@ export class MemcoinFactoryEvent {
     type!: string
 
     /**
-     * The decoded event as JSON, at most 16 KiB (about 32 KiB once escaped in a response)
+     * The decoded event as JSON, at most 16 Ki UTF-16 code units (at most 48 KiB once encoded in a response)
      */
     @StringColumn_({nullable: false})
     raw!: string
