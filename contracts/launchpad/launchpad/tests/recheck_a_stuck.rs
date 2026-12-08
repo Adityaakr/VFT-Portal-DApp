@@ -277,11 +277,16 @@ async fn rcs_s3_a_returned_pool_goes_to_its_own_launch() {
     assert!(done, "could not get two launches Stuck at once");
 }
 
-/// A donation of the pool's size is not a return: while the launch's own pair still holds its
-/// pool, `Reclaim` books nothing, so nobody can turn a gift (or another launch's wVARA) into a
-/// claim on this launch, and nobody can make the evidence say the pool is back.
+/// A donation of the pool's size while the launch's own pair still holds its pool. Until G5-A2
+/// `Reclaim` booked only wVARA that left the pair, so a gift was never booked, nor was a pool
+/// that came back by another route, nor one returned while a third party's wVARA stayed in the
+/// pair (G5-A2: stranded for good). Now it also books the launchpad's wVARA above its books and
+/// above every other launch's written-off pool: with no other pool written off, that can be no
+/// other launch's, so it reaches this launch's holders (a gift at worst, at the giver's cost).
+/// With another pool written off it is not booked (`g5_attacks::g5_a2_*`). Once booked, the
+/// pool the pair still holds is owed to nobody: returned later, it is not booked twice.
 #[tokio::test]
-async fn rcs_a_donation_is_not_taken_for_the_returned_pool() {
+async fn rcs_a_donation_is_booked_only_above_other_written_off_pools() {
     let mut found = None;
     for msgs in (60..=110).step_by(2) {
         if let Some(s) = stranded(msgs).await {
@@ -292,13 +297,20 @@ async fn rcs_a_donation_is_not_taken_for_the_returned_pool() {
     let (h, x, _, _) = found.expect("a stall position strands the pool in the pair");
     let system = h.system();
     park(&h, x).await;
-    let pool = h.info(x).await.pool_vara;
+    let before = h.info(x).await;
+    let pool = before.pool_vara;
     call_raw(system, h.wvara, BUYER2, encode_call("VftNativeExchange", "Mint", ()), pool);
     call_raw(system, h.wvara, BUYER2, encode_call("Vft", "Transfer", (h.launchpad_id, U256::from(pool))), 0);
     let r = reclaim(&h, x).await;
-    assert!(r.as_ref().is_err_and(|e| e.contains("NotReclaimable")), "{r:?}");
+    assert_eq!(r, Ok(pool), "no other pool is written off: the surplus is booked to this launch");
     let info = h.info(x).await;
-    assert_eq!((info.state, info.pool_written_off, info.reclaimed), (LaunchState::Stuck, pool, 0));
+    assert_eq!((info.state, info.pool_written_off, info.escrow), (LaunchState::Stuck, 0, before.escrow + pool));
+    assert!(h.program_balance() >= h.liabilities().await);
+    // RivrDEX returns the pool the pair kept: nothing is owed any more, nothing is booked twice.
+    h.rivrdex_refund_pool(before.pair, pool);
+    let again = reclaim(&h, x).await;
+    assert!(again.as_ref().is_err_and(|e| e.contains("NotReclaimable")), "{again:?}");
+    assert_eq!(h.info(x).await.escrow, before.escrow + pool);
     assert!(h.program_balance() >= h.liabilities().await);
 }
 

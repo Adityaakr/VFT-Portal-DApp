@@ -349,16 +349,20 @@ pub struct Launch {
     /// Frozen `GraduationTerms::pair_settle_blocks`: the settle wait of a deposit whose outcome
     /// was not clean, like the other graduation terms out of an admin change's reach (G3 N-6).
     pub pair_settle_blocks: u32,
-    /// Blocks added to the listing deadline: the blocks (at least one each time) a message that
-    /// could not finish its step (too little gas to send or wait for its calls, a lost lock, a
-    /// trap) held the lock while another `Graduate` was refused for it. Whoever starves a
-    /// graduation that way delays it only while paying for it, and never brings the listing
-    /// deadline, and with it the unwind, any closer (G3 N-5).
+    /// Blocks added to the listing deadline by contests: each time a message that could not
+    /// finish its step (too little gas to send or wait for its calls, a lost lock, a trap) held
+    /// the lock while another `Graduate` was refused for it, the blocks since the previous
+    /// contest (or since `Ready`), at most `CONTEST_GAP_CAP_BLOCKS`, and at least the blocks it
+    /// held the lock (G3 N-5, G5-A1). Whoever contests every `Graduate` at least that often
+    /// keeps the deadline from coming while they pay; one who contests only some of them cannot
+    /// run the launch into its deadline, since the others list it.
     pub listing_extension: u32,
     /// Block the current lock was taken.
     pub lock_taken_at: u32,
     /// A `Graduate` was refused (`GraduationInProgress`) while the current lock was held.
     pub lock_contested: bool,
+    /// Block of the last contest that moved the listing deadline (0: none yet). G5-A1.
+    pub last_contest_at: u32,
     /// The pinned pair's wVARA balance when the pool was written off (`Stuck`), `None` for a
     /// pool never written off. `Reclaim` books at most what the pair's balance dropped since,
     /// so it never books wVARA another launch's pair returned (G3 N-3).
@@ -373,6 +377,12 @@ pub struct Launch {
     /// `reclaimed * redeemed / sold_at_abort` (`ClaimReclaimed`), whenever it redeemed.
     pub reclaimed: u128,
 }
+
+/// The most one contest moves a launch's listing deadline: the blocks since the previous contest,
+/// up to about an hour. The keeper sends a contested launch's `Graduate` at least this often, so
+/// contesting each of them keeps the deadline away and contesting fewer lets one list the launch
+/// (G5-A1).
+pub const CONTEST_GAP_CAP_BLOCKS: u32 = 1_200;
 
 impl Launch {
     /// Whether the pool VARA can still be taken back: nothing has been deposited and no deposit
@@ -407,8 +417,8 @@ impl Launch {
         now >= self.listing_deadline()
     }
 
-    /// Block the listing deadline passes: `listing_deadline_blocks` after `Ready`, plus every
-    /// block a message that could not finish its step held the lock (G3 N-5).
+    /// Block the listing deadline passes: `listing_deadline_blocks` after `Ready`, plus the
+    /// blocks contests stopped the clock for (`listing_extension`, G3 N-5, G5-A1).
     pub fn listing_deadline(&self) -> u32 {
         self.ready_at
             .saturating_add(self.listing_deadline_blocks)
@@ -416,14 +426,25 @@ impl Launch {
     }
 
     /// The lock was held from `lock_taken_at` to `until` by a message that did not finish its
-    /// step. If a `Graduate` was refused meanwhile, those blocks, at least one, do not count
-    /// toward the listing deadline before the deposit (G3 N-5).
+    /// step. If a `Graduate` was refused meanwhile (a contest), the listing clock before the
+    /// deposit stops for the blocks since the previous contest, or since `Ready`, up to
+    /// `CONTEST_GAP_CAP_BLOCKS`, and at least for the blocks this message held the lock.
+    ///
+    /// Counting only the blocks the lock was held (G4) moved the deadline one block per contest:
+    /// a third party contesting only the keeper's `Graduate`, about one an hour once the launch's
+    /// keeper budget was spent, still ran the launch into its deadline and forced the unwind
+    /// (G5-A1). Now contesting every `Graduate` at least once per cap keeps the deadline away
+    /// while it lasts, and a `Graduate` it leaves alone lists the launch.
     pub fn extend_listing(&mut self, until: u32) {
         let before_deposit = self.is_unwindable()
             && matches!(self.state, LaunchState::Ready | LaunchState::Graduating | LaunchState::Failed);
         if self.lock_contested && before_deposit {
             let held = until.saturating_sub(self.lock_taken_at).max(1);
-            self.listing_extension = self.listing_extension.saturating_add(held);
+            let since = until
+                .saturating_sub(self.last_contest_at.max(self.ready_at))
+                .min(CONTEST_GAP_CAP_BLOCKS);
+            self.listing_extension = self.listing_extension.saturating_add(held.max(since));
+            self.last_contest_at = until;
         }
         self.lock_contested = false;
     }
@@ -1364,10 +1385,12 @@ mod tests {
         assert!(!l.reclaim_open(), "before the unwind a reclaim goes to the escrow");
     }
 
-    /// G3 N-5: blocks a lock was held by a message that did not finish its step move the
-    /// listing deadline; an expired lock taken over counts until it expired.
+    /// G3 N-5 and G5-A1: a contest (a `Graduate` refused while a message that then did not
+    /// finish its step held the lock) stops the listing clock for the blocks since the previous
+    /// contest, or since `Ready`, capped, and at least for the blocks the lock was held; an
+    /// expired lock taken over counts until it expired. Without a contest nothing moves.
     #[test]
-    fn n5_starved_lock_holds_move_the_listing_deadline() {
+    fn n5_contests_stop_the_listing_clock_since_the_previous_one() {
         let mut l: Launch = zeroed();
         l.listing_deadline_blocks = 1_000;
         l.ready_at = 50;
@@ -1377,23 +1400,60 @@ mod tests {
         l.take_lock(MessageId::from([1u8; 32]), 100, 130);
         l.extend_listing(103);
         assert_eq!(l.listing_deadline(), 1_050);
-        // Starved within its block while a `Graduate` was refused: one block.
+        // Starved within its block while a `Graduate` was refused: the 50 blocks since `Ready`.
         l.take_lock(MessageId::from([1u8; 32]), 100, 130);
         l.lock_contested = true;
         l.extend_listing(100);
-        assert_eq!(l.listing_deadline(), 1_051, "a refused Graduate counts at least one block");
+        assert_eq!(l.listing_deadline(), 1_100, "the clock stopped from Ready to the first contest");
+        assert_eq!(l.last_contest_at, 100);
         l.release_lock(MessageId::from([1u8; 32]));
-        // Never released, contested: the next taker counts the hold until the lock expired.
+        // Never released, contested: the next taker counts until the lock expired (230), from
+        // the previous contest (100).
         l.take_lock(MessageId::from([2u8; 32]), 200, 230);
         l.lock_contested = true;
         l.take_lock(MessageId::from([3u8; 32]), 240, 270);
-        assert_eq!(l.listing_deadline(), 1_081);
+        assert_eq!(l.listing_deadline(), 1_230);
         assert!(!l.lock_contested);
+        l.release_lock(MessageId::from([3u8; 32]));
+        // A long quiet spell counts only up to the cap.
+        l.take_lock(MessageId::from([4u8; 32]), 5_000, 5_030);
+        l.lock_contested = true;
+        l.extend_listing(5_001);
+        assert_eq!(l.listing_deadline(), 1_230 + CONTEST_GAP_CAP_BLOCKS);
+        l.release_lock(MessageId::from([4u8; 32]));
+        // A contest in the next block: one block.
+        l.take_lock(MessageId::from([5u8; 32]), 5_002, 5_030);
+        l.lock_contested = true;
+        l.extend_listing(5_002);
+        assert_eq!(l.listing_deadline(), 1_231 + CONTEST_GAP_CAP_BLOCKS);
         // After the deposit nothing moves it.
         l.liquidity_added = true;
         l.lock_contested = true;
         l.extend_listing(10_000);
-        assert_eq!(l.listing_deadline(), 1_081);
+        assert_eq!(l.listing_deadline(), 1_231 + CONTEST_GAP_CAP_BLOCKS);
+    }
+
+    /// G5-A1: contests at most a cap apart keep the listing deadline at least a full
+    /// `listing_deadline_blocks` after the last one, however long they go on; one contest an
+    /// hour (the G4 keeper's probe) moved it one block each and the deadline came on time.
+    #[test]
+    fn g5_a1_hourly_contests_keep_the_deadline_away() {
+        let mut l: Launch = zeroed();
+        l.listing_deadline_blocks = 600;
+        l.ready_at = 1_000;
+        l.state = LaunchState::Graduating;
+        let mut now = l.ready_at;
+        for i in 0..50u8 {
+            now += CONTEST_GAP_CAP_BLOCKS;
+            l.take_lock(MessageId::from([i; 32]), now, now + 30);
+            l.lock_contested = true;
+            l.extend_listing(now);
+            l.release_lock(MessageId::from([i; 32]));
+            assert!(!l.listing_deadline_passed(now + 1), "contest {i} at {now}: deadline {}", l.listing_deadline());
+            assert_eq!(l.listing_deadline(), now + l.listing_deadline_blocks);
+        }
+        // The contests stop: the deadline is a full term after the last one, no later.
+        assert!(l.listing_deadline_passed(now + l.listing_deadline_blocks));
     }
 
     #[test]

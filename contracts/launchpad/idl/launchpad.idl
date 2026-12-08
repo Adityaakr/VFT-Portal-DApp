@@ -297,16 +297,20 @@ type Launch = struct {
   /// Frozen `GraduationTerms::pair_settle_blocks`: the settle wait of a deposit whose outcome
   /// was not clean, like the other graduation terms out of an admin change's reach (G3 N-6).
   pair_settle_blocks: u32,
-  /// Blocks added to the listing deadline: the blocks (at least one each time) a message that
-  /// could not finish its step (too little gas to send or wait for its calls, a lost lock, a
-  /// trap) held the lock while another `Graduate` was refused for it. Whoever starves a
-  /// graduation that way delays it only while paying for it, and never brings the listing
-  /// deadline, and with it the unwind, any closer (G3 N-5).
+  /// Blocks added to the listing deadline by contests: each time a message that could not
+  /// finish its step (too little gas to send or wait for its calls, a lost lock, a trap) held
+  /// the lock while another `Graduate` was refused for it, the blocks since the previous
+  /// contest (or since `Ready`), at most `CONTEST_GAP_CAP_BLOCKS`, and at least the blocks it
+  /// held the lock (G3 N-5, G5-A1). Whoever contests every `Graduate` at least that often
+  /// keeps the deadline from coming while they pay; one who contests only some of them cannot
+  /// run the launch into its deadline, since the others list it.
   listing_extension: u32,
   /// Block the current lock was taken.
   lock_taken_at: u32,
   /// A `Graduate` was refused (`GraduationInProgress`) while the current lock was held.
   lock_contested: bool,
+  /// Block of the last contest that moved the listing deadline (0: none yet). G5-A1.
+  last_contest_at: u32,
   /// The pinned pair's wVARA balance when the pool was written off (`Stuck`), `None` for a
   /// pool never written off. `Reclaim` books at most what the pair's balance dropped since,
   /// so it never books wVARA another launch's pair returned (G3 N-3).
@@ -453,10 +457,12 @@ service Launchpad {
   /// the unwind shares, so holders who already redeemed get their part (`ClaimReclaimed`).
   /// Anyone may call it, any number of times (re-check RCA-04, OD-4).
   /// 
-  /// It books only wVARA it can attribute to this launch: no more than the pinned pair's wVARA
-  /// dropped since the write-off (less what was booked already, G3 N-3), and no more than the
-  /// launchpad's wVARA exceeds its books once every other launch's wVARA in motion is counted
-  /// (`wvara_surplus_floor`). Otherwise `NotReclaimable`, changing nothing.
+  /// It books only wVARA it can attribute to this launch: what the pinned pair's wVARA dropped
+  /// since the write-off (less what was booked already, G3 N-3), or what the launchpad holds
+  /// above its books and above every other launch's written-off pool (G5-A2), whichever is
+  /// more; and never more than the launchpad's wVARA exceeds its books once every other
+  /// launch's wVARA in motion is counted (`wvara_surplus_floor`). Otherwise `NotReclaimable`,
+  /// changing nothing.
   Reclaim : (token: actor_id) -> result (u128, LaunchpadError);
   /// Resolves a trade whose transfer reply timed out from the token's `LastAdminSeq`: the
   /// trade's transfer records its sequence number exactly when it moves tokens, so tokens sent

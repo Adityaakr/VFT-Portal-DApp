@@ -469,9 +469,11 @@ impl Harness {
     }
 
     /// Sets `who`'s wVARA balance to `value` without moving any VARA, to fake a shortfall.
-    /// Source-built wVARA: its unauthenticated `Test.Set`. Mainnet wVARA has no `Test` service:
-    /// ADMIN, its burner and minter here, burns or mints the difference with `VftAdmin`, and the
-    /// new balance is checked.
+    /// Source-built wVARA: its unauthenticated `Test.Set`, which replaces the whole balance and
+    /// allowance maps, so every other account is left with no wVARA and no allowance (G5-A5);
+    /// use `move_wvara` to keep other balances. Mainnet wVARA has no `Test` service: ADMIN, its
+    /// burner and minter here, burns or mints the difference with `VftAdmin`, and the new balance
+    /// is checked.
     pub fn force_wvara_balance(&self, who: ActorId, value: U256) {
         let system = self.system();
         if !mainnet_wasm() {
@@ -486,6 +488,28 @@ impl Harness {
             call_raw(system, self.wvara, ADMIN, encode_call("VftAdmin", "Mint", (who, value - held)), 0);
         }
         assert_eq!(vft_balance(system, self.wvara, who), value, "mainnet wVARA balance not forced");
+    }
+
+    /// Moves `amount` wVARA from `from` to `to` without a message from either (a pair that kept
+    /// a pool, H-02), keeping every balance in `keep` as it is. Mainnet wVARA: burn and mint, one
+    /// account each. Source-built wVARA: one `Test.Set` naming every account that matters, since
+    /// it clears the rest (G5-A5; from G5's `g5_attacks.rs`).
+    pub fn move_wvara(&self, from: ActorId, to: ActorId, amount: u128, keep: &[ActorId]) {
+        let system = self.system();
+        let (f, t) = (vft_balance(system, self.wvara, from), vft_balance(system, self.wvara, to));
+        if mainnet_wasm() {
+            self.force_wvara_balance(from, f - U256::from(amount));
+            self.force_wvara_balance(to, t + U256::from(amount));
+            return;
+        }
+        let mut balances = vec![(from, f - U256::from(amount)), (to, t + U256::from(amount))];
+        for k in keep {
+            balances.push((*k, vft_balance(system, self.wvara, *k)));
+        }
+        // `Test.Set` refuses a zero balance.
+        balances.retain(|(_, v)| !v.is_zero());
+        let set = (Vec::<(ActorId, ActorId, U256, u32)>::new(), balances, 100u32);
+        call_raw(system, self.wvara, ADMIN, encode_call("Test", "Set", set), 0);
     }
 
     pub fn svc(&self) -> Service<launchpad_client::launchpad::LaunchpadImpl, GtestEnv> {

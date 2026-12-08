@@ -1121,6 +1121,7 @@ impl<'a> LaunchpadService<'a> {
                 listing_extension: 0,
                 lock_taken_at: 0,
                 lock_contested: false,
+                last_contest_at: 0,
                 pair_wvara_at_write_off: None,
                 pool_written_off: 0,
                 sold_at_abort: U256::zero(),
@@ -1728,10 +1729,12 @@ impl<'a> LaunchpadService<'a> {
     /// the unwind shares, so holders who already redeemed get their part (`ClaimReclaimed`).
     /// Anyone may call it, any number of times (re-check RCA-04, OD-4).
     ///
-    /// It books only wVARA it can attribute to this launch: no more than the pinned pair's wVARA
-    /// dropped since the write-off (less what was booked already, G3 N-3), and no more than the
-    /// launchpad's wVARA exceeds its books once every other launch's wVARA in motion is counted
-    /// (`wvara_surplus_floor`). Otherwise `NotReclaimable`, changing nothing.
+    /// It books only wVARA it can attribute to this launch: what the pinned pair's wVARA dropped
+    /// since the write-off (less what was booked already, G3 N-3), or what the launchpad holds
+    /// above its books and above every other launch's written-off pool (G5-A2), whichever is
+    /// more; and never more than the launchpad's wVARA exceeds its books once every other
+    /// launch's wVARA in motion is counted (`wvara_surplus_floor`). Otherwise `NotReclaimable`,
+    /// changing nothing.
     #[export]
     pub async fn reclaim(&mut self, token: ActorId) -> Result<u128, LaunchpadError> {
         ensure_no_value();
@@ -2716,8 +2719,9 @@ impl<'a> LaunchpadService<'a> {
         if stray_in_pair && settled {
             // The pair holds a deposit of the pool's size and the surplus we see may be another
             // launch's returned pool: it kept ours. If ours came back after all and the stray is
-            // a third party's, the pool sits above the books and `Reclaim` books it as far as
-            // the pair's wVARA drops (G3 N-2 residual, needs another written-off pool).
+            // a third party's, the pool sits above the books: `Reclaim` books it once no other
+            // pool is written off, or as far as the pair's wVARA drops (G3 N-2 residual, needs
+            // another written-off pool; G5-A2).
             return self.mark_pool_stuck(launch, in_pair);
         }
         Err(CallError::Retry)
@@ -2909,12 +2913,17 @@ impl<'a> LaunchpadService<'a> {
     /// nothing can be booked yet.
     async fn reclaim_pool(&mut self, launch: &Launch, gas: &GasConfig) -> Result<u128, CallError> {
         let wvara = launch.addrs.wvara;
-        // Only wVARA that left the pinned pair can be this pool: the pair's balance must have
-        // dropped since the write-off by more than what was booked already. Another launch's
-        // pool returned to the launchpad, or one returned only in part, is never booked here
-        // (G3 N-3). Where the pair's wVARA went the launchpad cannot see: RivrDEX's admin can
-        // send it elsewhere and return another launch's pool, which this then books (disclosed,
-        // OD-4 (b)).
+        // Two kinds of evidence, each enough on its own; never more than the launchpad's wVARA
+        // above its books (`wvara_surplus_floor`) nor more than is written off.
+        // - wVARA that left the pinned pair: the pair's balance dropped since the write-off by
+        //   more than was booked already. Another launch's pool returned to the launchpad, or
+        //   one returned only in part, is not counted here (G3 N-3). Where the pair's wVARA
+        //   went the launchpad cannot see: RivrDEX's admin can send it elsewhere and return
+        //   another launch's pool, which this then books (disclosed, OD-4 (b)).
+        // - The surplus above every other launch's written-off pool: even if each came back in
+        //   full, that much is not theirs, so it is this pool (or a donation). A pool that came
+        //   back while a third party's wVARA stays in the pair is booked this way once no other
+        //   pool is written off (G5-A2).
         let in_pair = wire::vft_balance_of(wvara, launch.pair, gas).await?;
         let booked = launch.pool_vara.saturating_sub(launch.pool_written_off);
         let left_pair = launch
@@ -2923,16 +2932,16 @@ impl<'a> LaunchpadService<'a> {
             .saturating_sub(in_pair)
             .saturating_sub(U256::from(booked));
         let left_pair = if left_pair > U256::from(u128::MAX) { u128::MAX } else { left_pair.low_u128() };
-        if left_pair == 0 {
-            return Err(CallError::Retry);
-        }
         let churn_before = self.with_state(|st| st.wvara_churn);
         let held = wire::vft_balance_of(wvara, exec::program_id(), gas).await?;
         self.guard(&launch.token)?;
         let reading = WvaraReading { held, churn_before };
         let (short, amount) = self.with_state(|st| {
             let owed = st.launch(&launch.token).pool_written_off;
-            (st.wvara_short(reading), st.wvara_surplus_floor(reading, 0).min(owed).min(left_pair))
+            let floor = st.wvara_surplus_floor(reading, 0);
+            let others = st.written_off_total.saturating_sub(owed);
+            let attributable = left_pair.max(floor.saturating_sub(others));
+            (st.wvara_short(reading), floor.min(owed).min(attributable))
         });
         if short {
             return Err(CallError::WvaraShortfall);
