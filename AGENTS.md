@@ -290,10 +290,10 @@ what the G4 round did about each are in the record's section "G3 review of 2026-
 
 ## Early mainnet beta: scope, explicit trade-offs and limits
 
-What a first mainnet run of Curve Launch would rely on, as the code and the mainnet deploy script
-(`devnet/src/deploy-mainnet.ts`) stand at the G6 gate (`7efeaf0`). Each line names where it is
-enforced; "operational" means that no code enforces it. Every id is in
-`docs/audit-2026-12-03-fixes.md`.
+What a first, limited mainnet run of Curve Launch (the early mainnet beta) would rely on, as the
+code and the mainnet deploy script (`devnet/src/deploy-mainnet.ts`) stand at the G6 gate
+(`7efeaf0`) plus the G7 follow-ups after it. Each line names where it is enforced; "operational"
+means that no code enforces it. Every id is in `docs/audit-2026-12-03-fixes.md`.
 
 **Access: not restricted by code.** `Launch`, `Buy`, `Sell`, `Graduate`, `Unwind`, `Reclaim`,
 `Reconcile` and the claims accept any account (`launchpad/app/src/service.rs`). There is no
@@ -304,7 +304,7 @@ told). What the code bounds is how much and how fast:
 | Bound | Enforced by | Mainnet script |
 |---|---|---|
 | VARA one launch can raise; frozen per launch | `Config::raise_target_vara`; `validate_config`: at least `MIN_RAISE_VARA` (100 VARA), **no maximum** | `RAISE_TARGET_VARA`, required, no default |
-| New launches | `max_launches_per_day` per `DAY_BLOCKS` (`DailyLaunchLimit`); `MAX_LAUNCHES` 10,000 in total (`LaunchCapReached`) | default 200 a day |
+| New launches (no separate cap on launches live at once) | `max_launches_per_day` per `DAY_BLOCKS` (`DailyLaunchLimit`); `MAX_LAUNCHES` 10,000 in total (`LaunchCapReached`) | default 200 a day |
 | One launch per creator wallet per cooldown | `launch_cooldown_blocks` (`LaunchCooldown`) | 28,800 blocks (24 h) |
 | Launch fee; frozen per launch | `launch_fee_vara` ≤ `MAX_LAUNCH_FEE_VARA` (100 VARA); a launch without it fails (`LaunchFeeRequired`) | `LAUNCH_FEE_VARA`, 1 to 100, required |
 | Per wallet in the anti-snipe window | window ≤ `MAX_SNIPE_WINDOW_BLOCKS` (1,200); each wallet's total ≤ `snipe_max_buy_bps` (`SnipeLimit`) | 100 blocks, 1 % of the curve |
@@ -319,9 +319,8 @@ OD-11); with it on, issuing needs `TURNSTILE_SECRET` unless `ALLOW_VOUCHERS_WITH
 deploy without `FINAL_ADMIN`, its three signatories and their signed proofs, nominates it in the
 constructor and waits for its `AcceptAdmin` (M-22). `SetPausedBuys` acts at once and stops buys
 and new launches; selling, graduation, unwinds and claims stay open, and no admin switch stops
-them.
-Every other change waits 28,800 blocks (`QueueChange` / `ApplyChange`), lapses 14 days later and
-never reaches a live launch's frozen terms (H-03). No admin function pays VARA out; there is no
+them. Every other change waits 28,800 blocks (`QueueChange` / `ApplyChange`), lapses 14 days later
+and never reaches a live launch's frozen terms (H-03). No admin function pays VARA out; there is no
 withdrawal path. There is no upgrade path in code: the launchpad has no upgrade or migration entry
 point, so a new version is a new program, launches on the old one stay there, and the site points
 at one program (`NEXT_PUBLIC_LAUNCHPAD_ADDRESS`).
@@ -379,8 +378,10 @@ above) and G7-3 (about 6 visitors use up the trusted lane the site's server shar
 `g3_attacks*.rs`, `g5_attacks.rs`), `voucher-server/test/`, and
 `frontend/test/g3-terms-vs-contract.test.ts` for the signed terms (`frontend/src/lib/terms.ts`, v6)
 against the contract. Deployable bytes: `contracts/launchpad/wasm-hashes.txt`
-(`scripts/wasm-hashes.sh --check`). Reproduce: "Fast checks" (both gtest builds) and "Full local
-run" (node deploy and smoke) above, then `pnpm -C devnet g5:contest 60 6` on the same node.
+(`scripts/wasm-hashes.sh --check`). Reproduce: "Fast checks" above (in `contracts/launchpad`,
+`cargo test --release` and `TOKENATOR_MAINNET_WASM=1 cargo test --release`, 309 passed each at the
+G6 gate) and "Full local run" (`pnpm run deploy:local`, `pnpm smoke` on a 2.1.1 dev node), then
+`pnpm -C devnet g5:contest 60 6` on the same node.
 
 ## Rules for changing this repo
 
