@@ -15,6 +15,8 @@ type State = {
 	keeperBudget: BudgetSlot
 	/** The keeper's spending per launch for the current UTC day (re-check RCD-04). */
 	keeperLaunchBudgets: Record<string, BudgetSlot>
+	/** Launches whose graduation the keeper saw obstructed lately (G3 N-1), kept across restarts (G5-A6). */
+	keeperObstructions: Record<string, { at: number; head: number; step: string; pair: number; contended: number }>
 	/** Hourly caps (vouchers per network, all vouchers): event times per key (re-check RCD-09). */
 	caps: Record<string, Record<string, number[]>>
 }
@@ -28,6 +30,7 @@ const emptyState = (): State => ({
 	budget: { day: '', spent: '0' },
 	keeperBudget: { day: '', spent: '0' },
 	keeperLaunchBudgets: {},
+	keeperObstructions: {},
 	caps: {},
 })
 
@@ -53,6 +56,16 @@ function parseState(text: string): State {
 		isObject(state.keeperLaunchBudgets) &&
 		[state.budget, state.keeperBudget, ...Object.values(state.keeperLaunchBudgets)].every(
 			(b) => isObject(b) && typeof b.day === 'string' && /^\d+$/.test(b.spent)
+		) &&
+		isObject(state.keeperObstructions) &&
+		Object.values(state.keeperObstructions).every(
+			(o) =>
+				isObject(o) &&
+				Number.isFinite(o.at) &&
+				Number.isFinite(o.head) &&
+				typeof o.step === 'string' &&
+				Number.isFinite(o.pair) &&
+				Number.isFinite(o.contended)
 		) &&
 		isObject(state.caps) &&
 		Object.values(state.caps).every(

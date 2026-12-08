@@ -163,16 +163,21 @@ test('RCD-04 (H-01 keeper side): an attacker who wins every block on one launch 
 
 	lp2.launches.get(other)!.state = 'Ready'
 	k.wake(other)
-	const sentBefore = lp2.calls.filter((c) => c.sent).length
+	const callsBefore = lp2.calls.length
 	for (let i = 0; i < 20; i++) {
 		await k.tick(lp2.node.head)
 		await k.idle()
 		lp2.node.advance(1)
 	}
 	// Was: 0 messages for any launch until UTC midnight, /health ok.
-	const after = lp2.calls.filter((c) => c.sent && c.token === other).length
+	const after = lp2.calls.slice(callsBefore).filter((c) => c.sent && c.token === other).length
 	assert.ok(after > 0, `the other launch got ${after} messages`)
-	assert.ok(lp2.calls.filter((c) => c.sent).length - sentBefore === after, 'and none went to the held launch')
+	// The contested launch is no longer held for the day (G5-A1: contesting only its hourly probe ran
+	// it into its listing deadline): it goes on at the base tip, one message per `vetoPaceBlocks`
+	// (10) at most, from the global budget.
+	const toVictim = lp2.calls.slice(callsBefore).filter((c) => c.sent && c.token === victim)
+	assert.ok(toVictim.length <= 3, `the contested launch got ${toVictim.length} messages in 20 blocks`)
+	assert.ok(toVictim.every((c) => c.options?.tip === VARA / 100n), 'at the base tip')
 })
 
 test('RCD-04: a spent global budget, and a launch without progress while the keeper sends, turn /health red', async () => {

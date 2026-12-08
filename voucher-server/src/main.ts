@@ -231,6 +231,9 @@ async function main() {
 				stallBlocks: cfg.keeperStallBlocks,
 				pairCodeIds,
 				wvaraPaused: () => wvara.isKnownPaused(),
+				// Kept across restarts, so the keeper still pages at the deadline of a launch someone
+				// was obstructing before it restarted (G5-A6).
+				...(store.ok ? { obstructions: store.data.keeperObstructions, saveObstructions: saveQuietly } : {}),
 			}
 		)
 

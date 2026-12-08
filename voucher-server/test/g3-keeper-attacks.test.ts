@@ -101,7 +101,7 @@ function recordHeads(lp: MockLaunchpad, fn: 'Graduate' | 'Unwind', heads: number
 	return port
 }
 
-test('G3 N-1 (fix): an outbid ladder tips at most 5 % of the launch share, a held launch is probed hourly, and the next day starts at the base tip', async () => {
+test('G3 N-1 (fix): an outbid ladder tips at most 5 % of the launch share, the launch is still tried after its share is spent (paced, G5-A1), and the next day starts at the base tip', async () => {
 	const lp = new MockLaunchpad()
 	const x = lp.add(1, { state: 'Graduating', step: 'FindOrCreatePair', ready_at: H0, pool_vara: POOL_VARA.toString(), listing_deadline_blocks: 7 * DAY_BLOCKS })
 	let attacking = true
@@ -276,9 +276,13 @@ test('G3 N-1 (fix): a sustained lock contest (N1b) still lists nothing, but the 
 	assert.ok(k.logs.some((l) => l.includes(`PAGE: ${x}`)), 'paged at the deadline')
 	assert.equal(unwinds.length, 1)
 	assert.ok(unwinds[0] >= contested.at(-1)! + DAY_BLOCKS, 'unwound only a day after the last contest')
-	// Residual, documented: a contest the keeper cannot outbid still ends in an unwind once the
-	// deadline has passed. In the contract a lock can now only be held by a Graduate funded to
-	// finish its step (G3 N-5), so such a contest drives the launch instead of stalling it.
+	// This mock keeps the deadline where it was. The contract does not: there is no gas check, so
+	// an underfunded Graduate can still hold the lock and have the keeper's refused (G5-A1), but each
+	// such contest stops the listing clock for the blocks since the previous one, up to 1,200
+	// (`CONTEST_GAP_CAP_BLOCKS`), and the keeper paces a contested launch instead of holding it for
+	// the day. Contesting every keeper message then keeps the deadline away for as long as the
+	// attacker pays for each, and contesting only some lets the others list the launch
+	// (g5-keeper-contention.test.ts).
 	concededAbove = 0n
 })
 
