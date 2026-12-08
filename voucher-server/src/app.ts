@@ -117,13 +117,16 @@ export type VoucherRoute = {
 	 */
 	firstVerifications?: SlidingCap
 	/**
-	 * Networks that sent a signature that did not verify, in the last minute. A network keeps its
-	 * place on `firstVerifications` until it does: a creator whose first, valid request was
-	 * refused (402, the wallet was not funded yet) retries on that budget, not behind a flood on
-	 * the shared one (G3-D-06). What a network can take from it stays bounded by `networkChecks`
-	 * and `blockChecks`. Unset: only a network's first check of the minute uses it.
+	 * Networks that lost their place on `firstVerifications` for the minute: they sent a signature
+	 * that did not verify, or a second request refused for the launch fee. A creator whose first,
+	 * valid request was refused (402, the wallet was not funded yet) retries on that budget, not
+	 * behind a flood on the shared one (G3-D-06); a sender of valid signatures for an unfunded
+	 * wallet gets at most two first checks a minute per network, not all of `networkChecks`
+	 * (G5-D-02). Unset: only a network's first check of the minute uses it.
 	 */
 	forged?: SlidingCap
+	/** Networks refused for the launch fee (402) in the last minute: the first is forgiven (G5-D-02). */
+	unfunded?: SlidingCap
 	/**
 	 * `off`: no voucher is issued (503 SPONSORSHIP_OFF) and nothing else is looked at. The default
 	 * in production until the owners turn sponsorship on (owner decision OD-11, re-check RCD-08).
@@ -264,6 +267,10 @@ export function createHandler(deps: AppDeps) {
 				throw new HttpError(503, 'cannot check the launch fee right now, try again shortly', { code: 'LAUNCH_FEE_UNKNOWN' })
 			}
 			if (!funds.ok) {
+				// One refusal keeps the network's first-check place for the funded retry (G3-D-06);
+				// a second one in the minute spends it, so one signed body or wallet replayed from
+				// many networks cannot hold the first-check budget (G5-D-02).
+				if (v.unfunded && !v.unfunded.allow(network)) v.forged?.allow(network)
 				throw new HttpError(
 					402,
 					// The frontend shows the first 120 characters: the amounts come first.
