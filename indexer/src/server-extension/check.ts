@@ -108,8 +108,14 @@ export const DEFAULT_FIELD_BYTES = 96;
 /** Rows of a connection's `edges` when `first` is not a number the check can read (openreader's default). */
 const CONNECTION_DEFAULT_ROWS = 100;
 
-/** Rows assumed for a list field whose limit is not a number the check can read. */
-const UNKNOWN_LIST_ROWS = 1000;
+/**
+ * Rows a list of entities may ask for at most, and every such list must say how many (G5 review
+ * 2026-12-08, G5-E-01). The database returns what the query's `limit` asks for and nothing else
+ * bounds it: `Coin.balances` without `limit` was priced (here and by openreader's @cardinality) as
+ * 1 000 or 100 rows, returned all 150 000 holders, and a 153-byte request made the server build
+ * 24.6 MiB. The frontend's largest list is 1 000 rows, and each of its lists has a limit.
+ */
+export const MAX_LIST_ROWS = 1000;
 
 /**
  * Whether introspection (`__schema`, `__type`) is served. Off in production (re-check
@@ -309,13 +315,18 @@ export function checkOperation(
       // A connection's edges are at most `first` rows (G3 review, G3E-06).
       const rowsOfEdges =
         type && type.name.endsWith("Connection") ? connectionFirst(field, values) : undefined;
+      if (rowsOfEdges !== undefined && rowsOfEdges > MAX_LIST_ROWS) {
+        throw new QueryRefused(`${name} asks for ${rowsOfEdges} rows; the limit is ${MAX_LIST_ROWS}`);
+      }
       const inner = visitSet(field.selectionSet, type, depth, isIntrospection, rowsOfEdges);
       // What is inside a list appears once per row.
       if (def && isListType(isNonNullType(def.type) ? def.type.ofType : def.type)) {
         const rows =
           connectionRows !== undefined && name === "edges" && parent?.name.endsWith("Connection")
             ? connectionRows
-            : listRows(field, values);
+            : isIntrospection
+              ? UNPRICED_LIST_ROWS
+              : listRows(field, values);
         inner.aliasedCells *= rows;
         inner.bytes *= rows;
       }
@@ -384,14 +395,25 @@ function withDefaults(
   return values;
 }
 
-/** The rows a list field returns at most: its `limit` (or `first`) when it is a number. */
+/** Rows an introspection list is priced at: introspection is bounded by depth and count instead. */
+const UNPRICED_LIST_ROWS = 1;
+
+/**
+ * The rows a list field returns at most: its `limit` (or `first`), which must be a number of at
+ * most MAX_LIST_ROWS (G5-E-01). A list without one is refused, nested or not.
+ */
 function listRows(field: FieldNode, values: Record<string, unknown>): number {
+  const name = field.alias?.value ?? field.name.value;
   for (const arg of field.arguments ?? []) {
     if (arg.name.value !== "limit" && arg.name.value !== "first") continue;
     const value = valueFromASTUntyped(arg.value, values);
-    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) break;
+    if (value > MAX_LIST_ROWS) {
+      throw new QueryRefused(`${name} asks for ${value} rows; the limit is ${MAX_LIST_ROWS}`);
+    }
+    return value;
   }
-  return UNKNOWN_LIST_ROWS;
+  throw new QueryRefused(`${name} is a list: give it a limit of at most ${MAX_LIST_ROWS} rows`);
 }
 
 /** The edges of a connection: its `first` when it is a number, else openreader's default. */

@@ -26,7 +26,7 @@ test('G3 RCE-01 residual inverted: aliased or plain copies of raw are refused be
       const sql = stack.sql().filter((l) => l.sql).length
       console.log(`G4 RCE-01 ${what}: request ${Buffer.byteLength(body)} B -> server ${up.status} ${up.bytes} B, gateway ${gw.status} ${gw.bytes} B, SQL statements ${sql}: ${up.head.slice(0, 110)}`)
       assert.ok(up.bytes < 1024, `${what}: the server answered ${up.bytes} bytes`)
-      assert.match(up.head, /query refused: (the answer could take|aliased fields repeat)/)
+      assert.match(up.head, /query refused: (the answer could take|aliased fields repeat|transfersConnection asks for 5000 rows)/)
       assert.equal(sql, 0, `${what}: no SQL runs`)
     }
     // the largest raw page the byte price admits is served

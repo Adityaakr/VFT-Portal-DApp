@@ -276,7 +276,6 @@ test('G3 RCE-01 residual: heavy scalars are priced by their byte cap, every alia
     'raw through a fragment spread twice': `{memcoinFactoryEvents(limit:50){...F ...G}} fragment F on MemcoinFactoryEvent{raw} fragment G on MemcoinFactoryEvent{${A(1)}:raw}`,
     'factories meta x 600': `{factories(limit:600){meta}}`,
     'coins, every link and the description x 1000': `{coins(limit:1000){description website telegram twitter discord tokenomics image}}`,
-    'raw with no limit (assumed 1000 rows)': `{memcoinFactoryEvents{raw}}`,
     'raw in a connection, first 100 (openreader default)': `{memcoinFactoryEventsConnection(orderBy:id_ASC){edges{node{raw}}}}`,
   }
   for (const [what, query] of Object.entries(refused)) {
@@ -289,9 +288,11 @@ test('G3 RCE-01 residual: heavy scalars are priced by their byte cap, every alia
 })
 
 test('G3E-06: a connection\'s edges are priced at its first, not at 1000 rows', async () => {
-  // G3 probe: edges with first:5000 and one aliased id were counted as 1000 cells and passed
-  assert.match(await check(`{transfersConnection(orderBy:id_ASC,first:5000){edges{node{${A(0)}:id}}}}`), /aliased fields repeat 5000 values/)
-  assert.equal(await check(`{transfersConnection(orderBy:id_ASC,first:500){edges{node{${A(0)}:id}}}}`), true)
+  // G3 probe: edges with first:5000 and one aliased id were counted as 1000 cells and passed;
+  // first above 1000 is now refused outright (G5-E-01), so the pricing is shown at 600 x 2 aliases
+  assert.match(await check(`{transfersConnection(orderBy:id_ASC,first:5000){edges{node{${A(0)}:id}}}}`), /transfersConnection asks for 5000 rows; the limit is 1000/)
+  assert.match(await check(`{transfersConnection(orderBy:id_ASC,first:600){edges{node{${A(0)}:id ${A(1)}:id}}}}`), /aliased fields repeat 1200 values/)
+  assert.equal(await check(`{transfersConnection(orderBy:id_ASC,first:500){edges{node{${A(0)}:id ${A(1)}:id}}}}`), true)
 })
 
 test('FIELD_BYTES prices every @byteWeight field at least at its weight (64 bytes a node)', async () => {
@@ -315,4 +316,34 @@ test('FIELD_BYTES prices every @byteWeight field at least at its weight (64 byte
   assert.ok(FIELD_BYTES['Coin.description'] >= 4 * MAX_DESCRIPTION_LENGTH)
   assert.ok(FIELD_BYTES['Coin.website'] >= 4 * MAX_URL_LENGTH)
   assert.ok(FIELD_BYTES['Coin.name'] >= 4 * MAX_NAME_LENGTH)
+})
+
+test('G5-E-01: every list of entities needs a limit of at most 1000, nested or not; Coin.balances without one is refused', async () => {
+  const C150 = '0x' + '0'.repeat(62) + '14'
+  const refused = {
+    // G5's 153-byte request: priced 192 192 B, built 24.6 MiB for a coin with 150 000 holders
+    'Coin.balances without limit (G5-E-01)': [`{coins(where:{id_eq:"${C150}",holders_gt:0},limit:1){balances{address balance}}}`, /balances is a list: give it a limit of at most 1000 rows/],
+    'six root fields of it': ['{' + Array.from({ length: 6 }, (_, i) => `r${i}:coins(where:{id_eq:"${C150}"},limit:1){balances{address balance}}`).join(' ') + '}', /balances is a list/],
+    'coinById { balances }': [`{coinById(id:"${C150}"){balances{address}}}`, /balances is a list/],
+    'Coin.transfers without limit': [`{coinById(id:"${C150}"){transfers{id}}}`, /transfers is a list/],
+    'CurveLaunch.trades without limit': [`{curveLaunchById(id:"${C150}"){trades{seq}}}`, /trades is a list/],
+    'Factory.coins without limit': ['{factories(limit:1){coins{id}}}', /coins is a list/],
+    'a root list without limit': ['{memcoinFactoryEvents{raw}}', /memcoinFactoryEvents is a list/],
+    'a root list by id without limit': [`{coins(where:{id_eq:"${C150}"}){id}}`, /coins is a list/],
+    'balances(limit:5000)': [`{coinById(id:"${C150}"){balances(limit:5000){address}}}`, /balances asks for 5000 rows; the limit is 1000/],
+    'limit from a variable above the cap': ['query($n:Int){coins(limit:$n){id}}', /coins asks for 1001 rows/, { n: 1001 }],
+    'limit as a null variable': ['query($n:Int){coins(limit:$n){id}}', /coins is a list/, { n: null }],
+    'an aliased list without limit': [`{coinById(id:"${C150}"){h:balances{address}}}`, /h is a list/],
+    'in a fragment': [`{coinById(id:"${C150}"){...F}} fragment F on Coin{balances{address}}`, /balances is a list/],
+    'connection first:1001': ['{coinsConnection(orderBy:id_ASC,first:1001){edges{node{id}}}}', /coinsConnection asks for 1001 rows/],
+  }
+  for (const [what, [query, why, variables]] of Object.entries(refused)) {
+    assert.deepEqual(validate(schema, parse(query)).map((e) => e.message), [], what)
+    assert.match(String(await check(query, variables)), why, what)
+  }
+  // with a limit the same lists pass, priced at that limit
+  assert.equal(await check(`{coins(where:{id_eq:"${C150}"},limit:1){balances(limit:1000){address balance}}}`), true)
+  assert.equal(await check('query($n:Int){coins(limit:$n){id}}', { n: 1000 }), true)
+  assert.equal(await check(`{coinsConnection(orderBy:id_ASC){totalCount}}`), true)
+  assert.equal(await check(getIntrospectionQuery()), true, 'introspection lists are not entity lists')
 })
