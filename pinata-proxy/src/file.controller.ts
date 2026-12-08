@@ -22,7 +22,7 @@ import { AnyFilesInterceptor } from '@nestjs/platform-express';
 import { Express } from 'express';
 import { Observable, throwError } from 'rxjs';
 import { catchError, finalize } from 'rxjs/operators';
-import { clientKey, networkKey } from './client-key';
+import { clientKey, readingNetworkKey } from './client-key';
 import { inspectImage } from './image-check';
 import { reencodeImage, ReencodeError } from './image-reencode';
 import { OriginPolicy } from './origin';
@@ -247,8 +247,9 @@ export class UploadGateInterceptor implements NestInterceptor {
         'too many uploads from your network at the same time, try again shortly',
       );
     }
-    // An IPv6 /48 holds 65 536 client buckets: it gets a few reading slots, not 2 per bucket (RCE-09).
-    const network = networkKey(key);
+    // An IPv6 /48 holds 65 536 client buckets: it gets a few reading slots, not 2 per bucket
+    // (RCE-09); so does an IPv4 /24 (G5-E-06).
+    const network = readingNetworkKey(key);
     const releaseNetwork =
       network === undefined
         ? () => undefined
@@ -298,11 +299,12 @@ export class UploadGateInterceptor implements NestInterceptor {
       req.once('end', release);
     }
     // A client that disconnects mid-body may never complete the stream below; one that hangs up
-    // before its body is complete is charged like a failed body (RCE-09).
+    // before its body is complete is charged like a body that missed its deadline (RCE-09): it held
+    // a reading slot just as long, and hanging up just before the deadline cost half (G5-E-05).
     http
       .getResponse<{ once?: (e: string, cb: () => void) => void }>()
       ?.once?.('close', () => {
-        if (!(req?.complete || req?.readableEnded)) charge(FAILED_BODY_PENALTY);
+        if (!(req?.complete || req?.readableEnded)) charge(SLOW_BODY_PENALTY);
         release();
       });
     return next.handle().pipe(
