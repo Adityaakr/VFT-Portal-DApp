@@ -533,10 +533,10 @@ fails it.
 | Id | Severity | Finding (G3) | G4 | Commit | Test |
 |---|---|---|---|---|---|
 | N-1 (= G3-D-01) | High | The keeper's tip doubled on every pair veto or contention and reset only on success; a spent daily share held the launch until UTC midnight. About 11 vetoes over 7 days made the keeper unwind a sold-out launch itself. | **fix written / tested**. The tip is capped at 5 % of the launch's daily share and starts each day at the base; a pair veto neither raises the tip nor holds the launch; the keeper pages a human instead of unwinding a launch whose deposit was refused in the last day. Residual: RCA-01 scenario A (below). | 34e2f04 | `voucher-server/test/g3-keeper-attacks.test.ts`: the six "G3 N-1 (fix)" tests (tip cap, pair veto, UTC day boundary, 7 days of vetoes, lock contest, the estimate), "G3 N-1: … the unwind withheld at the deadline turns /health red" |
-| N-2 | Medium | A pool-size stray in the pinned pair turned a pool that came back into a permanent write-off (`Stuck`). | **fix written / tested**. When the launchpad's own wVARA, net of other launches' write-offs, covers the pool, the deposit ends as not landed and is retried, whatever the pair holds. Residual: while another launch has a pool written off, the ambiguous case falls back to the pair check, and `Reclaim` (N-3) books what came back. | 7b68679 | `g3_stray_wvara_in_the_pair_writes_off_a_pool_that_came_back` (inverted: the launch retries and lists) |
+| N-2 | Medium | A pool-size stray in the pinned pair turned a pool that came back into a permanent write-off (`Stuck`). | **fix written / tested**. When the launchpad's own wVARA, net of other launches' write-offs, covers the pool, the deposit ends as not landed and is retried, whatever the pair holds. Residual: while another launch has a pool written off, the ambiguous case falls back to the pair check. G5 (G5-A2) found that `Reclaim` then could not book the pool for good, since a stray left in the pair stays there; G6 books it once no other pool is written off (see the G5 section). | 7b68679 | `g3_stray_wvara_in_the_pair_writes_off_a_pool_that_came_back` (inverted: the launch retries and lists) |
 | N-3 | Medium | `Reclaim` booked any unattributed wVARA: (a) a partial return of another launch's pool; (b) a stray that left one pair while another launch's pool came back. | (a) **fix written / tested**: the write-off records the pinned pair's wVARA, and `Reclaim` books at most what left that pair since, and never more than the surplus. (b) **accepted residual**, disclosed (`STUCK_POOL_RISK` in the signed terms, OPERATIONS.md Stuck runbook): with two launches Stuck at once and RivrDEX's admin sending one pool elsewhere, whichever is booked first may take the other's; the operator reclaims the launch RivrDEX names. | 7b68679, 46184a3, f7113a4 | `recheck_g2_invariants::g2_finding_reclaim_takes_another_launchs_returned_pool` (un-ignored), `g3_reclaim_after_unwind_is_shared_pro_rata`; residual `g3_reclaim_two_stuck_launches_attribution`; `frontend/test/g3-terms-vs-contract.test.ts` |
 | N-4 (= G3-FE-01) | Medium | The hashed launch terms stated four things the contract did not do: a per-wallet cap, a window clock that stops during a pause, no launch while paused, the fee refilling the reserve. | **fix written / tested**: the contract does what the terms say. The cap counts each wallet's total in the window (`SnipeBought`); the window's clock stops while buys are paused (`snipe_until` moves, `snipe_window_blocks` is the signed length); `Launch` is refused while paused (`BuysPaused`); the fee's first part, up to the existential deposit, refills the reserve (so a fee is 0, 1 ED or at least 2 ED). The site reads the wallet's total and the moved end. | 7b68679, 46184a3 | `g3_rcb04_snipe_cap_is_per_buy_and_the_window_runs_during_a_pause` (inverted), `g3_n4_no_launch_while_buys_are_paused_and_the_first_buy_counts`, `recheck_s1::recheck_b_m05_a_sub_ed_fee_cannot_be_claimed_alone`, `decisions_2026_12_04.rs`; `frontend/test/g3-terms-vs-contract.test.ts` (each sentence pinned to the contract code), `buy-caps.test.ts` |
-| N-5 | Medium | One launch could be starved by a cheap `Graduate` that takes the lock and cannot finish; with the listing deadline that became an unwind. | **fix written / tested**: a `Graduate` refused for the lock is an error reply that records the contest; the blocks a message that could not finish held the lock while one was refused move the listing deadline (`listing_extension`), so starving a launch never brings its unwind closer. The keeper reads the typed refusal as contention. **Accepted residual**: whoever pays gas every block (about 0.64 VARA a block in G3's node run) still delays the launch while they pay (the owners' OD-3 trade-off); a refused `Graduate` is not checked to have been funded, since a gas check cannot be made reliably under the node's estimate. Disclosed in `GRADUATION_DELAY_RISK` and OPERATIONS.md. | 7b68679, edf7428, 46184a3 | `g3_n5_a_starved_graduate_never_brings_the_unwind_closer`, `g3_rca02_a_starved_graduate_stops_only_its_own_launch`, `recheck_g2_gas_scan.rs`; keeper "G3 N-5" tests (2) |
+| N-5 | Medium | One launch could be starved by a cheap `Graduate` that takes the lock and cannot finish; with the listing deadline that became an unwind. | **fix written / tested**: a `Graduate` refused for the lock is an error reply that records the contest; the blocks a message that could not finish held the lock while one was refused move the listing deadline (`listing_extension`). The keeper reads the typed refusal as contention. G5 (G5-A1, High) showed the claim "starving a launch never brings its unwind closer" was false: a contest moved the deadline one block, and contesting only the keeper's hourly probe of a held launch forced the unwind for about 1,700 VARA. G6 rewrote the rule (a contest moves the deadline by the blocks since the previous one, at most 1,200) and the keeper's pacing; see the G5 section. **Accepted residual**: whoever contests every `Graduate` still delays the launch while they pay (the owners' OD-3 trade-off), an unwind too while the pair is kept busy; a refused `Graduate` is not checked to have been funded, since a gas check cannot be made reliably under the node's estimate. Disclosed in `GRADUATION_DELAY_RISK` (terms v6) and OPERATIONS.md. | 7b68679, edf7428, 46184a3; G6 (G5 section) | `g3_n5_a_starved_graduate_never_brings_the_unwind_closer`, `g3_rca02_a_starved_graduate_stops_only_its_own_launch`, `recheck_g2_gas_scan.rs`; keeper "G3 N-5" tests (2) |
 | N-6 | Low | `pair_settle_blocks` reached live launches; AGENTS.md and OPERATIONS.md disagreed. | **fix written / tested**: frozen per launch with the other graduation terms; the site keeps it in the reviewed terms key; both documents corrected. | 7b68679, 46184a3, f7113a4 | `g3_n6_pair_settle_wait_is_frozen_per_launch`; `frontend/test/g3-site.test.ts` (terms key) |
 | N-7 | Info | A sell committing while a `Reclaim`'s burn awaited its reply did not record the redemption. | **fix written / tested**: redemptions are recorded for every Aborted launch whose pool was ever written off. The race itself is not exercised. | 7b68679 | unit `state::tests::rca04_the_reclaimed_pot_is_shared_pro_rata` ("a reclaim in flight leaves the pot open") |
 | N-8 | Info | Token-call gas still grows with the holder count (6.39 Ggas at 60 000 holders against a 20 Ggas budget). | **accepted residual**, no change needed: the contract refuses a token-ops gas below 10 Ggas (`MIN_GAS_FOR_TOKEN_OPS`), G3's threshold, and the mainnet script sets 20 Ggas. | — | G3's measurement; `recheck_b_holder_table_growth` |
@@ -585,3 +585,114 @@ G3 also gave a verdict on the register ids (its §2). Where it found one not clo
 re-check or G3 id above: M-05, M-09 and M-11 are N-4 (and RCB-04, RCF-09); M-07 is RCC-02 (the
 frontend port of the stricter rules matches the contract on the parity corpus, 0 differences);
 M-20 is RCD-08. The register rows keep their status and point at those ids.
+
+## G5 review of 2026-12-08 and the G6 fixes
+
+The G5 review (2026-12-08) re-read `fm/tokenator-g4-fixes` at `93cb9b6` on a Gear 2.1.1 node and in
+gtest, re-ran G3's attacks and the re-check's PoCs, ran its own (its Appendix B) and gave a verdict
+on every earlier id. Its new findings are below. The G6 round (2026-12-08, same branch) wrote fixes
+for G5's recommendations 1 to 8 in five streams: contract and keeper (the lead, this branch),
+voucher server, site, indexer and proxy, and names. The words in the G6 column mean what they mean
+in the G4 column above: none of these is Fixed in this record's vocabulary until an independent
+review re-reads it.
+
+**G5-A1, what changed.** In G4 a contest (a `Graduate` refused with `GraduationInProgress` while a
+message that could not finish its step held the launch) moved the listing deadline by the blocks
+that message held the lock, at least 1. An attacker who contested only the keeper's hourly probe
+of a launch held for the day moved the deadline about 24 blocks a day, and the launch reached its
+deadline and was unwound: about 1,720 VARA in G5's 7-day keeper simulation, and 5 blocks of
+deadline per 5 contests on the node (`g5-live-contest.ts`). Now:
+
+- Contract (`state.rs` `extend_listing`): a contest before the deposit adds the larger of the
+  blocks held and the blocks since the previous contest (or since `Ready`), the latter capped at
+  `CONTEST_GAP_CAP_BLOCKS` (1,200, about an hour). `Launch.last_contest_at` is new in the
+  interface. Contesting a probe an hour keeps the deadline where it was; contesting further apart
+  lets the clock run for the excess; a `Graduate` nobody contests lists the launch.
+- Keeper (`keeper.ts`): a launch past its daily share that is contested is no longer held for the
+  day. Like a vetoed one, it gets a `Graduate` at the base tip every `KEEPER_VETO_PACE_BLOCKS`
+  blocks from the global budget, or every 1,100 blocks (`SLOW_PACE_BLOCKS`, under the contract's
+  cap) once only a quarter of the global budget is left. Its obstruction memory is kept in the
+  state file (G5-A6).
+- Residual, accepted (OD-3): whoever contests every `Graduate` keeps the deadline away for as long
+  as they pay, about two messages per 1,200 blocks at the least when the keeper is slow. While the
+  launch's graduation is blocked by something else (the pair kept busy, a RivrDEX pause), the same
+  contests keep its listing deadline, and so its unwind, away. G5's keeper simulation now costs the
+  attacker more than 2,000 VARA a day and does not force the unwind. Disclosed in
+  `GRADUATION_DELAY_RISK` (terms v6), AGENTS.md and OPERATIONS.md.
+
+**G5-A2, what changed.** `reclaim_pool` books
+`min(surplus_floor, owed, max(left_pair, surplus_floor − (written_off_total − own_written_off)))`:
+what left the launch's own pair (G3 N-3), or the launchpad's wVARA above its books and above every
+other launch's written-off pool. A pool that came back while a third party's stray stayed in the
+pair (N-2's residual) is booked once no other pool is written off. A pool-size donation is now
+booked as well when no other pool is written off: it can be no other launch's, and booking it
+only adds to this launch's holders (`rcs_a_donation_is_not_taken_for_the_returned_pool` is
+renamed `rcs_a_donation_is_booked_only_above_other_written_off_pools` and asserts that, solvency,
+and that a later return of the pool is not booked twice). N-3 case (b) is unchanged.
+
+**Code size.** With G5-A1, G5-A2 and the names stream's rules the launchpad is 498,601 bytes
+instrumented (294,457 raw) in `code_size.rs`'s build, 25,687 below the node's 524,288 and 13,399
+below the test's 512,000 (the token: 187,766; the Classic factory: 282,756).
+
+| Id | Severity | Finding (G5) | G6 | Commit | Test |
+|---|---|---|---|---|---|
+| G5-A1 | High | Contesting only the keeper's hourly probe forced the unwind (about 1,700 VARA); "never brings the unwind closer" was false. | **fix written / tested** (contract, keeper, documents, terms v6); residual above, **accepted** (OD-3) | 71f6df7, f790361, f0c5282, 0551bf2 | `g5_attacks.rs`: `g5_a1_hourly_contests_keep_the_deadline_away`, `g5_a1_contests_further_apart_than_the_cap_let_the_clock_run`, `g5_a1_extension_per_contest_scan`; unit `state::tests::n5_contests_stop_the_listing_clock_since_the_previous_one`, `g5_a1_hourly_contests_keep_the_deadline_away`; `voucher-server/test/g5-keeper-contention.test.ts` (3), `recheck-rcd-keeper.test.ts` "RCD-04 (H-01 keeper side) …", `frontend/test/g3-terms-vs-contract.test.ts` (G3 N-5); live: `devnet/src/g5-live-contest.ts` (G6 gate) |
+| G5-A2 | Medium | N-2's residual: a pool that came back while a stray stayed in the pair could never be booked. | **fix written / tested** | 71f6df7 | `g5_a2_stray_after_another_write_off_is_reclaimed_once_alone` (inverted), `rcs_a_donation_is_booked_only_above_other_written_off_pools` |
+| G5-A3 | Info | A `Launch` in flight when buys are paused is created during the pause (its first buy refunded); the terms said none could be. | **fix written / tested** (terms v6 wording; behaviour unchanged) | f0c5282 | `g5_a3_launch_in_flight_completes_during_a_pause`; `g3-terms-vs-contract.test.ts` (3), `statements.test.ts` |
+| G5-A4 | Info | `Reclaim` books only wVARA that left the pinned pair; the runbook did not say RivrDEX must return it from the pair. | **fix written** (OPERATIONS.md Stuck runbook, `docs/rivrdex-asks.md` message 2); with G5-A2 a return by another route is booked while no other pool is written off | f0c5282 | review only; `rcs_a_donation_is_booked_only_above_other_written_off_pools` |
+| G5-A5 | Info (tests) | `Harness::force_wvara_balance` wipes every other wVARA balance and allowance in the default build. | **fix written** (documented on the helper; `Harness::move_wvara` added for tests that need the others kept) | 71f6df7 | `g5_a2_…` uses `move_wvara` |
+| G5-A6 | Info | The keeper's obstruction memory was in process memory only. | **fix written / tested**: kept in the keeper's state file (`keeperObstructions`) | f790361 | "G5-A6 (fix): the obstruction memory survives a restart …" |
+| G5-A7 | Info | The new Classic factory's `check_init` accepts foreign or zero admins, decimals 255, a zero cap. | **not fixed** (in no stream's brief; no funds at risk) | — | none |
+| G5-A8 | Info (tests) | The re-check's invariant fuzz (`c_invariants`) no longer explores; G3's two-Stuck tests miss their stall position in the mainnet build. | Fuzz: **not fixed** (the re-check's PoC is not in the branch; the branch's randomised check is `recheck_g2_invariants.rs`). Stall position: **no change needed** in the branch's port, which tries every count from 20 to 160 since `228535e` | — | `g3_attacks2.rs` |
+| G5-C-01 | Low | A one-edit brand glued to another word passes. | **fix written / tested** (names stream); residual: one edit glued on with no change of case or digit (`Etheriumx`), asserted | 15e5720, ff07982 | `names/tests/g5_names_attacks.rs` `g5_misspelt_brand_glued_to_a_word`; `classic-factory/tests/g5_factory_names.rs` |
+| G5-C-02 | Low | Wrapped and staked tickers pass as symbols. | **fix written / tested** (names stream); residuals asserted: `INF`, `XRPLEDGER`, plural word tickers (`DOTS`), real tickers as a *name* (`OSETH`) | 15e5720, ff07982 | `g5_real_wrapped_and_staked_tickers`, `g5_ticker_symbols_with_long_or_plural_affixes` |
+| G5-C-03 | Low | A look-alike number gets its own key (regression from G3-C-01). | **fix written / tested** (names stream); residuals asserted: `6g`/`69`, `Apollo Il`, `Pepe2`/`Pepe 2` | 15e5720, ff07982 | `g5_numeric_lookalike_copies` |
+| G5-C-04 … G5-C-13 | Info | Names and factory Info items (stacked marks, invisible descriptions, `USD The Coin`, short brand typos, key collisions, case, loopback domains, a freed name re-taken in the same block, a lone surrogate, unlisted brands). | **not fixed** (Info, recorded by G5's tests, unchanged) | — | `g5_names_attacks.rs`, `g5_factory_names.rs` (records) |
+| G5-D-01 | Low | The watchdog freed a silent transaction's nonce after two eras, but issues are valid for one. | **fix written / tested** (voucher stream); residual: issues queued behind a gap past the include timeout are told an error although their voucher lands (wallets held, vouchers recorded and revoked as usual) | 3e2f050 | `voucher-server/test/g5-issuer-nonce.test.ts` |
+| G5-D-02 | Low | A 402 was never recorded as used. | **fix written / tested** (voucher stream) | 3e2f050 | `voucher-server/test/g5-first-check.test.ts` |
+| G5-D-03 | Info | The forged-network record holds 10,000 networks. | **not fixed** (documented by the ported test) | — | `g5-first-check.test.ts` |
+| G5-D-10 | Low | `signatureVerify` also accepted an `ethereum` (keccak) proof. | **fix written / tested** (voucher stream) | 3e2f050 | `devnet/src/g5-signatory-proofs.test.ts` |
+| G5-D-11, G5-D-12 | Info | The proof text binds no chain or date; stale texts. | **not fixed** | — | `g5-signatory-proofs.test.ts` (record) |
+| G5-E-01 | Medium | `Coin.balances` without `limit` was priced as 1,000 rows and returned every holder. | **fix written / tested** (indexer stream; an API change: a list without a limit, or above 1,000 rows, is refused) | 4092b61 | `indexer/test/g5-gateway.test.mjs` |
+| G5-E-02 | Medium | A few addresses still held the public lane. | **fix written / tested** (indexer stream) | 4092b61 | `g5-gateway.test.mjs` |
+| G5-E-03 | Info | `refuseMixedFactories` relied on the factory row's id. | **fix written / tested** with G5-E-04 (reads `FACTORY_PROGRAM`) | 4092b61 | `indexer/test/g5-g3e01-backfill-guard.test.cjs` |
+| G5-E-04 | Low | After migration `1796500000000`, `RemoveMeme` no longer removed Classic coins created before it. | **fix written / tested** against a stand-in database (not real Postgres) | 4092b61 | `indexer/test/g5-processor.test.mjs`, `g5-g3e01-backfill-guard.test.cjs` |
+| G5-E-05 | Info | A held upload body was charged less when the client hung up before the deadline. | **fix written / tested** (indexer stream) | 4092b61 | `pinata-proxy/test/g5-upload.test.cjs` |
+| G5-E-06 | Low | 16 reading slots, 2 per IPv4 address. | **fix written / tested**; IPv4 residual measured (a /24 shares 4 slots) | 4092b61 | `g5-upload.test.cjs` |
+| G5-E-07 | Low | An `X-Forwarded-For` entry with a port was not parsed. | **fix written / tested** | 4092b61 | `g5-upload.test.cjs` |
+| G5-FE-01 | Info | Decisions at a head block up to 5 blocks stale. | **not fixed** (the estimate refuses before signing) | — | none |
+| G5-FE-02, G5-FE-04 | Info | Copy after a full reclaim (the Stuck line; what a holder can claim). | **fix written / tested** (site stream) | 41b8cda | `frontend/test/g5-site.test.ts` |
+| G5-FE-03 | Low | `SMALL_AMOUNTS` said every payout below the deposit adds up across launches. | **fix written / tested** (terms v6: only trade and refund payouts; creator fees and reclaimed shares per launch) | f0c5282 | `frontend/test/disclosures.test.ts` |
+| G5-FE-05 | Info | `SnipeBought` loading was treated as zero. | **fix written / tested** (site stream) | 41b8cda | `g5-site.test.ts` |
+| G5-FE-06 | Info | (a) the pause sentence (G5-A3); (b) `ADMIN_POWERS` missed the graduation terms; (c) two hashed texts both labelled v5. | **fix written / tested** (terms v6) | f0c5282 | `disclosures.test.ts`, `admin-timelock.test.ts`, `g3-terms-vs-contract.test.ts` |
+| G5-FE-07 | Info | A 200 answer carrying GraphQL errors was cached for 15 s. | **fix written / tested** for error answers; case variants of one id are still separate cache entries | 41b8cda | `g5-site.test.ts` |
+| G5-FE-08 | Low | Past 60 keyed queries a minute, the server's indexer queries fell to the public lane of its own address. | **fix written / tested** (site stream: `x-client-address` sent, the global bucket removed) | 41b8cda | `g5-site.test.ts` |
+| G5-FE-09 | Info | `SpawnPending` matched by creator only. | **not fixed** | — | none |
+
+The terms are now `tokenator-curve-terms-v6`, so new launches record a new `terms_hash`. v6
+changes `GRADUATION_DELAY_RISK` (G5-A1), `STUCK_POOL_RISK` (G5-A2), `SMALL_AMOUNTS` (G5-FE-03),
+`LAUNCH_FEE_AND_CAPS` (G5-A3) and `ADMIN_POWERS` (G5-FE-06).
+
+**G6 gate, 2026-12-08, at `7efeaf0`** (all four streams merged; logs in the round's proof folder):
+
+| Check | Result |
+|---|---|
+| `cargo build --release --locked` | ok |
+| gtest, default build | 309 passed, 0 failed, 8 ignored |
+| gtest, `TOKENATOR_MAINNET_WASM=1` | 309 passed, 0 failed, 8 ignored |
+| `cargo clippy --release --all-targets` | no warnings |
+| `code_size.rs` | launchpad 498,601 instrumented (25,687 below the node's limit) |
+| `scripts/wasm-hashes.sh`, then `--check` | regenerated (launchpad sha256 `2aba5196…`, code id `0xb8b132be…`); `--check` matches |
+| voucher-server: typecheck, tests | 163 / 163 |
+| devnet: typecheck, tests | 21 / 21 |
+| frontend: tsc, lint, tests, build | ok; 260 passed, 1 skipped |
+| indexer | 154 passed, 2 skipped |
+| pinata-proxy: build, tests | 96 + 21 passed |
+| Gear 2.1.1 dev node: `deploy:local` with `target/deploy/` (the hashed wasm) | ok, no `CodeTooLarge`; the token code id equals `wasm-hashes.txt` |
+| `pnpm smoke` | `SMOKE OK` (launch fee, anti-snipe refusal, timelock refusal and cancel, buy, sell, sell-out, 11 graduation steps, LP burned) |
+| `pnpm g5:contest 60 6` (G5's run: 6 contests, 2 blocks apart) | 6 of 6 contested; the deadline moved 19 blocks, the time from `Ready` to the last contest (G5 on `93cb9b6`: 6) |
+| `pnpm g5:contest 60 4 25` | 4 of 4 contested; the deadline moved 105 blocks (27 + 26 + 26 + 26), the contested time |
+
+Not run in this gate: the browser flows, the Docker images, the indexer against the node (it ran on
+2026-12-05), `gasless` with the voucher server and keeper on the node (2026-12-04 and 2026-12-05),
+and the indexer migrations on real Postgres.

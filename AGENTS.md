@@ -31,8 +31,10 @@ is Classic only.
   node and the re-check's live attack scripts. On 2026-12-08 the G4 branch passed `deploy:local`
   and `smoke` on 2.1.1, after a size pass: with the names merge the launchpad had grown past
   Gear's limit on instrumented code (524,288 bytes; the upload failed with `CodeTooLarge`), which
-  gtest does not check. `launchpad/tests/code_size.rs` checks it now. **Not** run on a node: the
-  browser flows. The Docker images were not built.
+  gtest does not check. `launchpad/tests/code_size.rs` checks it now. Later on 2026-12-08 the G6
+  branch (`7efeaf0`) passed the full gate: both gtest builds, every service suite, the wasm
+  hashes, and `deploy:local`, `smoke` and the G5-A1 live check on 2.1.1 (the record's last
+  section). **Not** run on a node: the browser flows. The Docker images were not built.
 - **One external audit, of the code before its fixes.** An external audit reviewed commit
   `d00963e` on 2026-12-03. `docs/audit-2026-12-03-fixes.md` lists every finding, its fix, the
   owners' decision of 2026-12-04 where there was one, and the test for it. A re-check of the fix
@@ -40,6 +42,8 @@ is Classic only.
   partly fixed, 2 accepted and 1 (C-02, RivrDEX's key) not fixed, and reported new findings
   (RCA-01 to RCG-05, one Critical). The fixes for those are in progress; the record's section
   "Re-check of 2026-12-04" gives the status of each, and none is fixed until it passes the gate.
+  Two later reviews of this branch (G3, 2026-12-06; G5, 2026-12-08) and the fix rounds after
+  them (G4, G6) are in the record's last two sections; nobody has re-reviewed the G6 fixes yet.
   `docs/OPERATIONS.md` covers keys, the admin timelock and monitoring.
   `docs/audit/audit-2026-12.md` is an earlier internal AI-assisted review.
 - **Never use real keys.** Local testing needs only the node's built-in dev accounts
@@ -130,7 +134,7 @@ Invariants that must always hold:
 # with --manifest-path, or the wasm link fails with undefined gr_* symbols.
 cd contracts/launchpad
 ./scripts/build-vendor-wasm.sh          # clones vara-amm and awesome-sails into ../../vendor
-cargo test --release                    # expect 284 passed, 0 failed, 8 ignored (slow scale runs
+cargo test --release                    # expect 309 passed, 0 failed, 8 ignored (slow scale runs
                                         # and the fuzz's stall map)
 # Same suite against the code that runs on Vara mainnet (RivrDEX factory and pair, wVARA).
 # Read-only fetch, no key: writes tests-wasm/mainnet_*.wasm after checking the code ids.
@@ -140,10 +144,10 @@ cargo clippy --release --all-targets    # expect no warnings
 ./scripts/wasm-hashes.sh --check        # needs binaryen 132, python3, rsync; builds in /tmp/tokenator-wasm-build;
                                         # the wasm lands in target/deploy/ and matches wasm-hashes.txt
 
-cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 151 pass
-cd ../indexer && npm ci && npm test                                      # 143 pass
-cd ../pinata-proxy && npm ci && npm run build && npm test                # 93 + 13 pass
-cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 249 pass, 1 skipped
+cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 163 pass
+cd ../indexer && npm ci && npm test                                      # 154 pass, 2 skipped
+cd ../pinata-proxy && npm ci && npm run build && npm test                # 96 + 21 pass
+cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 260 pass, 1 skipped
 ```
 
 In `frontend`, `tsc` errors of the form `TS2307 … .svg/.webp` disappear after one build.
