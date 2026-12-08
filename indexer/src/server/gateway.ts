@@ -27,11 +27,38 @@ const contentType: {
  * (RCE-03); every error the gateway or the server returns is JSON (RCE-04); in production only
  * POST /graphql and CORS preflights are served, and preflights count against the rate (RCE-12).
  *
+ * G3 review of 2026-12-08: every client also has a budget of response bytes per minute, per
+ * address and per IPv6 /48 (RCE-01); requests with the trusted token go to their own server
+ * process with its own database pool, so slow public queries cannot hold the frontend's
+ * connections (RCE-02); and the trusted lane has a rate of its own, per end user when the
+ * trusted caller names one, so that requests made on behalf of visitors stay bounded (RCF-07).
+ *
  * Plain node:http, no dependency. The upstream must listen on an address that is not public.
  */
 export interface GatewayOptions {
   upstreamPort: number;
   upstreamHost: string;
+  /**
+   * Port of a second server process for requests with the trusted token, with its own database
+   * pool and statement timeout (RCE-02). Unset: they share the public upstream.
+   */
+  trustedUpstreamPort?: number;
+  /** Trusted requests in flight at once on their own upstream (with `trustedUpstreamPort`). */
+  trustedMaxConcurrent: number;
+  /**
+   * Requests per minute (and burst) of the trusted lane as a whole, and per end user named in
+   * `x-client-address` by the trusted caller (RCF-07): a server that queries on behalf of
+   * visitors cannot be made to send an unbounded number of queries.
+   */
+  trustedRequestsPerMinute: number;
+  trustedBurst: number;
+  /**
+   * Response bytes per minute per client address, and per network (IPv6 /48); a client whose
+   * budget is spent is refused until it refills (RCE-01). The budget also allows one burst of
+   * that many bytes.
+   */
+  responseBytesPerMinute: number;
+  networkResponseBytesPerMinute: number;
   /** Request body cap (bytes). */
   maxRequestBytes: number;
   /** Response body cap (bytes); a larger answer is cut off upstream and replaced by an error. */
@@ -80,6 +107,15 @@ export interface GatewayOptions {
 
 export const GATEWAY_DEFAULTS: Omit<GatewayOptions, "upstreamPort"> = {
   upstreamHost: "127.0.0.1",
+  trustedMaxConcurrent: 8,
+  // The frontend's server renders a token page with one query; a visitor's tab polls about 30
+  // a minute from the browser, which is the public lane.
+  trustedRequestsPerMinute: 3000,
+  trustedBurst: 300,
+  // A tab of the curve board polls about 30 answers of at most 2.4 MB a minute; real answers
+  // are a small fraction of the priced size. One address can still take a 4 MiB answer at once.
+  responseBytesPerMinute: 32 * 1024 * 1024,
+  networkResponseBytesPerMinute: 128 * 1024 * 1024,
   maxRequestBytes: 64 * 1024,
   maxResponseBytes: 8 * 1024 * 1024,
   // A browser tab of the curve pages polls about 30 requests a minute; many users can share
@@ -164,15 +200,14 @@ export class RateLimiter {
   private readonly perMs: number;
 
   constructor(
-    requestsPerMinute: number,
+    perMinute: number,
     private readonly burst: number,
     private readonly now: () => number = Date.now
   ) {
-    this.perMs = requestsPerMinute / 60_000;
+    this.perMs = perMinute / 60_000;
   }
 
-  /** Takes one token; returns 0 when allowed, else the milliseconds until the next token. */
-  take(key: string): number {
+  private bucket(key: string) {
     const now = this.now();
     let b = this.buckets.get(key);
     if (b) {
@@ -186,11 +221,31 @@ export class RateLimiter {
     if (this.buckets.size > MAX_TRACKED_CLIENTS) {
       this.buckets.delete(this.buckets.keys().next().value as string);
     }
+    return b;
+  }
+
+  /** Takes one token; returns 0 when allowed, else the milliseconds until the next token. */
+  take(key: string): number {
+    const b = this.bucket(key);
     if (b.tokens >= 1) {
       b.tokens -= 1;
       return 0;
     }
     return Math.ceil((1 - b.tokens) / this.perMs);
+  }
+
+  /**
+   * A budget of units spent after the fact (response bytes, RCE-01): 0 while anything is left,
+   * else the milliseconds until something is. `spend` may take it below zero; the client then
+   * waits until it has refilled past zero.
+   */
+  wait(key: string): number {
+    const b = this.bucket(key);
+    return b.tokens > 0 ? 0 : Math.ceil((1 - b.tokens) / this.perMs);
+  }
+
+  spend(key: string, units: number) {
+    this.bucket(key).tokens -= units;
   }
 
   get size() {
@@ -324,10 +379,16 @@ class Counter {
 export function createGateway(options: GatewayOptions): http.Server {
   const o = options;
   const limiter = new RateLimiter(o.requestsPerMinute, o.burst);
+  const trustedLimiter = new RateLimiter(o.trustedRequestsPerMinute, o.trustedBurst);
+  const bytes = new RateLimiter(o.responseBytesPerMinute, o.responseBytesPerMinute);
+  const networkBytes = new RateLimiter(o.networkResponseBytesPerMinute, o.networkResponseBytesPerMinute);
   const trusted = o.trustedClientToken ? digest(o.trustedClientToken) : undefined;
   const isTrusted = (header: string | string[] | undefined) =>
     trusted !== undefined && typeof header === "string" && timingSafeEqual(digest(header), trusted);
-  const reserved = trusted ? Math.min(o.trustedReservedSlots, Math.floor(o.maxConcurrent / 4)) : 0;
+  // With an upstream of its own the trusted lane needs no slots of the public one (RCE-02).
+  const ownLane = trusted !== undefined && o.trustedUpstreamPort !== undefined;
+  const reserved =
+    trusted && !ownLane ? Math.min(o.trustedReservedSlots, Math.floor(o.maxConcurrent / 4)) : 0;
   const active = new Counter();
   const reading = new Counter();
   let lastRefusalLog = 0;
@@ -364,8 +425,23 @@ export function createGateway(options: GatewayOptions): http.Server {
       req.resume();
     };
 
-    // Every request costs a token, CORS preflights included (RCE-12).
-    const wait = privileged ? 0 : limiter.take(key);
+    // Every request costs a token, CORS preflights included (RCE-12). A trusted request costs one
+    // of the trusted lane's, and one of the end user's it names, if any (RCF-07).
+    let wait: number;
+    if (privileged) {
+      const endUser = req.headers["x-client-address"];
+      const user = typeof endUser === "string" ? normalizeAddress(endUser.split(",")[0]) : undefined;
+      // The end user first: a visitor over its own rate spends nothing of the lane's.
+      wait = (user ? limiter.take(user) : 0) || trustedLimiter.take("\0trusted");
+    } else {
+      wait = limiter.take(key);
+    }
+    // A client whose response bytes are spent waits for them to refill (RCE-01).
+    const spent = privileged || wait > 0 ? 0 : bytes.wait(key) || networkBytes.wait(networkOf(key));
+    if (spent > 0) {
+      drop();
+      return refuse(res, 429, "RESPONSE_BUDGET", "Too many response bytes this minute, retry shortly", spent);
+    }
     if (wait > 0) {
       const now = Date.now();
       if (o.log && now - lastRefusalLog > 10_000) {
@@ -512,15 +588,29 @@ export function createGateway(options: GatewayOptions): http.Server {
     privileged: boolean,
     body: Buffer
   ) => {
-    const limit = privileged ? o.maxConcurrent : o.maxConcurrent - reserved;
-    if (active.total >= limit) {
-      return refuse(res, 503, "BUSY", "Server busy, retry shortly", 1000);
-    }
-    if (!privileged && active.get(key) >= o.maxConcurrentPerClient) {
-      return refuse(res, 429, "PARALLEL_LIMIT", "Too many parallel requests", 1000);
-    }
     const slot = privileged ? "\0trusted" : key;
+    if (privileged && ownLane) {
+      if (active.get(slot) >= o.trustedMaxConcurrent) {
+        return refuse(res, 503, "BUSY", "Server busy, retry shortly", 1000);
+      }
+    } else {
+      // Trusted requests on their own lane are not in the public total.
+      const publicTotal = active.total - (ownLane ? active.get("\0trusted") : 0);
+      const limit = privileged ? o.maxConcurrent : o.maxConcurrent - reserved;
+      if (publicTotal >= limit) {
+        return refuse(res, 503, "BUSY", "Server busy, retry shortly", 1000);
+      }
+      if (!privileged && active.get(key) >= o.maxConcurrentPerClient) {
+        return refuse(res, 429, "PARALLEL_LIMIT", "Too many parallel requests", 1000);
+      }
+    }
     active.add(slot);
+    // Response bytes are charged to the client as they arrive from the server, cut or not (RCE-01).
+    const charge = (n: number) => {
+      if (privileged) return;
+      bytes.spend(key, n);
+      networkBytes.spend(networkOf(key), n);
+    };
     let released = false;
     const release = () => {
       if (released) return;
@@ -533,7 +623,7 @@ export function createGateway(options: GatewayOptions): http.Server {
     for (const [name, value] of Object.entries(req.headers)) {
       if (
         !HOP_BY_HOP.has(name) &&
-        !["accept-encoding", "host", "x-api-key"].includes(name) &&
+        !["accept-encoding", "host", "x-api-key", "x-client-address"].includes(name) &&
         value !== undefined
       ) {
         headers[name] = value;
@@ -544,7 +634,7 @@ export function createGateway(options: GatewayOptions): http.Server {
 
     const upstream = http.request({
       host: o.upstreamHost,
-      port: o.upstreamPort,
+      port: privileged && ownLane ? o.trustedUpstreamPort : o.upstreamPort,
       method: req.method,
       path: req.url,
       headers,
@@ -567,6 +657,7 @@ export function createGateway(options: GatewayOptions): http.Server {
       up.on("data", (chunk: Buffer) => {
         if (cut) return;
         size += chunk.length;
+        charge(chunk.length);
         if (size > o.maxResponseBytes) {
           cut = true;
           up.destroy();

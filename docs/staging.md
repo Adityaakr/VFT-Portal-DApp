@@ -96,9 +96,10 @@ allows the origins of the build-time `NEXT_PUBLIC_*` values.
 | `GQL_PORT` | public port of the gateway |
 | `GQL_UPSTREAM_PORT` | default `GQL_PORT + 1`; the GraphQL server behind the gateway listens there. Never publish it. |
 | `GQL_TRUST_PROXY_HOPS` | **required**: `1` on Railway. `serve:prod` refuses to start without it. To check it, set `GQL_LOG_CLIENT_ADDRESS=yes`, send a request with `X-Forwarded-For: 198.51.100.1` and confirm the gateway's "POST from <address>" line shows your real address; then remove `GQL_LOG_CLIENT_ADDRESS`. |
-| `GQL_TRUSTED_CLIENT_TOKEN` | optional, at least 32 characters, same value as the frontend's. Requests that send it as `x-api-key` skip the per-client limits. |
+| `GQL_TRUSTED_CLIENT_TOKEN` | optional, at least 32 characters, same value as the frontend's. Requests that send it as `x-api-key` skip the per-client limits and go to a second GraphQL server with its own database pool, on `GQL_TRUSTED_UPSTREAM_PORT` (default `GQL_UPSTREAM_PORT + 1`; never publish it). The trusted lane has its own rate (`GQL_TRUSTED_RATE_LIMIT_PER_MINUTE` 3000, `GQL_TRUSTED_RATE_LIMIT_BURST` 300) and `GQL_TRUSTED_MAX_CONCURRENT` 8; a visitor named in `x-client-address` is held to the per-client rate. |
 | `GQL_RATE_LIMIT_PER_MINUTE` 600, `GQL_RATE_LIMIT_BURST` 120, `GQL_MAX_CONCURRENT_PER_CLIENT` 4, `GQL_MAX_CONCURRENT` 16, `GQL_MAX_REQUEST_BYTES` 65536, `GQL_MAX_RESPONSE_BYTES` 8388608, `GQL_REQUEST_TIMEOUT_MS` 20000, `GQL_BODY_TIMEOUT_MS` 5000, `GQL_MAX_READING_PER_CLIENT` 8, `GQL_MAX_READING` 1024, `GQL_TRUSTED_RESERVED_SLOTS` 4 | optional limits; the defaults are shown |
-| `GQL_DB_CONNECTION_POOL_SIZE` | default 5. Keep this pool + the processor's connections + 5 below Postgres `max_connections`. |
+| `GQL_RESPONSE_BYTES_PER_MINUTE` 33554432, `GQL_NETWORK_RESPONSE_BYTES_PER_MINUTE` 134217728 | response bytes per client address, and per IPv6 /48, per minute; past it `429 RESPONSE_BUDGET` |
+| `GQL_PUBLIC_DB_POOL_SIZE` 5 (or `GQL_DB_CONNECTION_POOL_SIZE`), `GQL_PUBLIC_STATEMENT_TIMEOUT_MS` 1000, `GQL_TRUSTED_DB_POOL_SIZE` 3, `GQL_TRUSTED_STATEMENT_TIMEOUT_MS` 5000 | one pool per lane. Keep both pools + the processor's connections + 5 below Postgres `max_connections`. |
 
 ### pinata-proxy — Railway staging
 

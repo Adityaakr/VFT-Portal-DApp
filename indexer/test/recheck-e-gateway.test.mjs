@@ -64,18 +64,19 @@ test('RCE-02 inverted: 16 stalled bodies from 4 client buckets hold no slot; hon
   }
 })
 
-test('RCE-02 (reserve): with every upstream slot busy, the trusted key still gets one of its 4 reserved slots', async () => {
+test('RCE-02 (own lane): with every public slot busy, the trusted key still gets through on its own upstream', async () => {
   const TOKEN = 't'.repeat(40)
-  // Every SELECT takes 3 s; 12 clients fill the 12 slots open to everyone (16 minus 4 reserved).
+  // Every SELECT takes 3 s; 16 clients fill the 16 public slots. Since the G3 review (RCE-02) the
+  // trusted key has a server process and database pool of its own, so no public slot is kept for it.
   const stack = await startStack(4435, { GQL_TRUST_PROXY_HOPS: '1', FAKE_PG_ROWS: '1', FAKE_PG_DELAY_MS: '3000', GQL_TRUSTED_CLIENT_TOKEN: TOKEN })
   try {
     const slow = (i, headers = {}) => post(stack.url, { query: `{transfers(limit:1,offset:${i}){id}}` }, { 'x-forwarded-for': `198.51.100.${i + 1}`, ...headers }).then((r) => r.status)
-    const held = Array.from({ length: 12 }, (_, i) => slow(i))
+    const held = Array.from({ length: 16 }, (_, i) => slow(i))
     await sleep(800)
     const busy = await slow(50)
     const started = Date.now()
     const trusted = await slow(60, { 'x-api-key': TOKEN })
-    console.log(`RECHECK RCE-02 12 slots busy: the next client gets ${busy}; the trusted key gets ${trusted} after ${Date.now() - started} ms`)
+    console.log(`RECHECK RCE-02 16 slots busy: the next client gets ${busy}; the trusted key gets ${trusted} after ${Date.now() - started} ms`)
     assert.equal(busy, 503)
     assert.equal(trusted, 200)
     assert.deepEqual([...new Set(await Promise.all(held))], [200])

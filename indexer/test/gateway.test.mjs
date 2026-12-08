@@ -201,7 +201,10 @@ test('the upstream GraphQL server listens on the gateway\'s upstream host only (
   const p = upstreamProcess(c, '/x/bin/run.js', { PATH: process.env.PATH, GQL_UPSTREAM_HOST: '0.0.0.0' })
   assert.equal(p.env.GQL_PORT, '4351')
   assert.equal(p.env.GQL_UPSTREAM_HOST, '127.0.0.1') // the gateway's host, not the environment's
-  assert.deepEqual(p.args.slice(-SERVER_FLAGS.length - 1), ['/x/bin/run.js', ...SERVER_FLAGS])
+  // the public lane: SERVER_FLAGS with a 1 s statement timeout and its own pool (G3 review, RCE-02)
+  const { serverFlags } = await import('../lib/server/config.js')
+  assert.deepEqual(p.args.slice(-SERVER_FLAGS.length - 1), ['/x/bin/run.js', ...serverFlags(1000)])
+  assert.equal(p.env.GQL_DB_CONNECTION_POOL_SIZE, '5')
   const preload = p.args.slice(0, p.args.indexOf('/x/bin/run.js'))
   assert.equal(preload[0], '--require')
   assert.ok(existsSync(preload[1]), preload[1])
