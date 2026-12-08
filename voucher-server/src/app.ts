@@ -117,6 +117,14 @@ export type VoucherRoute = {
 	 */
 	firstVerifications?: SlidingCap
 	/**
+	 * Networks that sent a signature that did not verify, in the last minute. A network keeps its
+	 * place on `firstVerifications` until it does: a creator whose first, valid request was
+	 * refused (402, the wallet was not funded yet) retries on that budget, not behind a flood on
+	 * the shared one (G3-D-06). What a network can take from it stays bounded by `networkChecks`
+	 * and `blockChecks`. Unset: only a network's first check of the minute uses it.
+	 */
+	forged?: SlidingCap
+	/**
 	 * `off`: no voucher is issued (503 SPONSORSHIP_OFF) and nothing else is looked at. The default
 	 * in production until the owners turn sponsorship on (owner decision OD-11, re-check RCD-08).
 	 */
@@ -234,7 +242,7 @@ export function createHandler(deps: AppDeps) {
 			// The network's and its block's share first, then the global budget: a distributed
 			// sender exhausts its own blocks, not everyone's (re-check RCD-01).
 			const { network, block } = ipNetworks(ip)
-			const first = v.networkChecks.count(network) === 0
+			const first = v.forged ? v.forged.count(network) === 0 : v.networkChecks.count(network) === 0
 			if (!v.networkChecks.allow(network) || !v.blockChecks.allow(block)) {
 				throw new HttpError(429, 'too many requests from this network, slow down')
 			}
@@ -242,6 +250,7 @@ export function createHandler(deps: AppDeps) {
 			if (!budget.allow('all')) throw new HttpError(503, 'sponsorship is busy, try again later')
 			const request = { chain: v.genesis, launchpad: v.launchpad, address: spender, timestamp: timestamp as number }
 			if (!verifySponsorSignature(request, body.signature)) {
+				v.forged?.allow(network)
 				throw new HttpError(401, 'invalid signature')
 			}
 			// A voucher pays gas, never value: a wallet that cannot pay the launch fee would only get

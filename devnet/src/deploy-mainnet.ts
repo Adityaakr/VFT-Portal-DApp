@@ -6,6 +6,7 @@
  *   ADMIN_SEED_FILE=./deployer.seed            # chmod 600; or ADMIN_SEED='…' (leaks into history)
  *   FINAL_ADMIN=<2-of-3 multisig address>      # required: the admin after the handover (M-22)
  *   FINAL_ADMIN_SIGNATORIES=<a>,<b>,<c>        # required: its three signatories, checked against it
+ *   FINAL_ADMIN_SIGNATORY_PROOFS=<sa>,<sb>,<sc> # required: each signatory's signature of the proof text (G3-D-07)
  *   TREASURY=<address> RAISE_TARGET_VARA=1414000 LAUNCH_FEE_VARA=<1..100> \
  *   [GRADUATION_FEE_VARA=…] [RESERVE_VARA=5000] [MAX_LAUNCHES_PER_DAY=200] \
  *   [SNIPE_WINDOW_BLOCKS=100] [SNIPE_MAX_BUY_BPS=100] [CREATOR_MAX_BPS=500] \
@@ -34,9 +35,14 @@
  *
  * FINAL_ADMIN must be the 2-of-3 multisig of FINAL_ADMIN_SIGNATORIES (owners' decision
  * 2026-12-04, M-22): the script derives the multisig address itself and stops on any mismatch.
+ * Each signatory must also prove it holds its key (G3-D-07): FINAL_ADMIN_SIGNATORY_PROOFS lists,
+ * in the same order, each one's signature of the text the script prints when a proof is missing
+ * (`signatoryProofMessage`), made with polkadot.js apps "Sign and verify", the extension or
+ * `subkey sign`. Without proofs a mistyped key that happens to be a curve point would pass, and a
+ * 2-of-3 would silently be a 2-of-2.
  */
 import { GearKeyring, HexString, generateCodeHash } from '@gear-js/api'
-import { decodeAddress } from '@polkadot/util-crypto'
+import { cryptoWaitReady, decodeAddress } from '@polkadot/util-crypto'
 import { u8aToHex } from '@polkadot/util'
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -47,6 +53,8 @@ import {
 	DEV_ACCOUNTS,
 	multisigProblem,
 	multisigDepositWarnings,
+	signatoryProofMessage,
+	signatoryProofProblem,
 	devKeyProblem,
 	launchFeeProblem,
 	pairCodeProblems,
@@ -149,6 +157,17 @@ async function main() {
 	const signatories = env('FINAL_ADMIN_SIGNATORIES').split(',')
 	const multisig = multisigProblem(finalAdmin, signatories, hexOf(admin), devKeys)
 	if (multisig) throw new Error(multisig)
+	await cryptoWaitReady()
+	const proofs = process.env.FINAL_ADMIN_SIGNATORY_PROOFS?.trim()
+	if (!proofs) {
+		throw new Error(
+			`set FINAL_ADMIN_SIGNATORY_PROOFS: each signatory, in the order of FINAL_ADMIN_SIGNATORIES, signs the text\n` +
+				`  ${signatoryProofMessage(finalAdmin)}\n` +
+				'(polkadot.js apps: Developer > Sign and verify; or subkey sign) and the three signatures are listed, comma-separated (G3-D-07)'
+		)
+	}
+	const proofProblem = signatoryProofProblem(finalAdmin, signatories, proofs.split(','))
+	if (proofProblem) throw new Error(proofProblem)
 	const settings = readSettings()
 
 	// A new deployment must not overwrite the record of an earlier one.

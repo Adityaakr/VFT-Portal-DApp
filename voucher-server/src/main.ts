@@ -116,6 +116,8 @@ async function main() {
 	const verifications = new SlidingCap(1000, cfg.signatureChecksPerSecond)
 	// A network's first check in the minute: a CPU ceiling, not a share (RCD-01).
 	const firstVerifications = new SlidingCap(1000, cfg.signatureChecksPerSecond * 5)
+	// Networks that sent a forged signature this minute lose their place on it (G3-D-06).
+	const forged = new SlidingCap(60_000, 1)
 	// Gas sponsorship is off in production unless the owners turn it on (OD-11, RCD-08).
 	const sponsorship = cfg.sponsorship ?? (production ? 'off' : 'on')
 	if (runApi) {
@@ -366,6 +368,7 @@ async function main() {
 			blockChecks,
 			verifications,
 			firstVerifications,
+			forged,
 			sponsorship,
 			turnstile,
 			launchFee: (spender) => launchFee.check(spender),
