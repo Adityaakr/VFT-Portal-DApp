@@ -11,14 +11,19 @@
 //! - `unique_skeleton` folds less (`rn` stays `rn`, `5` stays `5`), and is used for the
 //!   uniqueness keys, so honest names such as `Burn` and `Bum` or symbols `CAT5` and `CATS` do
 //!   not take each other's place. A word made only of digits is a number and keeps its digits in
-//!   a key, so `Route 66` and `Route 88`, or `1984` and `1964`, are two names (G3-C-01).
+//!   a key, so `Route 66` and `Route 88`, or `1984` and `1964`, are two names (G3-C-01); so is a
+//!   number written with `O` or `I` (`I984` is `1984`), and two or more digits glued to a word
+//!   (`Route66` is `Route 66`; G5-C-03).
 //!
 //! The reserved check is strict (RCC-02, owners' choice of the re-check's stricter rules): next to
 //! the exact brands and tickers it refuses a brand with a doubled or one changed letter (`Vaara`,
 //! `Teether`, `Etherium`, `Binanse`), a ticker spelled with separators (`B.T.C`, `E T H`), a ticker
 //! with the affixes of wrapped and staked tokens (`BTCB`, `sBTC`, `cbBTC`, `wstETH`, `mSOL`), the
-//! unit `Ether`, and a brand split into words with a plural (`Bit Coins`). What it still lets
-//! through, on purpose, is listed in `names/tests/g3_names_cases.rs`.
+//! unit `Ether`, and a brand split into words with a plural (`Bit Coins`). Doubled letters count
+//! anywhere in a word, and one edit in a part of a word that its case or digits set apart
+//! (`VaaraCat`, `EtheriumCat`, `Binanse2`; G5-C-01). A symbol may not end with a ticker after a
+//! few letters (`OSETH`, `SOLVBTC`; G5-C-02). What it still lets through, on purpose, is listed in
+//! `names/tests/g3_names_cases.rs` and `names/tests/g5_names_attacks.rs`.
 #![no_std]
 
 extern crate alloc;
@@ -67,16 +72,53 @@ pub fn unique_skeleton(s: &str) -> String {
     fold(s, false)
 }
 
-/// The letters of `s` with every run of one letter cut to one (`vvaara` to `vara`).
-fn squeezed(s: &str) -> impl Iterator<Item = u8> + '_ {
-    let b = s.as_bytes();
-    b.iter().enumerate().filter(move |(i, c)| *i == 0 || b[i - 1] != **c).map(|(_, c)| *c)
+/// Whether `word` contains `brand`, some of its letters perhaps doubled (`Vaara`, `Vvara`,
+/// `Teether`, `Kusamma`), also glued to anything (`VaaraCat`, `XVaara`, `Rivvr2`, `TeetherCash`;
+/// G5-C-01). Each run of one letter in the brand must be met by a run at least as long, so
+/// `Triple` does not hold `ripple`. Both are folded as `fold_letters(_, true)`, so `vv` stays two
+/// `v` here.
+fn holds_doubled(word: &[u8], brand: &[u8]) -> bool {
+    (0..word.len()).any(|start| {
+        let (mut i, mut j) = (start, 0);
+        while j < brand.len() {
+            let c = brand[j];
+            let run = brand[j..].iter().take_while(|&&b| b == c).count();
+            let have = word[i..].iter().take_while(|&&b| b == c).count();
+            if have < run {
+                return false;
+            }
+            i += have;
+            j += run;
+        }
+        true
+    })
 }
 
-/// Whether `word` is `brand` with doubled letters (`Vaara`, `Vvara`, `Teether`, `Kusamma`). Both are
-/// compared as `fold_letters(_, true)` with runs cut, so `vv` stays two `v` here.
-fn doubled_brand(word: &str, brand: &str) -> bool {
-    squeezed(word).eq(squeezed(brand))
+/// Whether a word that its case or digits cut into parts (`VaaraCat` is `Vaara` and `Cat`,
+/// `XVaara` is `X` and `Vaara`, `Binanse2` is `Binanse` and `2`) has a part that is a brand of six
+/// letters or more with one edit (`EtheriumCat`, `XBinanse`, `Binanse2`; G5-C-01). A word in one
+/// case and without digits is one part, checked as a whole by `word_is_brand`.
+fn part_is_edited_brand(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    let mut start = 0;
+    for i in 1..=b.len() {
+        let cut = i == b.len() || {
+            let (p, c) = (b[i - 1], b[i]);
+            p.is_ascii_digit() != c.is_ascii_digit()
+                || (p.is_ascii_lowercase() && c.is_ascii_uppercase())
+                || (p.is_ascii_uppercase() && c.is_ascii_uppercase() && b.get(i + 1).is_some_and(u8::is_ascii_lowercase))
+        };
+        if cut {
+            if i - start < b.len() {
+                let f = skeleton(&raw[start..i]);
+                if BRANDS_FOLDED.iter().any(|brand| brand.len() >= MIN_EDIT_BRAND && one_edit(f.as_bytes(), brand.as_bytes())) {
+                    return true;
+                }
+            }
+            start = i;
+        }
+    }
+    false
 }
 
 /// Whether `a` becomes `b` with one edit: a letter added, dropped, changed (but not the first
@@ -163,6 +205,23 @@ pub const TICKER_AFFIXES: [&str; 12] =
 pub const GLUED_AFFIXES: [&str; 17] =
     ["s", "r", "a", "b", "e", "h", "l", "m", "t", "v", "z", "cb", "wst", "ren", "frx", "jito", "re"];
 
+/// The prefixes of real staked, wrapped and bridged tokens of the tickers that are ordinary words,
+/// beyond `TICKER_AFFIXES` and `GLUED_AFFIXES`: `jupSOL`, `bonkSOL`, `BNSOL`, `xcDOT`, `nDOT`,
+/// `cDAI`, `sDAI`, `wxDAI` (G5-C-02). For that ticker only, so `Nada` and `Cada` stay.
+pub const WORD_TICKER_PREFIXES: [(&str, &[&str]); 3] = [
+    ("sol", &["jup", "bonk", "laine", "d", "j", "scn", "bb", "bn", "pico", "hub", "dao", "fwd", "phase"]),
+    ("dot", &["xc", "n", "q", "c", "lc"]),
+    ("dai", &["wx", "c", "sp", "yv"]),
+];
+
+/// Tickers a symbol may not end with after up to `SYMBOL_TICKER_SLACK` letters (`OSETH`, `EZETH`,
+/// `ANKRETH`, `SOLVBTC`, `PUMPBTC`; G5-C-02). The strong tickers among them may not begin one
+/// either (`BTCPUMP`, `BNBCHAIN`). For symbols only: names such as `Kenneth` and `Macbeth` stay.
+pub const SYMBOL_SUFFIX_TICKERS: [&str; 6] = ["tkn", "btc", "eth", "ksm", "bnb", "xrp"];
+
+/// Letters a symbol may have beside a ticker of `SYMBOL_SUFFIX_TICKERS` before it is refused.
+pub const SYMBOL_TICKER_SLACK: usize = 5;
+
 // The lists above, folded once by hand so the checks allocate nothing per entry (gas). The unit
 // test `folded_lists_match` checks each against `skeleton` / `unique_skeleton` of the list above.
 const FILLER_FOLDED: [&str; 6] = ["offlclal", "real", "the", "token", "coln", "orlglnal"];
@@ -182,6 +241,12 @@ const AFFIXES_FOLDED: [&str; 12] =
     ["x", "w", "st", "real", "offlclal", "classlc", "wrapped", "brldged", "staked", "orlglnal", "token", "coln"];
 const GLUED_FOLDED: [&str; 17] =
     ["s", "r", "a", "b", "e", "h", "l", "m", "t", "v", "z", "cb", "wst", "ren", "frx", "jlto", "re"];
+const WORD_TICKER_PREFIXES_FOLDED: [(&str, &[&str]); 3] = [
+    ("sol", &["jup", "bonk", "lalne", "d", "j", "scn", "bb", "bn", "plco", "hub", "dao", "fwd", "phase"]),
+    ("dot", &["xc", "n", "q", "c", "lc"]),
+    ("dal", &["wx", "c", "sp", "yv"]),
+];
+const SYMBOL_SUFFIX_FOLDED: [&str; 6] = ["tkn", "btc", "eth", "ksm", "bnb", "xrp"];
 
 fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty())
@@ -203,14 +268,27 @@ fn joined_words(s: &str) -> Vec<String> {
     out
 }
 
-/// Key of one word: a number keeps its digits (`66` is not `bb`), anything else is
-/// `unique_skeleton`.
+/// Key of one word. A number keeps its digits (`66` is not `bb`; G3-C-01), and so does a number
+/// written with look-alike letters (`I984` is `1984`, `42O` is `420`, `5l` is `51`; G5-C-03): digits
+/// and `O`, `o`, `I`, `i`, `l` only, starting with a digit or with more digits than letters, so
+/// `L0L` and `l0l` stay `lol`. Two digits or more glued to the end of a word are a number too
+/// (`Route66` is `Route 66`); one digit there may be a look-alike letter (`Pep3`). Anything else
+/// is `unique_skeleton`.
 fn key_word(word: &str) -> String {
-    if word.bytes().all(|b| b.is_ascii_digit()) {
-        String::from(word)
-    } else {
-        unique_skeleton(word)
+    let b = word.as_bytes();
+    let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
+    let number = digits > 0
+        && b.iter().all(|c| c.is_ascii_digit() || b"OoIil".contains(c))
+        && (b[0].is_ascii_digit() || 2 * digits > b.len());
+    if number {
+        return b.iter().map(|&c| if c.is_ascii_digit() { c as char } else if c == b'O' || c == b'o' { '0' } else { '1' }).collect();
     }
+    let tail = b.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    let mut key = unique_skeleton(&word[..word.len() - if tail >= 2 { tail } else { 0 }]);
+    if tail >= 2 {
+        key.push_str(&word[word.len() - tail..]);
+    }
+    key
 }
 
 /// Uniqueness key of a launch name.
@@ -266,7 +344,8 @@ fn ticker_with_affix(raw: &str, folded: &str, ticker: &str, title: bool) -> bool
         let after_ok = after.is_empty()
             || AFFIXES_FOLDED.contains(&after)
             || (!word_ticker && GLUED_FOLDED.contains(&after));
-        if (!before.is_empty() || !after.is_empty()) && after_ok && prefix_affixes(before) && !(exempt && at > 0) {
+        let real_prefix = WORD_TICKER_PREFIXES_FOLDED.iter().any(|(t, p)| *t == ticker && p.contains(&before));
+        if (!before.is_empty() || !after.is_empty()) && after_ok && (prefix_affixes(before) || real_prefix) && !(exempt && at > 0) {
             found = true;
             break;
         }
@@ -301,12 +380,12 @@ fn holds_strong_ticker(folded: &str) -> bool {
     STRONG_TICKERS_FOLDED.iter().any(|t| folded.len() <= t.len() + STRONG_TICKER_SLACK && folded.contains(t))
 }
 
-/// Whether one folded word is a brand: it contains one, or is one with doubled letters or (six
-/// letters on) one edit. `strong` is the word folded with 5/s but without rn/m and vv/w.
+/// Whether one folded word is a brand: it contains one, also with doubled letters, or (six letters
+/// on) is one with one edit. `strong` is the word folded with 5/s but without rn/m and vv/w.
 fn word_is_brand(folded: &str, strong: &str) -> bool {
     BRANDS_FOLDED.iter().any(|brand| {
         folded.contains(brand)
-            || doubled_brand(strong, brand)
+            || holds_doubled(strong.as_bytes(), brand.as_bytes())
             || (brand.len() >= MIN_EDIT_BRAND && one_edit(folded.as_bytes(), brand.as_bytes()))
     })
 }
@@ -354,7 +433,11 @@ pub fn name_reserved(name: &str) -> bool {
     }
     let is_affix = |j: Option<usize>| j.and_then(|j| folded.get(j)).is_some_and(|w| AFFIXES_FOLDED.contains(&w.as_str()));
     for (i, w) in folded.iter().enumerate() {
-        if word_is_brand(w, &fold_letters(&raw[i], true)) || holds_strong_ticker(w) || capital_run_is_ticker(&raw[i]) {
+        if word_is_brand(w, &fold_letters(&raw[i], true))
+            || part_is_edited_brand(&raw[i])
+            || holds_strong_ticker(w)
+            || capital_run_is_ticker(&raw[i])
+        {
             return true;
         }
         for ticker in TICKERS_FOLDED {
@@ -370,12 +453,16 @@ pub fn name_reserved(name: &str) -> bool {
 }
 
 /// Whether a symbol is reserved: it is or contains a brand (also with doubled letters or one
-/// edit), is a ticker, is a ticker with affixes or a version number, or holds a strong ticker
-/// (RCC-02).
+/// edit), is a ticker, is a ticker with affixes or a version number, holds a strong ticker
+/// (RCC-02), or ends with a ticker after a few letters (`OSETH`, `SOLVBTC`; G5-C-02).
 pub fn symbol_reserved(symbol: &str) -> bool {
     let s = skeleton(symbol);
+    let beside = |t: &str| s.len() > t.len() && s.len() <= t.len() + SYMBOL_TICKER_SLACK;
     word_is_brand(&s, &fold_letters(symbol, true))
+        || part_is_edited_brand(symbol)
         || holds_strong_ticker(&s)
+        || SYMBOL_SUFFIX_FOLDED.iter().any(|t| beside(t) && s.ends_with(t))
+        || STRONG_TICKERS_FOLDED.iter().any(|t| beside(t) && s.starts_with(t))
         || TICKERS_FOLDED.iter().any(|t| s == *t || ticker_with_affix(symbol, &s, t, false))
 }
 
@@ -607,6 +694,13 @@ mod tests {
         assert_eq!(strong(&STRONG_TICKERS), STRONG_TICKERS_FOLDED);
         assert_eq!(strong(&TICKER_AFFIXES), AFFIXES_FOLDED);
         assert_eq!(strong(&GLUED_AFFIXES), GLUED_FOLDED);
+        assert_eq!(strong(&SYMBOL_SUFFIX_TICKERS), SYMBOL_SUFFIX_FOLDED);
+        assert!(SYMBOL_SUFFIX_FOLDED.iter().all(|t| TICKERS_FOLDED.contains(t) && !WORD_TICKERS_FOLDED.contains(t)));
+        for ((t, p), (ft, fp)) in WORD_TICKER_PREFIXES.iter().zip(&WORD_TICKER_PREFIXES_FOLDED) {
+            assert_eq!(skeleton(t), *ft);
+            assert!(WORD_TICKERS_FOLDED.contains(ft));
+            assert_eq!(strong(p), fp.to_vec());
+        }
         // Every word ticker and strong ticker is on the ticker list.
         assert!(WORD_TICKERS_FOLDED.iter().chain(&STRONG_TICKERS_FOLDED).all(|t| TICKERS_FOLDED.contains(t)));
         // Name keys compare by `unique_skeleton`; `name_reserved` drops filler by `skeleton`. The
@@ -627,6 +721,15 @@ mod tests {
         for (a, b) in [("flnance", "blnance"), ("tether", "tether"), ("tlpple", "rlpple"), ("solar", "solana"), ("etherea", "ethereum")] {
             assert!(!one_edit(a.as_bytes(), b.as_bytes()), "{a} / {b}");
         }
-        assert!(doubled_brand("vaara", "vara") && doubled_brand("vvara", "vara") && !doubled_brand("trlple", "rlpple"));
+        let held = |w: &str, b: &str| holds_doubled(w.as_bytes(), b.as_bytes());
+        assert!(held("vaara", "vara") && held("vvara", "vara") && held("vaaracat", "vara") && held("xteethercash", "tether"));
+        assert!(!held("trlple", "rlpple") && !held("vra", "vara") && !held("tetter", "tether") && !held("var", "vara"));
+        for raw in ["XEtheriumCat", "Etherium2go", "XBinanse", "KusamaaInu", "SOLANNA2"] {
+            assert!(part_is_edited_brand(raw), "{raw}");
+        }
+        // One part: the whole word is `word_is_brand`'s.
+        for raw in ["Etherium", "ETHERIUM", "etheriumx", "EtheriumX9X", "McDonald"] {
+            assert_eq!(part_is_edited_brand(raw), raw == "EtheriumX9X", "{raw}");
+        }
     }
 }
