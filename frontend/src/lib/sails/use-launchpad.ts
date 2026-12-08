@@ -278,6 +278,7 @@ export const useLaunchpad = () => {
 		queryClient.invalidateQueries({ queryKey: ['vft-balance', token] })
 		queryClient.invalidateQueries({ queryKey: ['pending-payout', token] })
 		queryClient.invalidateQueries({ queryKey: ['payouts-of'] })
+		queryClient.invalidateQueries({ queryKey: ['reclaimed-owed', token] })
 	}
 
 	const launch = useCallback(
@@ -467,6 +468,34 @@ export const useLaunchpad = () => {
 		[account, program, canWrite]
 	)
 
+	/**
+	 * Books pool VARA that RivrDEX returned after the launch's pool was written off (`Reclaim`,
+	 * RCA-04, OD-4). Anyone may call it; it returns the VARA booked. `NotReclaimable` means
+	 * nothing could be attributed to this launch yet, and nothing changed.
+	 */
+	const reclaim = useCallback(
+		async (token: HexString): Promise<bigint> => {
+			const { account, program } = requireAccount()
+			const res = await run(program.launchpad.reclaim(token), account)
+			invalidate(token)
+			return BigInt(unwrap(res))
+		},
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+		[account, program, canWrite]
+	)
+
+	/** Pays the wallet its share of the VARA reclaimed for a launch it redeemed from (`ClaimReclaimed`). */
+	const claimReclaimed = useCallback(
+		async (token: HexString): Promise<bigint> => {
+			const { account, program } = requireAccount()
+			const res = await run(program.launchpad.claimReclaimed(token), account)
+			invalidate(token)
+			return BigInt(unwrap(res))
+		},
+		// eslint-disable-next-line react-hooks/exhaustive-deps
+		[account, program, canWrite]
+	)
+
 	const claimCreatorFees = useCallback(
 		async (token: HexString) => {
 			const { account, program } = requireAccount()
@@ -514,6 +543,8 @@ export const useLaunchpad = () => {
 		graduate,
 		reconcile,
 		unwind,
+		reclaim,
+		claimReclaimed,
 		claimCreatorFees,
 		claimPayout,
 		burnDeferredLp,
@@ -585,6 +616,17 @@ export const usePendingPayout = (token: HexString | undefined, who: HexString | 
 		enabled: isReady && !!token && !!who,
 		refetchInterval: CURVE.QUOTE_POLL_MS * 2,
 		queryFn: async () => BigInt(await program!.launchpad.pendingPayout(token!, who!).withAddress(ZERO_ADDRESS).call()),
+	})
+}
+
+/** Reclaimed VARA `who` can take now with `ClaimReclaimed` (`ReclaimedOwed`, RCA-04). */
+export const useReclaimedOwed = (token: HexString | undefined, who: HexString | undefined, enabled = true) => {
+	const { program, isReady } = useLaunchpad()
+	return useQuery({
+		queryKey: ['reclaimed-owed', token, who],
+		enabled: enabled && isReady && !!token && !!who,
+		refetchInterval: CURVE.QUOTE_POLL_MS * 2,
+		queryFn: async () => BigInt(await program!.launchpad.reclaimedOwed(token!, who!).withAddress(ZERO_ADDRESS).call()),
 	})
 }
 

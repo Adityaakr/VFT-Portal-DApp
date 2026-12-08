@@ -11,6 +11,7 @@ import { CURVE } from '@/lib/consts'
 import {
 	big,
 	canGraduateNow,
+	canReclaim,
 	canSell,
 	formatTokens,
 	formatVara,
@@ -29,12 +30,13 @@ import {
 import type { Launch } from '@/lib/sails/launchpad'
 import {
 	describeError,
+	useExistentialDeposit,
 	useLaunchpad,
 	useQuote,
 	useVaraBalance,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
-import { ALLOWANCE_RISK, sellApprovalText, stuckUnwindText } from '@/lib/curve/disclosures'
+import { ALLOWANCE_RISK, reclaimText, sellApprovalText, stuckUnwindText } from '@/lib/curve/disclosures'
 import {
 	ZERO_QUOTE_TEXT,
 	approxDuration,
@@ -103,7 +105,8 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const { walletAccount } = useAuth()
 	// The trade (side and amount) whose high price impact the user ticked; any other trade needs a new tick.
 	const [impactAcceptedFor, setImpactAcceptedFor] = useState('')
-	const { buy, sell, graduate, unwind, reconcile, isReady, canWrite, config } = useLaunchpad()
+	const { buy, sell, graduate, unwind, reclaim, reconcile, isReady, canWrite, config } = useLaunchpad()
+	const ed = useExistentialDeposit()
 	const decimals = config?.decimals
 	const fmtTokens = (units: bigint, digits = 2) => formatTokens(units, digits, decimals)
 	const { data: varaBalance } = useVaraBalance(walletAccount?.address)
@@ -196,7 +199,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				const done = aborted ? 'Redeemed' : 'Sold'
 				alert.success(
 					deferred
-						? `${done}. ${formatVara(big(receipt.vara))} VARA is held for you until your payouts reach 1 VARA; claim it below.`
+						? `${done}. ${formatVara(big(receipt.vara))} VARA is held for you until your payouts reach the network’s existential deposit${ed !== undefined ? ` (${formatVara(ed)} VARA)` : ''}; claim it below.`
 						: `${done} for ${formatVara(big(receipt.vara))} VARA`
 				)
 			}
@@ -221,6 +224,16 @@ export function TradePanel({ token, launch, symbol }: Props) {
 		run('Unwinding', async () => {
 			await unwind(token)
 			alert.success('Graduation unwound. Holders can now redeem their tokens for the VARA the launch holds.')
+		})
+
+	const onReclaim = () =>
+		run('Booking', async () => {
+			const booked = await reclaim(token)
+			alert.success(
+				aborted
+					? `Booked ${formatVara(booked)} VARA of returned pool to this launch. Every holder can now claim their share on this page.`
+					: `Booked ${formatVara(booked)} VARA of returned pool to this launch. Holders redeem it once the launch is unwound.`
+			)
 		})
 
 	if (launch.state === 'Graduated') {
@@ -422,6 +435,13 @@ export function TradePanel({ token, launch, symbol }: Props) {
 						</p>
 					)}
 					{actionButton('Unwind and open redemptions', onUnwind, true)}
+				</>
+			)}
+			{canReclaim(launch, config?.headBlock) && (
+				<>
+					{/* Reclaim (G3-FE-03, RCF-01): RivrDEX's return of a written-off pool is booked by anyone. */}
+					<p className="text-[12px] text-[#FDFDFD]/80">{reclaimText(big(launch.pool_written_off), aborted)}</p>
+					{actionButton('Book returned pool VARA', onReclaim, true)}
 				</>
 			)}
 			{!['Ready', 'Failed', 'Graduating', 'Stuck'].includes(String(launch.state)) && (
