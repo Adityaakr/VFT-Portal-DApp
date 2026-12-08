@@ -43,8 +43,9 @@ is Classic only.
   (RCA-01 to RCG-05, one Critical). The fixes for those are in progress; the record's section
   "Re-check of 2026-12-04" gives the status of each, and none is fixed until it passes the gate.
   Later reviews of this branch (G3, 2026-12-06; G5, 2026-12-08) and the fix rounds after them
-  (G4, G6) are in the record's last sections. G7 (2026-12-08) reviewed the G6 round and found
-  G5's blockers closed: go for mainnet apart from C-02 (the record's last section).
+  (G4, G6) are in the record's last sections. G7 (2026-12-08) reviewed the G6 round (its diff
+  only) and found G5's blockers closed; its verdict: go for mainnet apart from C-02 (the record's
+  last section).
   `docs/OPERATIONS.md` covers keys, the admin timelock and monitoring.
   `docs/audit/audit-2026-12.md` is an earlier internal AI-assisted review.
 - **Early mainnet beta:** what such a run would rely on, the trade-offs the owners accepted and
@@ -290,6 +291,36 @@ what the G4 round did about each are in the record's section "G3 review of 2026-
 
 ## Early mainnet beta: scope, explicit trade-offs and limits
 
+**Approval requested.**
+- *Decision requested:* approval to run Curve Launch on Vara mainnet as an early closed beta for
+  invited users. This is not a public launch: opening the site and the indexer to everyone, and
+  announcing it, are outside the request.
+- *Code:* this branch at `756de34` (the G6 gate at `7efeaf0` plus the G7-1 indexer fix). Later
+  commits change documents and one code comment; the deployable wasm is the one recorded in
+  `contracts/launchpad/wasm-hashes.txt` (launchpad sha256 `2aba5196…`, code id `0xb8b132be…`).
+- *Closed-beta operating limits:*
+  - Invitation is operational: no code restricts who calls the program (see "Access" below). The
+    program id and the site are shared with invited users only.
+  - The raise target, launches per day, launch fee, anti-snipe window and caps, and creator cap
+    are set at deploy (`deploy-mainnet.ts` prints them for confirmation) and read back on chain
+    with `Config()`. The values for the beta are the owners' choice at deploy. They are not
+    recorded in this repo.
+  - Launches live at once are bounded only by launches per day and the 10,000 total.
+  - Pause: `SetPausedBuys`, sent by the 2-of-3 multisig admin, takes effect at once.
+  - Monitoring and incident response: the keeper's `ALERT` and `ALERT PAGE` lines and `/health`;
+    runbooks in `docs/OPERATIONS.md` §4 and §6.
+- *Conditions attached:*
+  - C-02 (OD-5 (i)): no launch with real funds until RivrDEX's admin is a timelocked multisig.
+    The owners' decision if RivrDEX refuses is to launch with the risk disclosed (`POOL_RISK` in
+    the UI and the terms).
+  - G7-1 to G7-3: G7-1's fix is written but not reviewed, G7-2 is accepted (OD-3), G7-3 is not
+    fixed. G7-1 and G7-3 are to be settled before the public indexer opens.
+- *Exit from the closed beta:* no separate criteria are recorded. What this repo records as unmet
+  for a public launch is under "Not met" below.
+- *Evidence:* G7's verdict (go for mainnet apart from C-02, a review of the G6 diff) and the G6
+  gate are at the end of the record's "G5 review of 2026-12-08"; the record's id tables and
+  "Evidence" below.
+
 What a first, limited mainnet run of Curve Launch (the early mainnet beta) would rely on, as the
 code and the mainnet deploy script (`devnet/src/deploy-mainnet.ts`) stand at the G6 gate
 (`7efeaf0`) plus the G7 follow-ups after it. Each line names where it is enforced; "operational"
@@ -349,7 +380,8 @@ Open Lows and Infos (among them G7-3, G7-4, G5-A7, G5-C-04 to G5-C-13, G5-D-03, 
 G5-D-12, G5-FE-01, G5-FE-09, G3-C-05, G3-C-06, G3E-02, G3E-03, G3E-05, G3E-07) are in the record
 with their status.
 
-**Review status.** G7 (2026-12-08), an independent review of the G6 round at `7efeaf0`: go for
+**Review status.** G7 (2026-12-08), an independent review of the G6 round (the diff
+`93cb9b6..7efeaf0` only, not the whole code base): go for
 mainnet apart from C-02, once the regenerated `wasm-hashes.txt` (H-1) and the record's G5/G6
 section (H-2) were committed (both are). It found G5-A1, G5-A2 and G5-E-01 closed, G5-E-02, E-06
 and D-02 partly closed, no new High or Medium, and three Lows: G7-1 (one IPv4 /24 could hold the
