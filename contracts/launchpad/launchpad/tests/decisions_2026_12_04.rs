@@ -229,6 +229,7 @@ async fn m05_launches_pay_a_capped_fee() {
     assert!(h.balance(CREATOR) > before - vara(1), "the value comes back");
 
     let liabilities = h.liabilities().await;
+    let reserve_before = h.program_balance() - liabilities;
     let token = h
         .svc()
         .launch(meta("Fee Paid", "FPD"), [7u8; 32], U256::zero(), u128::MAX, h.terms().await)
@@ -237,8 +238,13 @@ async fn m05_launches_pay_a_capped_fee() {
         .unwrap()
         .unwrap();
     let info = h.info(token).await;
-    assert_eq!((info.launch_fee, info.protocol_fees, info.escrow), (fee, fee, 0));
-    assert_eq!(h.liabilities().await, liabilities + fee);
+    // The fee's first part, up to the existential deposit, refills the reserve that paid the
+    // token's deposit; the rest is the treasury's (G3 N-4: what the signed terms say).
+    let ed = vara(1);
+    assert_eq!((info.launch_fee, info.protocol_fees, info.escrow), (fee, fee - ed, 0));
+    assert_eq!(h.liabilities().await, liabilities + fee - ed);
+    let reserve_after = h.program_balance() - h.liabilities().await;
+    assert_eq!(reserve_after, reserve_before, "the fee's first part paid the token's deposit back into the reserve");
     assert_eq!(vft_balance(h.system(), token, actor(CREATOR)), U256::zero(), "no first buy");
 
     // Value above the fee is the first buy.
@@ -251,13 +257,13 @@ async fn m05_launches_pay_a_capped_fee() {
         .unwrap();
     let info2 = h.info(token2).await;
     assert!(info2.escrow > 0 && info2.escrow < vara(20));
-    assert!(info2.protocol_fees > fee, "the fee plus the first buy's protocol fee");
+    assert!(info2.protocol_fees > fee - vara(1), "the fee's treasury part plus the first buy's protocol fee");
     assert!(!vft_balance(h.system(), token2, actor(CREATOR)).is_zero());
 
     // The fee goes to the frozen treasury.
     let t = h.balance(TREASURY);
     h.svc().claim_protocol_fees(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap().unwrap();
-    assert_eq!(h.balance(TREASURY), t + fee);
+    assert_eq!(h.balance(TREASURY), t + fee - vara(1));
 
     // Capped, and changed only through the timelock.
     let over = h.svc().queue_change(launchpad_client::AdminChange::LaunchFee(MAX_LAUNCH_FEE_VARA + 1)).with_params(admin).await;

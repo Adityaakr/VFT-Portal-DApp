@@ -325,7 +325,9 @@ fn frozen(l: &Launch) -> Frozen {
             l.graduation_creator_share_bps,
             l.launch_fee,
         ),
-        caps: (l.snipe_until, l.snipe_max_tokens, l.creator_max_tokens),
+        // `LaunchInfo` gives the window's end as of now, moved by pauses (G3 N-4); `check`
+        // compares it with the model's window (the length frozen at the launch, pauses added).
+        caps: (0, l.snipe_max_tokens, l.creator_max_tokens),
         waits: (l.graduation_timeout_blocks, l.listing_deadline_blocks, l.stuck_timeout_blocks),
         treasury: l.addrs.treasury,
         curve: (l.v0, l.t0, l.curve_supply, l.pool_tokens),
@@ -482,6 +484,12 @@ struct ML {
     redeemed: BTreeMap<u64, U256>,
     reclaim_paid: BTreeMap<u64, u128>,
     reclaim_paid_total: u128,
+    /// The anti-snipe window: its start, its length, the pause clock at the launch, and what
+    /// each wallet bought inside it (G3 N-4).
+    created_at: u32,
+    window: u32,
+    pause_at_launch: u64,
+    window_bought: BTreeMap<ActorId, U256>,
 }
 
 macro_rules! stats {
@@ -587,6 +595,9 @@ struct World {
     /// The launchpad's `TermsVersion`, as the model counts it (RCF-03).
     terms_version: u32,
     paused: bool,
+    /// The pause clock (G3 N-4): when the current pause began, and the blocks of ended pauses.
+    paused_since: Option<u32>,
+    paused_blocks: u64,
     /// wVARA sent to the launchpad by users and never booked to a launch.
     wvara_donated: u128,
     /// 0: mostly trading; 1: mostly graduations, many in one block; 2: stalls and stuck pools.
@@ -658,6 +669,8 @@ impl World {
             cfg,
             terms_version,
             paused: false,
+            paused_since: None,
+            paused_blocks: 0,
             wvara_donated: 0,
             mode: env_u64("G2_MODE", seed % 3),
             force_stall_msgs: None,
@@ -774,6 +787,36 @@ impl World {
         self.sys().block_height() + 1
     }
 
+    /// Blocks buys were paused in all, up to block `at` (G3 N-4).
+    fn pause_clock(&self, at: u32) -> u64 {
+        self.paused_blocks + self.paused_since.map_or(0, |since| u64::from(at.saturating_sub(since)))
+    }
+
+    /// Records a pause or resume executed in block `at`.
+    fn note_pause(&mut self, paused: bool, at: u32) {
+        match (self.paused, paused) {
+            (false, true) => self.paused_since = Some(at),
+            (true, false) => {
+                let since = self.paused_since.take().expect("a pause began");
+                self.paused_blocks += u64::from(at - since);
+            }
+            _ => {}
+        }
+        self.paused = paused;
+    }
+
+    /// The block launch `i`'s anti-snipe window ends (exclusive) as of block `at`: its clock
+    /// stops while buys are paused.
+    fn window_end(&self, i: usize, at: u32) -> u32 {
+        let ml = &self.launches[i];
+        let paused = self.pause_clock(at) - ml.pause_at_launch;
+        ml.created_at + ml.window + paused as u32
+    }
+
+    fn index_of(&self, token: ActorId) -> usize {
+        self.launches.iter().position(|m| m.token == token).expect("a modelled launch")
+    }
+
     fn wvara_held(&self) -> U256 {
         vft_balance(self.sys(), self.h.wvara, self.h.launchpad_id)
     }
@@ -862,7 +905,9 @@ impl World {
         let mut wvara_base = 0u128;
         let mut deposits: Vec<u128> = Vec::new();
         for i in 0..self.launches.len() {
+            let at = self.next_block();
             let l = self.info(i).await;
+            assert_eq!(l.snipe_until, self.window_end(i, at), "[{what}] launch {i}: the window's end, pauses counted");
             let ml = &self.launches[i];
             assert_eq!(
                 (l.escrow, l.creator_fees, l.protocol_fees),
@@ -1138,9 +1183,13 @@ impl World {
     }
 
     /// Books a committed buy of plan `p` by `who` (the parked refund is booked by the caller).
-    fn book_buy(&mut self, i: usize, l0: &Launch, who: u64, p: &Plan) {
+    /// `at`: the block the buy started in (its window entry is made there, G3 N-4).
+    fn book_buy(&mut self, i: usize, l0: &Launch, who: u64, p: &Plan, at: u32) {
         let split = curve::split_fee(p.gross_used, l0.fee_bps, l0.creator_fee_bps);
         assert_eq!(split.net, p.net);
+        if at < self.window_end(i, at) {
+            *self.launches[i].window_bought.entry(actor(who)).or_default() += p.tokens_out;
+        }
         let ml = &mut self.launches[i];
         ml.escrow += p.net;
         ml.creator_fees += split.creator;
@@ -1183,10 +1232,11 @@ impl World {
         let mut refusal: Option<&str> = None;
         if max_fee < fee || version != self.terms_version {
             refusal = Some("LaunchTermsChanged");
+        } else if self.paused {
+            // No launch while buys are paused (G3 N-4).
+            refusal = Some("BuysPaused");
         } else if short_fee {
             refusal = Some("LaunchFeeRequired");
-        } else if buy_value != 0 && self.paused {
-            refusal = Some("BuysPaused");
         } else if buy_value != 0 && buy_value < c.min_trade_vara {
             refusal = Some("BelowMinTrade");
         } else if self.bal - ED - liab < c.min_free_balance {
@@ -1255,7 +1305,9 @@ impl World {
         let mut held = BTreeMap::new();
         let mut paid = fee;
         let mut expect_creator = -(fee as i128);
-        let (mut escrow, mut creator_fees, mut protocol_fees) = (0u128, 0u128, fee);
+        // The fee's first part, up to the existential deposit, refills the reserve (G3 N-4).
+        let (mut escrow, mut creator_fees, mut protocol_fees) = (0u128, 0u128, fee - fee.min(ED));
+        let mut window_bought = BTreeMap::new();
         if buy_value > 0 {
             let p = plan_buy(&fresh, buy_value);
             let split = curve::split_fee(p.gross_used, c.fee_bps, c.creator_fee_bps);
@@ -1265,6 +1317,9 @@ impl World {
             assert_eq!(l.real_remaining, l.curve_supply - p.tokens_out);
             assert_eq!(l.creator_bought, p.tokens_out);
             held.insert(creator, p.tokens_out);
+            if c.snipe_window_blocks > 0 {
+                window_bought.insert(actor(creator), p.tokens_out);
+            }
             paid += p.gross_used;
             expect_creator -= p.gross_used as i128;
             if p.refund > 0 && p.refund < ED {
@@ -1285,7 +1340,8 @@ impl World {
             (escrow, creator_fees, protocol_fees),
             "launch fee and first buy books"
         );
-        // The child program's existential deposit comes out of the reserve.
+        // The child program's existential deposit comes out of the reserve (and the fee's
+        // first part goes back into it, as free balance).
         self.bal = self.bal - ED + paid;
         self.stats.launch_fees_paid += fee;
         self.launches.push(ML {
@@ -1307,6 +1363,10 @@ impl World {
             redeemed: BTreeMap::new(),
             reclaim_paid: BTreeMap::new(),
             reclaim_paid_total: 0,
+            created_at: l.created_at,
+            window: c.snipe_window_blocks,
+            pause_at_launch: self.pause_clock(l.created_at),
+            window_bought,
         });
         self.expect_deltas(&before, &[(creator, expect_creator)], "launch");
         let i = self.launches.len() - 1;
@@ -1359,8 +1419,12 @@ impl World {
     }
 
     /// Why `buy` refuses this plan for `who` in block `at` (the caps), if it does.
+    /// The window counts what the wallet bought in it, and its clock stops while buys are
+    /// paused (G3 N-4).
     fn cap_refusal(&self, l: &Launch, who: ActorId, plan: &Plan, at: u32) -> Option<&'static str> {
-        if at < l.snipe_until && plan.tokens_out > l.snipe_max_tokens {
+        let i = self.index_of(l.token);
+        let bought = self.launches[i].window_bought.get(&who).copied().unwrap_or_default();
+        if at < self.window_end(i, at) && bought + plan.tokens_out > l.snipe_max_tokens {
             return Some("SnipeLimit");
         }
         if who == l.creator && l.creator_bought + plan.tokens_out > l.creator_max_tokens {
@@ -1430,13 +1494,15 @@ impl World {
             assert_eq!(r.price_after_e18, q.price_after_e18, "price after != quote");
         }
         assert_eq!(r.seq, l0.trade_seq + 1);
-        if exec_block < l0.snipe_until {
+        let i_window = self.index_of(token);
+        if exec_block < self.window_end(i_window, exec_block) {
+            let bought = self.launches[i_window].window_bought.get(&actor(who)).copied().unwrap_or_default();
             assert!(
-                r.tokens <= l0.snipe_max_tokens,
-                "a buy inside the anti-snipe window took more than the cap"
+                bought + r.tokens <= l0.snipe_max_tokens,
+                "a wallet bought more than the cap inside the anti-snipe window"
             );
         }
-        self.book_buy(i, &l0, who, &p);
+        self.book_buy(i, &l0, who, &p, exec_block);
         let mut cost = p.gross_used;
         if p.refund > 0 && p.refund < ED {
             cost += p.refund;
@@ -2259,7 +2325,7 @@ impl World {
         );
         let mut deltas: Vec<(u64, i128)> = vec![(settler, 0), (other, 0)];
         if let Some(p) = buy_plan {
-            self.book_buy(i, &l0, who, &p);
+            self.book_buy(i, &l0, who, &p, exec_block);
             deltas.push((who, -(p.gross_used as i128)));
             self.stats.buys += 1;
         }
@@ -2440,9 +2506,10 @@ impl World {
         self.stats.pools_returned += 1;
     }
 
-    /// `Reclaim`, predicted: refused while the pair still holds the written-off amount or when
-    /// nothing above the books is held; otherwise it books the smaller of the two, to the escrow
-    /// before the unwind and to the holders' pot after it.
+    /// `Reclaim`, predicted: refused while nothing of the launch's own pool left its pair since
+    /// the write-off, or nothing above the books is held; otherwise it books the smallest of the
+    /// owed amount, what left the pair and the surplus (G3 N-3), to the escrow before the unwind
+    /// and to the holders' pot after it.
     async fn reclaim(&mut self, i: usize) -> Result<u128, LaunchpadError> {
         let token = self.launches[i].token;
         let l0 = self.info(i).await;
@@ -2457,11 +2524,12 @@ impl World {
                 pending_out += l.pool_vara;
             }
         }
-        let refused = !matches!(l0.state, LaunchState::Stuck | LaunchState::Aborted) || owed == 0 || self.launches[i].stray >= owed;
+        let own = self.launches[i].returned;
+        let refused = !matches!(l0.state, LaunchState::Stuck | LaunchState::Aborted) || owed == 0 || own == 0;
         let (lo, hi) = if refused {
             (0, 0)
         } else {
-            (surplus.saturating_sub(pending_out).min(owed), surplus.min(owed))
+            (surplus.saturating_sub(pending_out).min(owed).min(own), surplus.min(owed).min(own))
         };
         let who = self.user();
         self.note(format!(
@@ -2836,7 +2904,7 @@ impl World {
                         (plan.gross_used, plan.tokens_out, plan.fee),
                         "concurrent buy receipt"
                     );
-                    self.book_buy(i, l0, *who, plan);
+                    self.book_buy(i, l0, *who, plan, exec_block);
                     expected.push((*who, -(plan.gross_used as i128)));
                     self.stats.buys += 1;
                 }
@@ -3497,9 +3565,10 @@ impl World {
     /// and cancelled, or applied twice.
     async fn op_admin(&mut self) {
         if self.rng.below(3) == 0 || self.paused {
-            self.paused = !self.paused;
-            self.note(format!("set paused buys {}", self.paused));
-            let paused = self.paused;
+            let paused = !self.paused;
+            let at = self.next_block();
+            self.note_pause(paused, at);
+            self.note(format!("set paused buys {paused} at {at}"));
             self.h
                 .svc()
                 .set_paused_buys(paused)
@@ -3863,7 +3932,8 @@ impl World {
     /// construction, unreachable; it is reported, not hidden.
     async fn drain(&mut self) {
         if self.paused {
-            self.paused = false;
+            let at = self.next_block();
+            self.note_pause(false, at);
             self.h
                 .svc()
                 .set_paused_buys(false)
@@ -4099,20 +4169,17 @@ async fn g2_stall_scan() {
     }
 }
 
-/// G2 candidate contract finding, not fixed here (the brief forbids contract changes): `Reclaim`
-/// takes the launchpad's whole unbooked wVARA surplus up to the launch's written-off amount once
-/// its pair holds less than that amount (`reclaim_pool`, service.rs), so when RivrDEX returns a
-/// kept pool only in part, the rest is taken from whatever else is unbooked: another launch's
-/// returned pool that nobody has reclaimed yet, or donations. Launch B's holders are then paid
-/// with launch A's VARA and A's `Reclaim` comes up short, against the invariant "one launch can
-/// never spend another launch's wVARA" (AGENTS.md) and the C-01 comment on
-/// `wvara_surplus_floor`. Steps: two sold-out launches whose deposits the pair keeps (`Stuck`);
-/// RivrDEX returns A's pool in full and half of B's; anyone calls `Reclaim(B)`.
-/// The fuzzer counts each occurrence as `reclaim_cross_launch` and prints a `G2-FINDING` line.
-/// Fails while the issue exists: `cargo test --release --test recheck_g2_invariants
-/// g2_finding_reclaim_takes_another_launchs_returned_pool -- --ignored --nocapture`.
+/// G2 contract finding (G3 N-3 (a)), fix written: `Reclaim` took the launchpad's whole unbooked
+/// wVARA surplus up to the launch's written-off amount once its pair held less than that amount,
+/// so when RivrDEX returned a kept pool only in part, the rest was taken from whatever else was
+/// unbooked: another launch's returned pool that nobody had reclaimed yet, or donations. Launch
+/// B's holders were then paid with launch A's VARA and A's `Reclaim` came up short, against the
+/// invariant "one launch can never spend another launch's wVARA" (AGENTS.md). `Reclaim` now books
+/// at most what the launch's own pair dropped by since the write-off. Steps: two sold-out launches
+/// whose deposits the pair keeps (`Stuck`); RivrDEX returns A's pool in full and half of B's;
+/// anyone calls `Reclaim(B)`. The fuzzer counts each occurrence as `reclaim_cross_launch` and
+/// prints a `G2-FINDING` line.
 #[tokio::test]
-#[ignore]
 async fn g2_finding_reclaim_takes_another_launchs_returned_pool() {
     let mut seed = env_u64("G2_SCAN_SEED", 90_000);
     while World::new(seed).await.cfg.graduation.listing_deadline_blocks < 5_000 {

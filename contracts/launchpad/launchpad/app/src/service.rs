@@ -286,9 +286,22 @@ fn sell_payout(launch: &Launch, amount: U256) -> Result<(u128, curve::FeeSplit),
 }
 
 /// Removes `token`'s `Spawning` record, if it still has one.
+/// Before a buy's await: inside the anti-snipe window, creates the wallet's window entry so the
+/// commit only updates it; past the window, drops a few of the launch's old entries (G3 N-4).
+fn note_window_buy(st: &mut State, token: ActorId, buyer: ActorId) {
+    let now = exec::block_height();
+    if now < st.snipe_end(st.launch(&token), now) {
+        st.snipe_bought.entry((token, buyer)).or_default();
+    } else {
+        st.prune_snipe(token, SNIPE_PRUNE);
+    }
+}
+
 fn drop_spawning(st: &mut State, token: ActorId) {
     if st.launches.get(&token).is_some_and(|l| l.state == LaunchState::Spawning) {
+        let creator = st.launch(&token).creator;
         st.launches.remove(&token);
+        st.snipe_bought.remove(&(token, creator));
         st.spawning = st.spawning.saturating_sub(1);
     }
 }
@@ -336,11 +349,13 @@ fn revert_trade(st: &mut State, token: ActorId, pending: &PendingTrade) {
     }
 }
 
-/// The per-launch buy caps (audit 2026-12-03, M-09): during the anti-snipe window one buy may
-/// take at most `snipe_max_tokens`, and the creator's wallet may hold at most
-/// `creator_max_tokens` from the curve.
-fn check_buy_caps(launch: &Launch, buyer: ActorId, tokens_out: U256, now: u32) -> Result<(), &'static str> {
-    if now < launch.snipe_until && tokens_out > launch.snipe_max_tokens {
+/// The per-launch buy caps (audit 2026-12-03, M-09): during the anti-snipe window each wallet
+/// may buy at most `snipe_max_tokens` in total, the window's clock stopped while buys are paused
+/// (G3 N-4), and the creator's wallet may hold at most `creator_max_tokens` from the curve.
+fn check_buy_caps(st: &State, launch: &Launch, buyer: ActorId, tokens_out: U256, now: u32) -> Result<(), &'static str> {
+    if now < st.snipe_end(launch, now)
+        && st.snipe_bought_by(launch.token, buyer).saturating_add(tokens_out) > launch.snipe_max_tokens
+    {
         return Err("SnipeLimit");
     }
     if buyer == launch.creator && launch.creator_bought.saturating_add(tokens_out) > launch.creator_max_tokens {
@@ -383,7 +398,7 @@ fn check_buy(
     if plan.tokens_out.is_zero() {
         return Err("ZeroOutput");
     }
-    check_buy_caps(launch, buyer, plan.tokens_out, exec::block_height())?;
+    check_buy_caps(st, launch, buyer, plan.tokens_out, exec::block_height())?;
     Ok(plan)
 }
 
@@ -571,6 +586,8 @@ pub const MAX_SNIPE_WINDOW_BLOCKS: u32 = 1_200;
 /// Smallest per-buy cap during the anti-snipe window: 0.1 % of the curve supply, so a window
 /// never stops buying altogether.
 pub const MIN_SNIPE_MAX_BUY_BPS: u16 = 10;
+/// Window entries of a launch whose window ended that one trade on it drops (`State::prune_snipe`).
+pub const SNIPE_PRUNE: usize = 8;
 /// Bounds of `GraduationTerms::pair_settle_blocks`: the pair's handler makes up to three awaited
 /// calls, each bounded by the pair's own reply timeout, so the wait is `3 * (timeout + 1)` plus a
 /// margin, for a pair timeout within `REPLY_TIMEOUT_BLOCKS` (RivrDEX ships 100 blocks; the
@@ -631,10 +648,12 @@ pub fn validate_config(c: &Config) {
     check(GRADUATION_TIMEOUT_BLOCKS.contains(&c.graduation_timeout_blocks), "graduation timeout");
     check(c.launch_fee_vara <= MAX_LAUNCH_FEE_VARA, "launch fee above its cap");
     // A launch fee below the existential deposit could never be claimed on its own (re-check of
-    // 2026-12-04, RCB-07).
+    // 2026-12-04, RCB-07). Its first existential deposit refills the reserve (G3 N-4), so the
+    // treasury's part, the rest, must be zero or claimable on its own too.
+    let ed = wire::existential_deposit();
     check(
-        c.launch_fee_vara == 0 || c.launch_fee_vara >= wire::existential_deposit(),
-        "launch fee below the existential deposit",
+        c.launch_fee_vara == 0 || c.launch_fee_vara == ed || c.launch_fee_vara >= ed.saturating_mul(2),
+        "launch fee below the existential deposit, or leaving the treasury less than one",
     );
     check(c.snipe_window_blocks <= MAX_SNIPE_WINDOW_BLOCKS, "anti-snipe window");
     check(
@@ -886,6 +905,10 @@ impl<'a> LaunchpadService<'a> {
             if st.config.launch_fee_vara > max_launch_fee || terms_version != st.config_version {
                 panic!("LaunchTermsChanged")
             }
+            // No launch is created while buys are paused, as the signed terms say (G3 N-4).
+            if st.paused_buys {
+                panic!("BuysPaused")
+            }
             // Every launch pays the fee (M-05); the rest of the value is the first buy.
             let fee = st.config.launch_fee_vara;
             let buy_value = value.checked_sub(fee).unwrap_or_else(|| panic!("LaunchFeeRequired"));
@@ -942,9 +965,6 @@ impl<'a> LaunchpadService<'a> {
             }
             st.last_launch_by_creator.insert(creator, now);
             if buy_value != 0 {
-                if st.paused_buys {
-                    panic!("BuysPaused")
-                }
                 if buy_value < st.config.min_trade_vara {
                     panic!("BelowMinTrade")
                 }
@@ -1082,12 +1102,19 @@ impl<'a> LaunchpadService<'a> {
                 graduation_creator_share_bps: config.graduation_creator_share_bps,
                 launch_fee: fee,
                 snipe_until: 0,
+                snipe_window_blocks: 0,
+                pause_clock_at_launch: 0,
                 snipe_max_tokens: bps_of(config.curve_supply, config.snipe_max_buy_bps),
                 creator_max_tokens: bps_of(config.curve_supply, config.creator_max_bps),
                 creator_bought: U256::zero(),
                 lp_burn_deferred: false,
                 listing_deadline_blocks: config.graduation.listing_deadline_blocks,
                 stuck_timeout_blocks: config.graduation.stuck_timeout_blocks,
+                pair_settle_blocks: config.graduation.pair_settle_blocks,
+                listing_extension: 0,
+                lock_taken_at: 0,
+                lock_contested: false,
+                pair_wvara_at_write_off: None,
                 pool_written_off: 0,
                 sold_at_abort: U256::zero(),
                 reclaimed: 0,
@@ -1102,6 +1129,11 @@ impl<'a> LaunchpadService<'a> {
             st.recent_launches.reserve(st.spawning as usize);
             if buy_value > 0 {
                 st.open_payout(token, creator);
+                // The first buy is inside the anti-snipe window: its entry exists before the
+                // await too (G3 N-4).
+                if config.snipe_window_blocks > 0 {
+                    st.snipe_bought.entry((token, creator)).or_default();
+                }
             }
         });
         // A trap after the spawn await, before the launch is recorded, reverts the continuation:
@@ -1143,18 +1175,24 @@ impl<'a> LaunchpadService<'a> {
         }
 
         let created_at = exec::block_height();
+        let to_reserve = fee.min(wire::existential_deposit());
         self.with_state_mut(|st| {
+            let pause_clock = st.pause_clock(created_at);
             let launch = st.launch_mut(&token);
             launch.state = LaunchState::Trading;
             launch.created_at = created_at;
             launch.snipe_until = created_at.saturating_add(config.snipe_window_blocks);
-            // The launch fee is the treasury's from here on (M-05).
-            launch.protocol_fees = fee;
+            launch.snipe_window_blocks = config.snipe_window_blocks;
+            launch.pause_clock_at_launch = pause_clock;
+            // The launch fee's first part, up to the existential deposit, stays in the operating
+            // reserve, which just paid the token's deposit; the rest is the treasury's from here
+            // on (M-05; G3 N-4: what the signed terms say).
+            launch.protocol_fees = fee - to_reserve;
             st.spawning -= 1;
             // Room was reserved before the await: no reallocation here.
             st.launch_order.push(token);
             st.recent_launches.push_back(created_at);
-            st.owe(fee);
+            st.owe(fee - to_reserve);
             st.close_payout(ActorId::zero(), creator);
         });
         self.emit_event(Event::Launched {
@@ -1220,6 +1258,7 @@ impl<'a> LaunchpadService<'a> {
         let plan = self
             .with_state(|st| check_buy(st, &token, buyer, gross, min_tokens_out))
             .unwrap_or_else(|reason| panic!("{reason}"));
+        self.with_state_mut(|st| note_window_buy(st, token, buyer));
         self.run_buy(token, buyer, plan).await
     }
 
@@ -1249,6 +1288,10 @@ impl<'a> LaunchpadService<'a> {
             if amount.is_zero() {
                 panic!("ZeroInput")
             }
+            if exec::block_height() >= st.snipe_end(launch, exec::block_height()) {
+                st.prune_snipe(token, SNIPE_PRUNE);
+            }
+            let launch = st.launch(&token);
             let (gross, split) = sell_payout(launch, amount).unwrap_or_else(|reason| panic!("{reason}"));
             if split.net < min_vara_out {
                 panic!("Slippage")
@@ -1358,7 +1401,7 @@ impl<'a> LaunchpadService<'a> {
                 Some(p) if p.reconcilable(now) => p.clone(),
                 _ => panic!("NotStuck"),
             };
-            launch.take_lock(msg::id(), lock_deadline(now, 1, &gas));
+            launch.take_lock(msg::id(), now, lock_deadline(now, 1, &gas));
             pending
         });
         let owner = msg::id();
@@ -1412,7 +1455,7 @@ impl<'a> LaunchpadService<'a> {
         if self.with_state(|st| st.launch(&token).state == LaunchState::Graduated) {
             return Ok(GradStep::Done);
         }
-        let (step, launch, rewrap, failed_step, snapshot) = self.with_state_mut(|st| {
+        let taken = self.with_state_mut(|st| {
             let now = exec::block_height();
             // A wrap or unwrap whose reply is still due would be booked after this step ran.
             if st.wvara_op_pending(&token) {
@@ -1423,7 +1466,11 @@ impl<'a> LaunchpadService<'a> {
                 panic!("TradeInProgress")
             }
             if launch.lock_held(now) {
-                panic!("GraduationInProgress")
+                // Refused, and recorded (an error, not a panic): if the holder cannot finish its
+                // step, the blocks it held the lock do not count toward the listing deadline
+                // (G3 N-5).
+                launch.lock_contested = true;
+                return None;
             }
             let step = match launch.state {
                 LaunchState::Ready => GradStep::WrapVara,
@@ -1456,9 +1503,12 @@ impl<'a> LaunchpadService<'a> {
             // error, a timeout, a starved send, a lost lock), the next call re-wraps again and
             // never mistakes the re-wrap for the step it has to run.
             launch.step = if rewrap { failed_step } else { step };
-            launch.take_lock(msg::id(), lock_deadline(now, calls.len(), &gas));
-            (step, launch.clone(), rewrap, failed_step, snapshot)
+            launch.take_lock(msg::id(), now, lock_deadline(now, calls.len(), &gas));
+            Some((step, launch.clone(), rewrap, failed_step, snapshot))
         });
+        let Some((step, launch, rewrap, failed_step, snapshot)) = taken else {
+            return Err(LaunchpadError::GraduationInProgress);
+        };
         let owner = msg::id();
         // A message that traps after an await (out of gas, or a panic) gives the launch back as
         // it found it: a `Failed` launch stays `Failed`, with its clock, and stays unwindable
@@ -1469,6 +1519,9 @@ impl<'a> LaunchpadService<'a> {
             let l = st.launch_mut(&token);
             if l.owns_lock(owner) {
                 on_trap.restore(l);
+                // A message that trapped did not finish its step: the blocks it held the lock do
+                // not count toward the listing deadline (G3 N-5).
+                l.extend_listing(exec::block_height());
                 l.release_lock(owner);
             }
         });
@@ -1567,9 +1620,16 @@ impl<'a> LaunchpadService<'a> {
             // its calls) or lost its lock. Anyone could cause that at no cost, so it is not a
             // failure of the launch: no `Failed` state and no unwind clock (audit 2026-12-03,
             // H-01; RCA-06).
+            // The blocks it held the lock do not count toward the listing deadline, so starving
+            // graduation never brings the unwind closer (G3 N-5); a lock lost to an expiry was
+            // counted by the message that took it over.
             Err(err) if err.is_caller_side() => {
                 if owned {
-                    self.with_state_mut(|st| snapshot.restore(st.launch_mut(&token)));
+                    self.with_state_mut(|st| {
+                        let l = st.launch_mut(&token);
+                        snapshot.restore(l);
+                        l.extend_listing(exec::block_height());
+                    });
                     self.emit(Event::GraduationRetry { token, step });
                 }
                 Err(LaunchpadError::GraduationFailed { step, reason: fail_reason(&err), retryable: true })
@@ -1625,7 +1685,7 @@ impl<'a> LaunchpadService<'a> {
             if launch.lock_held(now) || launch.busy.is_some() {
                 panic!("GraduationInProgress")
             }
-            launch.take_lock(msg::id(), lock_deadline(now, calls, &gas));
+            launch.take_lock(msg::id(), now, lock_deadline(now, calls, &gas));
             launch.clone()
         });
         let owner = msg::id();
@@ -1664,16 +1724,16 @@ impl<'a> LaunchpadService<'a> {
     /// the unwind shares, so holders who already redeemed get their part (`ClaimReclaimed`).
     /// Anyone may call it, any number of times (re-check RCA-04, OD-4).
     ///
-    /// It books only wVARA it can attribute to this launch: the pinned pair no longer holds a
-    /// stray deposit of the pool's size, and the launchpad's wVARA exceeds its books by at least
-    /// that much once every other launch's wVARA in motion is counted (`wvara_surplus_floor`).
-    /// Otherwise `NotReclaimable`, changing nothing.
+    /// It books only wVARA it can attribute to this launch: no more than the pinned pair's wVARA
+    /// dropped since the write-off (less what was booked already, G3 N-3), and no more than the
+    /// launchpad's wVARA exceeds its books once every other launch's wVARA in motion is counted
+    /// (`wvara_surplus_floor`). Otherwise `NotReclaimable`, changing nothing.
     #[export]
     pub async fn reclaim(&mut self, token: ActorId) -> Result<u128, LaunchpadError> {
         ensure_no_value();
         let gas = self.gas();
-        // The pair's wVARA and reserves, our wVARA, the burn.
-        let calls = 4;
+        // The pair's wVARA, our wVARA, the burn.
+        let calls = 3;
         let launch = self.with_state_mut(|st| {
             let now = exec::block_height();
             let pending = st.wvara_op_pending(&token);
@@ -1684,7 +1744,7 @@ impl<'a> LaunchpadService<'a> {
             if pending || launch.lock_held(now) {
                 panic!("GraduationInProgress")
             }
-            launch.take_lock(msg::id(), lock_deadline(now, calls, &gas));
+            launch.take_lock(msg::id(), now, lock_deadline(now, calls, &gas));
             Some(launch.clone())
         });
         let Some(launch) = launch else {
@@ -1727,7 +1787,7 @@ impl<'a> LaunchpadService<'a> {
             if launch.lock_held(now) {
                 panic!("GraduationInProgress")
             }
-            launch.take_lock(msg::id(), lock_deadline(now, 3, &gas));
+            launch.take_lock(msg::id(), now, lock_deadline(now, 3, &gas));
             launch.clone()
         });
         let owner = msg::id();
@@ -1917,10 +1977,11 @@ impl<'a> LaunchpadService<'a> {
         self.with_state(|st| {
             let launch = st.launch(&token);
             // Nothing for a buy `buy` would refuse (P2A-05), including one above the anti-snipe
-            // cap (M-09). The creator cap depends on the buyer and is not applied here.
+            // cap (M-09). The caps that depend on the buyer (the creator cap, what the wallet
+            // already bought in the window: `SnipeBought`) are not applied here.
             let refused = st.paused_buys || launch.state != LaunchState::Trading || vara_in < st.config.min_trade_vara;
             let mut plan = plan_buy(launch, if refused { 0 } else { vara_in });
-            if check_buy_caps(launch, ActorId::zero(), plan.tokens_out, exec::block_height()).is_err() {
+            if check_buy_caps(st, launch, ActorId::zero(), plan.tokens_out, exec::block_height()).is_err() {
                 plan = plan_buy(launch, 0);
             }
             let vs = launch.virtual_vara + U256::from(plan.split.net);
@@ -1964,7 +2025,21 @@ impl<'a> LaunchpadService<'a> {
     /// A launch whose token is still spawning is not shown.
     #[export]
     pub fn launch_info(&self, token: ActorId) -> Option<Launch> {
-        self.with_state(|st| st.launches.get(&token).filter(|l| l.state != LaunchState::Spawning).cloned())
+        self.with_state(|st| {
+            st.launches.get(&token).filter(|l| l.state != LaunchState::Spawning).map(|l| {
+                // The block the window ends as of now, its clock stopped while buys were paused.
+                let mut view = l.clone();
+                view.snipe_until = st.snipe_end(l, exec::block_height());
+                view
+            })
+        })
+    }
+
+    /// Curve tokens `who` bought from `token` inside its anti-snipe window: during the window it
+    /// may buy `snipe_max_tokens` less this (G3 N-4).
+    #[export]
+    pub fn snipe_bought(&self, token: ActorId, who: ActorId) -> U256 {
+        self.with_state(|st| st.snipe_bought_by(token, who))
     }
 
     /// Every launch, oldest first. Grows with the program; prefer `LaunchesPage`.
@@ -2195,13 +2270,14 @@ impl<'a> LaunchpadService<'a> {
         self.emit_event(Event::AdminAccepted { admin }).expect("event");
     }
 
-    /// Pauses or resumes buys (and first buys at launch). Not timelocked: an emergency pause, and
-    /// the resume after it, apply at once (H-03). Sells, graduation, unwinds and claims never stop.
+    /// Pauses or resumes buys and launches. Not timelocked: an emergency pause, and the resume
+    /// after it, apply at once (H-03). Sells, graduation, unwinds and claims never stop. The
+    /// anti-snipe window of every launch stands still while buys are paused (G3 N-4).
     #[export]
     pub fn set_paused_buys(&mut self, paused: bool) {
         ensure_no_value();
         self.ensure_admin();
-        self.with_state_mut(|st| st.paused_buys = paused);
+        self.with_state_mut(|st| st.set_paused(paused, exec::block_height()));
         self.emit_event(Event::BuysPausedSet { paused }).expect("event");
     }
 
@@ -2313,6 +2389,13 @@ impl<'a> LaunchpadService<'a> {
                 completed_curve: completed,
             };
             st.owe(pending.fee_creator + pending.fee_protocol);
+            // A buy inside the anti-snipe window counts toward the wallet's total; its entry was
+            // created before the await, so this never grows the table (G3 N-4).
+            if pending.side == Side::Buy {
+                if let Some(bought) = st.snipe_bought.get_mut(&(token, pending.trader)) {
+                    *bought = bought.saturating_add(pending.tokens);
+                }
+            }
             if redeemed {
                 if let Some(r) = st.redemptions.get_mut(&(pending.trader, token)) {
                     r.tokens = r.tokens.saturating_add(pending.tokens);
@@ -2559,10 +2642,13 @@ impl<'a> LaunchpadService<'a> {
     /// allowances, so a deposit still queued can no longer land; then a higher LP balance than
     /// before the send means it did land. Otherwise it decides from the launchpad's wVARA, read
     /// against the pessimistic books (plan 4.3 point 5):
-    /// - `ceiling < pool`: the pool is certainly not back. Once the pair has had
+    /// - `ceiling < pool`: the pool is certainly not back. Once the pair has had the launch's
     ///   `pair_settle_blocks` to refund or mint, the pair kept it: `Stuck`.
-    /// - `floor >= pool` and the pair holds no stray deposit of the pool's size: the pool is back;
-    ///   the books take it again and the next call deposits afresh (`Retry`).
+    /// - `floor >= pool` above every other launch's written-off pool: the pool is back whatever
+    ///   the pair holds (G3 N-2); the books take it again and the next call deposits afresh
+    ///   (`Retry`).
+    /// - `floor >= pool` only counting written-off pools, and the pair holds no stray deposit of
+    ///   the pool's size: the pool is back too.
     /// - Anything else is not known yet (other launches' wVARA in motion): `Retry`, keeping the
     ///   snapshot; after the settle wait, a stray of the pool's size in the pair means `Stuck`.
     async fn resolve_add_liquidity(
@@ -2587,20 +2673,31 @@ impl<'a> LaunchpadService<'a> {
         let held_w = wire::vft_balance_of(launch.addrs.wvara, me, gas).await?;
         self.guard(&launch.token)?;
         let reading = WvaraReading { held: held_w, churn_before };
-        let (floor, ceiling, settle_blocks) = self.with_state(|st| {
+        let (floor, ceiling, others_written_off) = self.with_state(|st| {
             let ceiling = held_w
                 .saturating_add(U256::from(st.wvara_slack(churn_before)))
                 .saturating_sub(U256::from(st.wvara_expected));
-            (st.wvara_surplus_floor(reading, pool), ceiling, st.config.graduation.pair_settle_blocks)
+            (st.wvara_surplus_floor(reading, pool), ceiling, st.written_off_total)
         });
-        let settled = exec::block_height() >= launch.deposit_sent_at.saturating_add(settle_blocks);
+        // The launch's own settle wait, frozen at its creation (G3 N-6).
+        let settled = exec::block_height() >= launch.deposit_sent_at.saturating_add(launch.pair_settle_blocks);
         let not_back = ceiling < U256::from(pool);
         if not_back {
             if !settled {
                 // The pair may still be refunding or minting: look again later.
                 return Err(CallError::Retry);
             }
-            return self.mark_pool_stuck(launch);
+            let in_pair = wire::vft_balance_of(launch.addrs.wvara, launch.pair, gas).await?;
+            self.guard(&launch.token)?;
+            return self.mark_pool_stuck(launch, in_pair);
+        }
+        // The launchpad's own wVARA shows the pool back, above every written-off pool RivrDEX
+        // could have returned for another launch: whatever the pair holds, the pool is ours
+        // again. A third party's wVARA sent to the pair cannot make a returned pool look kept
+        // (G3 N-2).
+        if floor.saturating_sub(others_written_off) >= pool {
+            self.end_deposit(launch, false);
+            return Err(CallError::Retry);
         }
         // Per-pair evidence: wVARA above the pair's reserve is a deposit it pulled and did not
         // mint for. One of the pool's size means the pool may still be there, and the surplus
@@ -2618,23 +2715,27 @@ impl<'a> LaunchpadService<'a> {
             return Err(CallError::Retry);
         }
         if stray_in_pair && settled {
-            // The pair holds a deposit of the pool's size: it kept ours. If ours came back
-            // after all and the stray is a third party's, the pool sits above the books and
-            // `Reclaim` books it once the pair's stray is gone.
-            return self.mark_pool_stuck(launch);
+            // The pair holds a deposit of the pool's size and the surplus we see may be another
+            // launch's returned pool: it kept ours. If ours came back after all and the stray is
+            // a third party's, the pool sits above the books and `Reclaim` books it as far as
+            // the pair's wVARA drops (G3 N-2 residual, needs another written-off pool).
+            return self.mark_pool_stuck(launch, in_pair);
         }
         Err(CallError::Retry)
     }
 
     /// The pair kept the pool's wVARA (H-02). The pool stays off the books, written off for
     /// `Reclaim`, so other launches can still list and unwind, and the launch becomes `Stuck`.
-    fn mark_pool_stuck(&mut self, launch: &Launch) -> Result<(), CallError> {
+    /// `in_pair` is the pair's wVARA now: `Reclaim` books at most what it drops by (G3 N-3).
+    fn mark_pool_stuck(&mut self, launch: &Launch, in_pair: U256) -> Result<(), CallError> {
         self.with_state_mut(|st| {
             st.unpend_wvara(launch.pool_vara);
+            st.written_off_total = st.written_off_total.saturating_add(launch.pool_vara);
             let l = st.launch_mut(&launch.token);
             l.pre_add_balances = None;
             l.wrapped = false;
             l.pool_written_off = launch.pool_vara;
+            l.pair_wvara_at_write_off = Some(in_pair);
         });
         Err(CallError::PoolStuck)
     }
@@ -2809,12 +2910,21 @@ impl<'a> LaunchpadService<'a> {
     /// nothing can be booked yet.
     async fn reclaim_pool(&mut self, launch: &Launch, gas: &GasConfig) -> Result<u128, CallError> {
         let wvara = launch.addrs.wvara;
-        // The stray deposit must have left the pinned pair: while the pair still holds wVARA of
-        // the written-off amount above its reserve, the surplus we see is not this pool.
+        // Only wVARA that left the pinned pair can be this pool: the pair's balance must have
+        // dropped since the write-off by more than what was booked already. Another launch's
+        // pool returned to the launchpad, or one returned only in part, is never booked here
+        // (G3 N-3). Where the pair's wVARA went the launchpad cannot see: RivrDEX's admin can
+        // send it elsewhere and return another launch's pool, which this then books (disclosed,
+        // OD-4 (b)).
         let in_pair = wire::vft_balance_of(wvara, launch.pair, gas).await?;
-        let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
-        let reserve_w = if launch.wvara_is_token0 { r0 } else { r1 };
-        if in_pair.saturating_sub(reserve_w) >= U256::from(launch.pool_written_off) {
+        let booked = launch.pool_vara.saturating_sub(launch.pool_written_off);
+        let left_pair = launch
+            .pair_wvara_at_write_off
+            .unwrap_or_default()
+            .saturating_sub(in_pair)
+            .saturating_sub(U256::from(booked));
+        let left_pair = if left_pair > U256::from(u128::MAX) { u128::MAX } else { left_pair.low_u128() };
+        if left_pair == 0 {
             return Err(CallError::Retry);
         }
         let churn_before = self.with_state(|st| st.wvara_churn);
@@ -2823,7 +2933,7 @@ impl<'a> LaunchpadService<'a> {
         let reading = WvaraReading { held, churn_before };
         let (short, amount) = self.with_state(|st| {
             let owed = st.launch(&launch.token).pool_written_off;
-            (st.wvara_short(reading), st.wvara_surplus_floor(reading, 0).min(owed))
+            (st.wvara_short(reading), st.wvara_surplus_floor(reading, 0).min(owed).min(left_pair))
         });
         if short {
             return Err(CallError::WvaraShortfall);

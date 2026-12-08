@@ -1452,9 +1452,10 @@ fn check_call(
             }
         }
     }
-    // Value: the free balance moves only by a spawned token's existential deposit or a top-up.
+    // Value: the free balance moves only by a spawned token's existential deposit, given back by
+    // the fee's first part for every launch recorded (G3 N-4), or a top-up.
     let expected = match fx.case {
-        Case::LaunchPlain | Case::LaunchFirstBuy => -((after.programs - before.programs) as i128 * ED as i128),
+        Case::LaunchPlain | Case::LaunchFirstBuy => launch_free_delta(before, after),
         Case::TopUpReserve if rep.as_ref().is_some_and(|r| r.ok) => fx.value as i128,
         _ => 0,
     };
@@ -1485,6 +1486,15 @@ fn check_call(
     }
 }
 
+/// What a launch call moves the free balance by: each spawned token's existential deposit leaves
+/// the reserve, and each launch recorded pays the fee's first part, up to the existential
+/// deposit, back into it (G3 N-4).
+fn launch_free_delta(before: &World, after: &World) -> i128 {
+    let spawned = (after.programs - before.programs) as i128;
+    let recorded = after.launches.len() as i128 - before.launches.len() as i128;
+    -spawned * ED as i128 + recorded * before.launch_fee.min(ED) as i128
+}
+
 /// The known holders' curve tokens of launch `i` (only the trader's move in a trade).
 fn tok_of(w: &World, i: usize) -> U256 {
     w.held[i].1
@@ -1493,7 +1503,7 @@ fn tok_of(w: &World, i: usize) -> U256 {
 /// The checks once the follow-up ran.
 fn check_end(fx: &Fx, before: &World, after: &World, end: &World, completed: bool, harms: &mut Vec<String>) {
     let expected = match fx.case {
-        Case::LaunchPlain | Case::LaunchFirstBuy => -((end.programs - before.programs) as i128 * ED as i128),
+        Case::LaunchPlain | Case::LaunchFirstBuy => launch_free_delta(before, end),
         Case::TopUpReserve if completed => fx.value as i128,
         _ => 0,
     };

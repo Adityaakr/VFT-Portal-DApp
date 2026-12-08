@@ -1117,7 +1117,10 @@ async fn twins(h: &Harness, n: u32, limit: u64, fee: u128) {
     assert_eq!(now, count + 2, "both launches are recorded");
     assert_eq!(parked, 0);
     assert!(h.svc().name_taken(b).await.unwrap());
-    assert_eq!(h.svc().free_balance().await.unwrap(), reserve - 2 * ED, "the reserve paid the two tokens' deposits");
+    // Each token's deposit came out of the reserve; the fee's first part, up to one deposit,
+    // put it back (G3 N-4).
+    let refill = 2 * fee.min(ED);
+    assert_eq!(h.svc().free_balance().await.unwrap(), reserve - 2 * ED + refill, "the reserve paid the two tokens' deposits");
     assert!(h.program_balance() >= h.liabilities().await + ED);
 }
 
@@ -1433,14 +1436,23 @@ async fn recheck_b_m09_window_can_refuse_every_buy() {
 
 /// Inverted (S1, RCB-07). The proof set a launch fee of half a VARA (below the existential
 /// deposit): a launch that never traded held a fee nobody could claim. Such a fee is refused
-/// now; the smallest accepted non-zero fee (one deposit) can be claimed on its own.
+/// now. The fee's first deposit refills the reserve (G3 N-4), so a fee of one deposit leaves the
+/// treasury nothing, a fee that would leave it less than one deposit is refused too, and the
+/// treasury's part of a fee of two deposits can be claimed on its own.
 #[tokio::test]
 async fn recheck_b_m05_a_sub_ed_fee_cannot_be_claimed_alone() {
     let h = setup().await;
-    let res = h.svc().queue_change(AdminChange::LaunchFee(vara(1) / 2)).with_params(admin).await;
-    assert!(err_text(&res).contains("BadConfig"), "{}", err_text(&res));
+    for bad in [vara(1) / 2, ED + ED / 2] {
+        let res = h.svc().queue_change(AdminChange::LaunchFee(bad)).with_params(admin).await;
+        assert!(err_text(&res).contains("BadConfig"), "{bad}: {}", err_text(&res));
+    }
     h.admin_change(AdminChange::LaunchFee(ED)).await;
     let t = try_launch(&h, CREATOR, "Small Fee", "SMF", ED).await.unwrap();
+    assert_eq!(h.info(t).await.protocol_fees, 0, "one deposit of fee refills the reserve only");
+    let got = h.svc().claim_protocol_fees(t).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap();
+    assert_eq!(got, Err(LaunchpadError::NothingToClaim));
+    h.admin_change(AdminChange::LaunchFee(2 * ED)).await;
+    let t = try_launch(&h, BUYER2, "Two Fee", "TWF", 2 * ED).await.unwrap();
     let got = h.svc().claim_protocol_fees(t).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap();
     assert_eq!(got, Ok(ED));
 }
@@ -1524,7 +1536,9 @@ async fn recheck_c_rcc13_a_sell_never_delivered_is_paid_from_donated_tokens() {
     let committed = h.svc().reconcile(token).with_params(|p| p.with_actor_id(actor(KEEPER))).await.unwrap().unwrap();
     system.run_to_block(system.block_height() + 2);
     assert!(committed, "a delivered sell must be committed");
-    assert!(h.balance(BUYER) as i128 - before as i128 > quote.low_u128() as i128 - vara(1) as i128);
+    // Paid the quote, less the gas of the approval, the stalled sell and its 300 Ggas message
+    // (about 1 VARA in gtest).
+    assert!(h.balance(BUYER) as i128 - before as i128 > quote.low_u128() as i128 - vara(2) as i128);
     assert!(h.program_balance() >= h.liabilities().await + ED);
 }
 

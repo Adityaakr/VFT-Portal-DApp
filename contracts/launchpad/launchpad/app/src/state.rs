@@ -120,7 +120,7 @@ pub enum AdminChange {
     /// Nominates the next admin; it takes over when it calls `AcceptAdmin`.
     Admin(ActorId),
     /// Listing deadline, `Stuck` timeout and pair settle wait of launches created after the
-    /// change (the settle wait applies to every launch: it describes RivrDEX, not the launch).
+    /// change; live launches keep theirs (G3 N-6).
     Graduation(GraduationTerms),
 }
 
@@ -314,11 +314,22 @@ pub struct Launch {
     pub fee_bps: u16,
     pub creator_fee_bps: u16,
     pub graduation_creator_share_bps: u16,
-    /// Launch fee the creator paid (booked to `protocol_fees`), M-05.
+    /// Launch fee the creator paid (M-05). Its first part, up to the existential deposit,
+    /// refilled the operating reserve, which pays each spawn's deposit; the rest was booked to
+    /// `protocol_fees` (G3 N-4).
     pub launch_fee: u128,
-    /// Block the anti-snipe window ends (exclusive): until then a buy may take at most
-    /// `snipe_max_tokens` (M-09).
+    /// Block the anti-snipe window ends (exclusive) if buys are never paused: `created_at` plus
+    /// the window. The window's clock stops while buys are paused, so the window really ends
+    /// `State::snipe_end` (G3 N-4). `LaunchInfo` returns that block here.
     pub snipe_until: u32,
+    /// Frozen `Config::snipe_window_blocks`: the window's length before any pause stretches it
+    /// (the term the creator signed; `snipe_until` moves, this does not).
+    pub snipe_window_blocks: u32,
+    /// `State::pause_clock` when the launch was created: the window is extended by the blocks
+    /// buys were paused after that.
+    pub pause_clock_at_launch: u64,
+    /// Most curve tokens one wallet may buy in total during the anti-snipe window (M-09, G3 N-4;
+    /// `State::snipe_bought`).
     pub snipe_max_tokens: U256,
     /// Most curve tokens the creator's wallet may hold from the curve (M-09).
     pub creator_max_tokens: U256,
@@ -335,6 +346,23 @@ pub struct Launch {
     pub listing_deadline_blocks: u32,
     /// Frozen `GraduationTerms::stuck_timeout_blocks` (OD-4).
     pub stuck_timeout_blocks: u32,
+    /// Frozen `GraduationTerms::pair_settle_blocks`: the settle wait of a deposit whose outcome
+    /// was not clean, like the other graduation terms out of an admin change's reach (G3 N-6).
+    pub pair_settle_blocks: u32,
+    /// Blocks added to the listing deadline: the blocks (at least one each time) a message that
+    /// could not finish its step (too little gas to send or wait for its calls, a lost lock, a
+    /// trap) held the lock while another `Graduate` was refused for it. Whoever starves a
+    /// graduation that way delays it only while paying for it, and never brings the listing
+    /// deadline, and with it the unwind, any closer (G3 N-5).
+    pub listing_extension: u32,
+    /// Block the current lock was taken.
+    pub lock_taken_at: u32,
+    /// A `Graduate` was refused (`GraduationInProgress`) while the current lock was held.
+    pub lock_contested: bool,
+    /// The pinned pair's wVARA balance when the pool was written off (`Stuck`), `None` for a
+    /// pool never written off. `Reclaim` books at most what the pair's balance dropped since,
+    /// so it never books wVARA another launch's pair returned (G3 N-3).
+    pub pair_wvara_at_write_off: Option<U256>,
     /// wVARA of the pool the pair kept (`Stuck`) and that has not been reclaimed. It is off the
     /// books; `Reclaim` books it for the holders once RivrDEX returns it (RCA-04).
     pub pool_written_off: u128,
@@ -376,13 +404,37 @@ impl Launch {
     /// runs a step before the deposit, and `Unwind` is open. A deposit already sent is still
     /// settled, and a pool already deposited still lists.
     pub fn listing_deadline_passed(&self, now: u32) -> bool {
-        now >= self.ready_at.saturating_add(self.listing_deadline_blocks)
+        now >= self.listing_deadline()
+    }
+
+    /// Block the listing deadline passes: `listing_deadline_blocks` after `Ready`, plus every
+    /// block a message that could not finish its step held the lock (G3 N-5).
+    pub fn listing_deadline(&self) -> u32 {
+        self.ready_at
+            .saturating_add(self.listing_deadline_blocks)
+            .saturating_add(self.listing_extension)
+    }
+
+    /// The lock was held from `lock_taken_at` to `until` by a message that did not finish its
+    /// step. If a `Graduate` was refused meanwhile, those blocks, at least one, do not count
+    /// toward the listing deadline before the deposit (G3 N-5).
+    pub fn extend_listing(&mut self, until: u32) {
+        let before_deposit = self.is_unwindable()
+            && matches!(self.state, LaunchState::Ready | LaunchState::Graduating | LaunchState::Failed);
+        if self.lock_contested && before_deposit {
+            let held = until.saturating_sub(self.lock_taken_at).max(1);
+            self.listing_extension = self.listing_extension.saturating_add(held);
+        }
+        self.lock_contested = false;
     }
 
     /// Whether VARA reclaimed later could still be owed to a holder who redeems now: the launch
     /// was unwound with its pool written off, and the pool may yet come back.
     pub fn reclaim_open(&self) -> bool {
-        self.state == LaunchState::Aborted && (self.pool_written_off > 0 || self.reclaimed > 0)
+        // Not `pool_written_off > 0 || reclaimed > 0`: between a `Reclaim`'s send and its reply
+        // both are zero, and a redemption then went unrecorded (G3 N-7). A pool once written off
+        // may come back at any time, so every later redemption is recorded.
+        self.state == LaunchState::Aborted && self.pair_wvara_at_write_off.is_some()
     }
 
     /// The reclaimed VARA `redeemed` curve tokens are owed in all (rounded down).
@@ -397,8 +449,16 @@ impl Launch {
         self.lock && now < self.lock_expires_at
     }
 
-    /// Takes the lock for message `owner` until `expires_at`.
-    pub fn take_lock(&mut self, owner: MessageId, expires_at: u32) {
+    /// Takes the lock for message `owner` at `now`, until `expires_at`. Callers take it only when
+    /// it is not held; one still set is an expired lock its message never released (its
+    /// continuation never ran), which does not count toward the listing deadline (G3 N-5).
+    pub fn take_lock(&mut self, owner: MessageId, now: u32, expires_at: u32) {
+        if self.lock {
+            let expired_at = self.lock_expires_at;
+            self.extend_listing(expired_at);
+        }
+        self.lock_taken_at = now;
+        self.lock_contested = false;
         self.lock = true;
         self.lock_owner = Some(owner);
         self.lock_expires_at = expires_at;
@@ -452,6 +512,15 @@ pub struct State {
     pub config: Config,
     pub admin: ActorId,
     pub paused_buys: bool,
+    /// Block the current pause of buys began, while buys are paused.
+    pub paused_since: Option<u32>,
+    /// Blocks buys were paused in all, ended pauses only (`pause_clock` adds the current one).
+    pub paused_blocks: u64,
+    /// Curve tokens each wallet bought from a launch inside its anti-snipe window:
+    /// `(launch, wallet) -> tokens` (G3 N-4). The entry is created before the buy's await, so its
+    /// continuation only updates it; entries of a launch whose window ended are pruned a few at a
+    /// time by later trades on that launch (`prune_snipe`).
+    pub snipe_bought: BTreeMap<(ActorId, ActorId), U256>,
     /// Every launch, `Spawning` ones included. Ordered maps and sets throughout: a hash table
     /// rebuilds itself when full, and an insert that has to rebuild it after an await can starve
     /// a message whose tokens or VARA already moved (re-check of 2026-12-04, RCB-02, RCB-09).
@@ -491,6 +560,9 @@ pub struct State {
     /// `wvara_pending`. A message that reads the wVARA balance takes it before the read; what
     /// it grew by meanwhile bounds how far the books moved while the read was in flight.
     pub wvara_churn: u128,
+    /// Sum of every launch's `pool_written_off`: wVARA that RivrDEX may return to the launchpad
+    /// for a launch other than the one asking (G3 N-2).
+    pub written_off_total: u128,
     /// Value sends awaiting their reply: (launch, recipient, amount). A bounce (error reply,
     /// value returned) re-credits the amount as a pending payout.
     pub payouts_in_flight: BTreeMap<MessageId, (ActorId, ActorId, u128)>,
@@ -548,6 +620,9 @@ impl State {
             config,
             admin,
             paused_buys: false,
+            paused_since: None,
+            paused_blocks: 0,
+            snipe_bought: BTreeMap::new(),
             launches: BTreeMap::new(),
             launch_order: Vec::new(),
             spawning: 0,
@@ -560,6 +635,7 @@ impl State {
             wvara_expected: 0,
             wvara_pending: 0,
             wvara_churn: 0,
+            written_off_total: 0,
             payouts_in_flight: BTreeMap::new(),
             wvara_in_flight: BTreeMap::new(),
             redemptions: BTreeMap::new(),
@@ -567,6 +643,49 @@ impl State {
             pending_admin: None,
             queued_changes: Vec::new(),
             next_change_id: 1,
+        }
+    }
+
+    /// Pauses or resumes buys at block `now`, keeping the pause clock (G3 N-4).
+    pub fn set_paused(&mut self, paused: bool, now: u32) {
+        match (self.paused_buys, paused) {
+            (false, true) => self.paused_since = Some(now),
+            (true, false) => {
+                let since = self.paused_since.take().unwrap_or(now);
+                self.paused_blocks = self.paused_blocks.saturating_add(u64::from(now.saturating_sub(since)));
+            }
+            _ => {}
+        }
+        self.paused_buys = paused;
+    }
+
+    /// Blocks buys have been paused in all, up to `now`.
+    pub fn pause_clock(&self, now: u32) -> u64 {
+        let current = self.paused_since.map_or(0, |since| u64::from(now.saturating_sub(since)));
+        self.paused_blocks.saturating_add(current)
+    }
+
+    /// Block `launch`'s anti-snipe window ends (exclusive), its clock stopped while buys were
+    /// paused after the launch (G3 N-4). A pause after the window ended moves this block by the
+    /// pause's length, which still leaves it behind `now`: the window never reopens.
+    pub fn snipe_end(&self, launch: &Launch, now: u32) -> u32 {
+        let paused = self.pause_clock(now).saturating_sub(launch.pause_clock_at_launch);
+        let paused = u32::try_from(paused).unwrap_or(u32::MAX);
+        launch.snipe_until.saturating_add(paused)
+    }
+
+    /// What `wallet` bought from `token` inside its anti-snipe window.
+    pub fn snipe_bought_by(&self, token: ActorId, wallet: ActorId) -> U256 {
+        self.snipe_bought.get(&(token, wallet)).copied().unwrap_or_default()
+    }
+
+    /// Drops up to `max` window entries of `token`; called once its window has ended, before an
+    /// await (removal never allocates; the key list is small).
+    pub fn prune_snipe(&mut self, token: ActorId, max: usize) {
+        let range = (token, ActorId::zero())..=(token, ActorId::from([u8::MAX; 32]));
+        let keys: Vec<(ActorId, ActorId)> = self.snipe_bought.range(range).take(max).map(|(k, _)| *k).collect();
+        for key in keys {
+            self.snipe_bought.remove(&key);
         }
     }
 
@@ -643,6 +762,7 @@ impl State {
         if op == WvaraOp::Reclaim {
             let l = self.launch_mut(&token);
             l.pool_written_off = l.pool_written_off.saturating_sub(amount);
+            self.written_off_total = self.written_off_total.saturating_sub(amount);
         }
         self.pend_wvara(amount);
         self.wvara_in_flight.insert(id, (token, op, amount));
@@ -743,6 +863,7 @@ impl State {
                     WvaraOp::Reclaim => {
                         let l = self.launch_mut(&token);
                         l.pool_written_off = l.pool_written_off.saturating_add(amount);
+                        self.written_off_total = self.written_off_total.saturating_add(amount);
                     }
                 }
             }
@@ -876,9 +997,13 @@ pub enum LaunchpadError {
     /// `min_amount` is the fewest tokens whose sale reaches it now (`U256::MAX` if none does);
     /// sell at least that, or everything held (owners' decision OD-1, RCB-02).
     SellBelowExistentialDeposit { min_amount: U256 },
-    /// `Reclaim` found nothing it can book for this launch: no pool written off, the pinned pair
-    /// still holds a stray deposit, or no unattributed wVARA covers it yet (RCA-04).
+    /// `Reclaim` found nothing it can book for this launch: no pool written off, nothing of it
+    /// left the pinned pair since the write-off, or no unattributed wVARA covers it yet (RCA-04,
+    /// G3 N-3).
     NotReclaimable,
+    /// Another message holds the launch's lock. The refusal is recorded: if that message then
+    /// cannot finish its step, the blocks it held the lock move the listing deadline (G3 N-5).
+    GraduationInProgress,
 }
 
 #[cfg(test)]
@@ -1204,15 +1329,50 @@ mod tests {
         l.sold_at_abort = U256::from(3u32);
         assert_eq!(l.reclaimed_share(U256::from(1u32)), 333);
         assert_eq!(l.reclaimed_share(U256::from(3u32)), 1_000);
-        // Redemptions are recorded while anything was or may still be reclaimed.
+        // Redemptions are recorded once the pool was written off: anything may still be
+        // reclaimed, including while a `Reclaim`'s burn awaits its reply and both the written-off
+        // amount and the pot read zero (G3 N-7).
         l.state = LaunchState::Aborted;
-        assert!(l.reclaim_open());
         l.reclaimed = 0;
         assert!(!l.reclaim_open(), "a pool never written off owes nobody anything later");
-        l.pool_written_off = 1;
+        l.pair_wvara_at_write_off = Some(U256::zero());
         assert!(l.reclaim_open());
+        l.pool_written_off = 0;
+        assert!(l.reclaim_open(), "a reclaim in flight leaves the pot open");
         l.state = LaunchState::Stuck;
         assert!(!l.reclaim_open(), "before the unwind a reclaim goes to the escrow");
+    }
+
+    /// G3 N-5: blocks a lock was held by a message that did not finish its step move the
+    /// listing deadline; an expired lock taken over counts until it expired.
+    #[test]
+    fn n5_starved_lock_holds_move_the_listing_deadline() {
+        let mut l: Launch = zeroed();
+        l.listing_deadline_blocks = 1_000;
+        l.ready_at = 50;
+        l.state = LaunchState::Graduating;
+        assert_eq!(l.listing_deadline(), 1_050);
+        // Starved, nobody refused meanwhile: nothing moves.
+        l.take_lock(MessageId::from([1u8; 32]), 100, 130);
+        l.extend_listing(103);
+        assert_eq!(l.listing_deadline(), 1_050);
+        // Starved within its block while a `Graduate` was refused: one block.
+        l.take_lock(MessageId::from([1u8; 32]), 100, 130);
+        l.lock_contested = true;
+        l.extend_listing(100);
+        assert_eq!(l.listing_deadline(), 1_051, "a refused Graduate counts at least one block");
+        l.release_lock(MessageId::from([1u8; 32]));
+        // Never released, contested: the next taker counts the hold until the lock expired.
+        l.take_lock(MessageId::from([2u8; 32]), 200, 230);
+        l.lock_contested = true;
+        l.take_lock(MessageId::from([3u8; 32]), 240, 270);
+        assert_eq!(l.listing_deadline(), 1_081);
+        assert!(!l.lock_contested);
+        // After the deposit nothing moves it.
+        l.liquidity_added = true;
+        l.lock_contested = true;
+        l.extend_listing(10_000);
+        assert_eq!(l.listing_deadline(), 1_081);
     }
 
     #[test]

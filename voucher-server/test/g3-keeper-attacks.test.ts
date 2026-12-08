@@ -363,6 +363,18 @@ test('G3 N-1: ListingDeadlinePassed at the estimate is a re-read; without obstru
 	assert.equal(sent[0].options!.tip, BASE_TIP)
 })
 
+test('G3 N-5: blocks a starved message held the lock move the listing deadline, and the keeper does not unwind before it', async () => {
+	const lp = new MockLaunchpad()
+	lp.add(1, { state: 'Graduating', step: 'FindOrCreatePair', ready_at: 0, listing_deadline_blocks: 1000, listing_extension: 300 })
+	lp.node.head = 1100
+	lp.outcome = () => ({ ok: null })
+	const k = mainnetKeeper(lp)
+	await block(lp, k.keeper)
+	await block(lp, k.keeper)
+	const sent = lp.calls.filter((c) => c.sent).map((c) => c.fn)
+	assert.ok(sent.length > 0 && sent.every((fn) => fn === 'Graduate'), `before the moved deadline: ${JSON.stringify(sent)}`)
+})
+
 test('G3 N-1: the unwind withheld at the deadline turns /health red and says why', async () => {
 	const lp = new MockLaunchpad()
 	const x = lp.add(1, { state: 'Graduating', step: 'AddLiquidity', ready_at: H0, listing_deadline_blocks: 50, pool_vara: POOL_VARA.toString() })

@@ -37,6 +37,11 @@ export type LaunchView = {
 	 * `Graduate` refuses its steps before the deposit (`ListingDeadlinePassed`; plan 4.4, OD-3).
 	 */
 	listing_deadline_blocks?: number | string
+	/**
+	 * Blocks added to the listing deadline: blocks a message that could not finish its step held
+	 * the launch's lock while a `Graduate` was refused for it (G3 N-5). Absent before G4: 0.
+	 */
+	listing_extension?: number | string
 	/** wVARA of a `Stuck` launch's pool that RivrDEX has not returned yet; `Reclaim` books it (RCA-04). */
 	pool_written_off?: number | string | bigint
 }
@@ -238,13 +243,19 @@ function unwindable(launch: LaunchView): boolean {
 	return UNWINDABLE_STEPS.includes(launch.step) && !launch.liquidity_added && launch.pre_add_balances === null
 }
 
+/**
+ * The launch's listing deadline: `ready_at` plus its listing deadline plus the blocks starved
+ * messages held its lock (G3 N-5; mirrors `Launch::listing_deadline`). `undefined` without terms.
+ */
+export function listingDeadline(launch: LaunchView): number | undefined {
+	if (launch.listing_deadline_blocks === undefined || launch.listing_deadline_blocks === null) return undefined
+	return Number(launch.ready_at) + Number(launch.listing_deadline_blocks) + Number(launch.listing_extension ?? 0)
+}
+
 /** The launch's listing deadline, counted from `Ready`, has passed (OD-3; mirrors `listing_deadline_passed`). */
 export function pastListingDeadline(launch: LaunchView, head: number): boolean {
-	return (
-		launch.listing_deadline_blocks !== undefined &&
-		launch.listing_deadline_blocks !== null &&
-		head >= Number(launch.ready_at) + Number(launch.listing_deadline_blocks)
-	)
+	const deadline = listingDeadline(launch)
+	return deadline !== undefined && head >= deadline
 }
 
 /** `graduation_timeout_blocks` have passed since the first failure. */
@@ -1205,7 +1216,7 @@ export class Keeper {
 						this.waitingUntil.set(token, until)
 						this.alert(
 							`page-unwind:${token}`,
-							`PAGE: ${token} reached its listing deadline (block ${Number(info.ready_at) + Number(info.listing_deadline_blocks)}) while its graduation ` +
+							`PAGE: ${token} reached its listing deadline (block ${listingDeadline(info)}) while its graduation ` +
 								`was being obstructed (${ob.pair} pair refusals, ${ob.contended} contested messages; the last at block ${ob.head}). Someone may be ` +
 								`forcing an unwind (RCA-01, N-1). The keeper does not unwind it before ${new Date(until).toISOString()}; anyone else still may. ` +
 								'An operator must look now: see "A launch held or obstructed by a third party" in docs/OPERATIONS.md',
@@ -1227,7 +1238,7 @@ export class Keeper {
 					this.alert(
 						`unwind:${token}`,
 						pastListingDeadline(info, this.lastHead)
-							? `unwinding ${token}: its pool is not deposited and its listing deadline (block ${Number(info.ready_at) + Number(info.listing_deadline_blocks)}) has passed (OD-3)`
+							? `unwinding ${token}: its pool is not deposited and its listing deadline (block ${listingDeadline(info)}) has passed (OD-3)`
 							: `unwinding ${token}: its graduation has failed since block ${String(info.failed_since)}, past its timeout`
 					)
 				}
