@@ -3,37 +3,14 @@
  * every well-formed `/tokens/<id>` used to send one keyed query, so 20 random ids cost 20 queries
  * of the server's trusted budget. Pure and clock-injected so it is unit tested; `server.ts` wires it.
  *
- * - `ResponseCache`: one answer per query and variables, kept `ttlMs`, at most `maxEntries`
- *   (oldest dropped first), so a page or an id asked again within the TTL costs nothing, a
- *   missing id included. Concurrent asks for the same key share one request.
- * - `TokenBucket`: how many queries per window may carry the trusted key. Past it a query goes
- *   out without the key, on the per-client lane every visitor has, so nobody can spend the
- *   server's own budget faster than this.
+ * `ResponseCache`: one answer per query and variables, kept `ttlMs`, at most `maxEntries` (oldest
+ * dropped first), so a page or an id asked again within the TTL costs nothing, a missing id
+ * included. Concurrent asks for the same key share one request. A failed load, and an answer
+ * `keep` refuses (a GraphQL error carried in a 200, G5-FE-07), is not kept.
+ *
+ * Who pays for an uncached query is the gateway's per-visitor rate (`server.ts` names the visitor
+ * in `x-client-address`, G5-FE-08), not a budget of the site's own.
  */
-
-export class TokenBucket {
-	private tokens: number
-	private last: number
-
-	constructor(
-		private readonly capacity: number,
-		private readonly refillPerMs: number,
-		private readonly now: () => number = Date.now
-	) {
-		this.tokens = capacity
-		this.last = now()
-	}
-
-	/** Takes one token if there is one. */
-	take(): boolean {
-		const t = this.now()
-		this.tokens = Math.min(this.capacity, this.tokens + (t - this.last) * this.refillPerMs)
-		this.last = t
-		if (this.tokens < 1) return false
-		this.tokens -= 1
-		return true
-	}
-}
 
 type Entry<T> = { at: number; value: Promise<T> }
 
@@ -46,17 +23,20 @@ export class ResponseCache<T> {
 		private readonly now: () => number = Date.now
 	) {}
 
-	/** The cached answer for `key`, or `load()`'s; a failed load is not kept. */
-	get(key: string, load: () => Promise<T>): Promise<T> {
+	/** The cached answer for `key`, or `load()`'s; a failed load, or one `keep` refuses, is not kept. */
+	get(key: string, load: () => Promise<T>, keep: (value: T) => boolean = () => true): Promise<T> {
 		const t = this.now()
 		const hit = this.entries.get(key)
 		if (hit && t - hit.at < this.ttlMs) return hit.value
 		if (hit) this.entries.delete(key)
 		const value = load()
 		this.entries.set(key, { at: t, value })
-		value.catch(() => {
+		const drop = () => {
 			if (this.entries.get(key)?.value === value) this.entries.delete(key)
-		})
+		}
+		value.then((v) => {
+			if (!keep(v)) drop()
+		}, drop)
 		while (this.entries.size > this.maxEntries) {
 			const oldest = this.entries.keys().next().value
 			if (oldest === undefined) break
@@ -70,9 +50,14 @@ export class ResponseCache<T> {
 	}
 }
 
-/** Defaults: 15 s per answer, 5 000 answers, 60 keyed queries a minute (burst 60). */
+/** A GraphQL answer worth keeping: one without `errors` (G5-FE-07). */
+export const answerWithoutErrors = (answer: unknown): boolean => {
+	const errors = (answer as { errors?: unknown } | null)?.errors
+	return !(Array.isArray(errors) && errors.length > 0)
+}
+
+/** Defaults: 15 s per answer, 5 000 answers. */
 export const SERVER_INDEXER_LIMITS = {
 	ttlMs: 15_000,
 	maxEntries: 5_000,
-	trustedPerMinute: 60,
 } as const

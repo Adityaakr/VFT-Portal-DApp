@@ -98,6 +98,8 @@ ENV NEXT_TELEMETRY_DISABLED=1
 # (docker run -e CSP_REPORT_URI=https://...) to receive violation reports.
 # GQL_TRUSTED_CLIENT_TOKEN is a run-time secret too (docker run -e GQL_TRUSTED_CLIENT_TOKEN=...):
 # never a build ARG, so it is in no image layer and never in the browser bundle.
+# Behind a proxy that appends to X-Forwarded-For, set SITE_TRUST_PROXY_HOPS (the number of such
+# proxies) so the indexer gateway charges server-side queries to the visitor (G5-FE-08).
 
 RUN addgroup --system --gid 1001 nodejs
 RUN adduser --system --uid 1001 nextjs

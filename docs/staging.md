@@ -66,6 +66,7 @@ Run-time, server-only variables (never `NEXT_PUBLIC_*`):
 | Variable | Staging value |
 | --- | --- |
 | `GQL_TRUSTED_CLIENT_TOKEN` | the same value as the staging explorer's `GQL_TRUSTED_CLIENT_TOKEN` (at least 32 characters). Server-rendered token pages send it as `x-api-key`, so they are not rate-limited together with browsers. |
+| `SITE_TRUST_PROXY_HOPS` | the number of proxies in front of the Next server that append to `X-Forwarded-For` (0 to 5). Unset: 1 on Vercel, 0 elsewhere. Each server-side indexer query names the visitor it renders for in `x-client-address`, read from that entry, and the gateway holds it to the visitor's per-client rate (G5-FE-08). With 0 no visitor is named and only the trusted lane's own rate bounds these queries. |
 | `CSP_REPORT_URI` | optional https URL that receives Content-Security-Policy violation reports |
 
 The Content-Security-Policy is always enforced (`frontend/src/proxy.ts`, with a per-request

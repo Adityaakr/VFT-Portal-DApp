@@ -17,7 +17,7 @@ import {
 } from '@/lib/curve/disclosures'
 import { frozenTermsMismatch, parseLaunchpadConfig, termsKey } from '@/lib/curve/terms'
 import { termsText } from '@/lib/terms'
-import { ResponseCache, TokenBucket } from '@/lib/indexer/server-cache'
+import { ResponseCache } from '@/lib/indexer/server-cache'
 import { ClassicSpawnPendingError, spawnPendingFor, spawnResolutionText } from '@/lib/sails/classic-tx'
 import { makeLaunch } from './fixtures/launch'
 
@@ -110,7 +110,8 @@ describe('G3-FE-07 / RCF-09: statements no stronger than the code', () => {
 
 	it('a stuck launch is unwindable after its stuck timeout, not its graduation timeout', () => {
 		expect(src('lib/curve/indexer-status.ts')).toMatch(/anyone can unwind it after its stuck timeout/)
-		expect(src('components/sections/tokens/curve/trade-panel.tsx')).toMatch(/unwindable after the stuck timeout/)
+		expect(src('lib/curve/disclosures.ts')).toMatch(/'Graduation stuck: unwindable after the stuck timeout'/)
+		expect(src('components/sections/tokens/curve/trade-panel.tsx')).toMatch(/blocker = stuckBlockerText\(/)
 	})
 
 	it('the small-sell notice reads the chain’s existential deposit instead of a hard-coded 1 VARA', () => {
@@ -152,7 +153,7 @@ describe('G3-FE-03 / RCF-01 / RCC-12: Reclaim and ClaimReclaimed are offered', (
 	})
 
 	it('the button text says what booking does, before and after the unwind, and that it can book nothing', () => {
-		expect(reclaimText(BigInt(591) * VARA, true)).toMatch(/kept 591 VARA of this launch’s pool.*shared pro-rata by every token sold when the launch was unwound, and each holder, including those who already redeemed, claims their share on this page\. If nothing has come back yet, the call books nothing and changes nothing\.$/)
+		expect(reclaimText(BigInt(591) * VARA, true)).toMatch(/kept 591 VARA of this launch’s pool.*shared pro-rata by every token sold when the launch was unwound\. A holder claims its share on this page once it has redeemed its tokens; one that already redeemed can claim at once\. If nothing has come back yet, the call books nothing and changes nothing\.$/)
 		expect(reclaimText(BigInt(591) * VARA, false)).toMatch(/goes back into what holders redeem once the launch is unwound/)
 	})
 
@@ -234,21 +235,11 @@ describe('RCF-07 (site side): server-rendered token pages cannot spend the trust
 		expect(cache.size).toBe(3)
 	})
 
-	it('lets only so many queries a minute carry the trusted key', () => {
-		let t = 0
-		const bucket = new TokenBucket(60, 60 / 60_000, () => t)
-		let keyed = 0
-		for (let i = 0; i < 1_000; i++) if (bucket.take()) keyed++
-		expect(keyed).toBe(60)
-		t = 30_000
-		keyed = 0
-		for (let i = 0; i < 1_000; i++) if (bucket.take()) keyed++
-		expect(keyed).toBe(30)
-	})
-
-	it('the server fetch goes through both', () => {
+	// The site-wide cap of 60 keyed queries a minute is gone (G5-FE-08): past it, queries fell to the
+	// public lane of the server's own address. Each query now names its visitor; see g5-site.test.ts.
+	it('the server fetch goes through the cache', () => {
 		const server = src('lib/indexer/server.ts')
-		expect(server).toMatch(/cache\.get\(JSON\.stringify\(\[query, variables\]\)/)
-		expect(server).toMatch(/indexerHeaders\(trusted\.take\(\) \? process\.env\.GQL_TRUSTED_CLIENT_TOKEN : undefined\)/)
+		expect(server).toMatch(/cache\.get\(\s*JSON\.stringify\(\[query, variables\]\)/)
+		expect(server).not.toMatch(/TokenBucket|trusted\.take/)
 	})
 })

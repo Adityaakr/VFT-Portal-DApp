@@ -26,6 +26,7 @@ import {
 	parseVara,
 	quoteOut,
 	spotPricePlanck,
+	unwindAllowed,
 } from '@/lib/curve'
 import type { Launch } from '@/lib/sails/launchpad'
 import {
@@ -37,7 +38,14 @@ import {
 	useVaraBalance,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
-import { ALLOWANCE_RISK, reclaimText, sellApprovalText, stuckUnwindText } from '@/lib/curve/disclosures'
+import {
+	ALLOWANCE_RISK,
+	reclaimBookedText,
+	reclaimText,
+	sellApprovalText,
+	stuckBlockerText,
+	stuckUnwindText,
+} from '@/lib/curve/disclosures'
 import {
 	ZERO_QUOTE_TEXT,
 	approxDuration,
@@ -140,7 +148,11 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	// Anti-snipe window and the creator's cap (M-09): the quote is 0 above the first and ignores the
 	// second and what this wallet already bought in the window (G3 N-4).
 	const windowOpen = config?.headBlock !== undefined && config.headBlock < Number(launch.snipe_until)
-	const { data: windowBought } = useSnipeBought(token, walletAccount?.decodedAddress, windowOpen && side === 'buy')
+	// Until SnipeBought has answered, what this wallet bought in the window is unknown: no buy is
+	// offered, rather than one the contract may refuse (G5-FE-05).
+	const snipeBought = useSnipeBought(token, walletAccount?.decodedAddress, windowOpen && side === 'buy')
+	const windowBought = snipeBought.data
+	const windowBoughtUnknown = windowOpen && side === 'buy' && !aborted && !!walletAccount && windowBought === undefined
 	const caps = buyCaps(launch, walletAccount?.decodedAddress, config?.headBlock, windowBought)
 	const cap = side === 'buy' && !aborted ? bindingCap(caps) : undefined
 	const capMaxVara = cap ? maxGrossForTokens(launch, cap.maxTokens) : undefined
@@ -154,9 +166,14 @@ export function TradePanel({ token, launch, symbol }: Props) {
 		blocker = `Graduating · step ${GRAD_STEP_INDEX[launch.step] ?? 1}/${GRAD_STEPS_TOTAL}`
 	else if (launch.busy) blocker = 'A trade is settling, try again in a moment'
 	else if (launch.state === 'Failed') blocker = 'Graduation paused'
-	else if (String(launch.state) === 'Stuck') blocker = 'Graduation stuck: unwindable after the stuck timeout'
+	else if (String(launch.state) === 'Stuck')
+		blocker = stuckBlockerText(big(launch.pool_written_off), config?.headBlock !== undefined && unwindAllowed(launch, config.headBlock))
 	else if (!tradable) blocker = 'Trading is closed on this curve'
 	else if (parsed === undefined) blocker = side === 'buy' ? 'Enter a VARA amount' : `Enter a ${symbol} amount`
+	else if (windowBoughtUnknown)
+		blocker = snipeBought.isError
+			? 'Could not read what this wallet bought in the anti-snipe window, try again in a moment'
+			: 'Reading what this wallet bought in the anti-snipe window…'
 	else if (creatorCapReached) blocker = creatorCapReachedText(fmtTokens(caps.creator!.maxTokens, 0), symbol)
 	else if (side === 'buy' && amountUnits > ZERO && amountUnits < minTrade)
 		blocker = `Minimum buy is ${formatVara(minTrade, 0)} VARA`
@@ -233,11 +250,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const onReclaim = () =>
 		run('Booking', async () => {
 			const booked = await reclaim(token)
-			alert.success(
-				aborted
-					? `Booked ${formatVara(booked)} VARA of returned pool to this launch. Every holder can now claim their share on this page.`
-					: `Booked ${formatVara(booked)} VARA of returned pool to this launch. Holders redeem it once the launch is unwound.`
-			)
+			alert.success(reclaimBookedText(formatVara(booked), aborted))
 		})
 
 	if (launch.state === 'Graduated') {
