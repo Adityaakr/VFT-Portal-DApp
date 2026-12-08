@@ -3,24 +3,27 @@
 // declare; those stay), with the backfill of existing rows added by hand.
 //
 // RCE-05: coin.factory_program, the program whose MemeCreated (or Launched) created the coin;
-// MemeRemoved is matched on it and meme_id. Existing rows take their factory row's address (a
-// Classic coin) or its launchpad_program (a curve coin): right for a database that indexed one
-// factory, which is every database before this branch. A database that indexed two factories
-// with this branch's earlier code must be re-indexed from MIN_BLOCK_NUMBER instead.
-// G3 review 2026-12-08, G3E-01: such a database is recognised and refused before anything
-// changes. Its factory row's id (the factory first indexed) differs from its address (the last
-// one taken), and its Classic coins came from either: the backfill would give some of them the
-// other factory's program, and a MemeRemoved of that factory would then remove them.
+// MemeRemoved is matched on it and meme_id. Existing curve coins take their factory row's
+// launchpad_program (the curve handler always set coin.factory).
+// G5 review 2026-12-08, G5-E-04: Classic coins never had a factory row (MemeCreated never set
+// coin.factory), so they cannot be tagged through it. Every existing Classic coin is tagged with
+// the one factory program this database indexed, found by classicOrigin() below; when that is
+// not certain the migration refuses before anything changes, and the operator either names the
+// program (LEGACY_CLASSIC_FACTORY) or re-indexes from MIN_BLOCK_NUMBER into an empty database.
+// G3E-01 and G5-E-03: a database whose factory row's id differs from its address (DNS moved it
+// to another program), or whose FACTORY_PROGRAM lists more than one program, may hold Classic
+// coins of two factories; tagging them all with one would let a MemeRemoved of that factory
+// remove the other's coins. Both are refused.
 //
 // RCE-07: coin.admin_count counts the current admins; coin.admins keeps at most the first 16.
 module.exports = class Data1796500000000 {
     name = 'Data1796500000000'
 
     async up(db) {
-        await refuseMixedFactories(db)
+        const origin = await classicOrigin(db, process.env)
         await db.query(`ALTER TABLE "coin" ADD "factory_program" text`)
         await db.query(`CREATE INDEX "IDX_a81674557e60f794bffcc1087f" ON "coin" ("factory_program") `)
-        await db.query(`UPDATE "coin" SET "factory_program" = "factory"."address" FROM "factory" WHERE "coin"."factory_id" = "factory"."id" AND "coin"."kind" = 'CLASSIC'`)
+        if (origin) await db.query(`UPDATE "coin" SET "factory_program" = $1 WHERE "kind" = 'CLASSIC'`, [origin])
         await db.query(`UPDATE "coin" SET "factory_program" = "factory"."launchpad_program" FROM "factory" WHERE "coin"."factory_id" = "factory"."id" AND "coin"."kind" = 'CURVE'`)
         await db.query(`ALTER TABLE "coin" ADD "admin_count" integer NOT NULL DEFAULT 0`)
         await db.query(`UPDATE "coin" SET "admin_count" = cardinality("admins")`)
@@ -35,18 +38,51 @@ module.exports = class Data1796500000000 {
     }
 }
 
-/** G3E-01: refuse a database whose Classic coins may come from two factories (see above). */
-async function refuseMixedFactories(db) {
-    const factories = (await db.query(`SELECT "id", "address" FROM "factory"`)) ?? []
-    const mixed = factories.filter((f) => f.id !== f.address)
-    if (mixed.length === 0) return
+const PROGRAM_ID = /^0x[0-9a-f]{64}$/
+
+/** As config.ts parseProgramIds: comma-separated, trimmed, lower-cased, de-duplicated. */
+function programIds(name, value) {
+    const ids = String(value ?? '').split(',').map((v) => v.trim().toLowerCase()).filter(Boolean)
+    for (const id of ids) {
+        if (!PROGRAM_ID.test(id)) throw new Error(`[migration 1796500000000] ${name} must list 0x followed by 64 hex characters, got "${id}"`)
+    }
+    return [...new Set(ids)]
+}
+
+/**
+ * The factory program that created every Classic coin already stored (G5-E-04), or undefined when
+ * there is none. Refuses (throws, before any change) when it cannot be told (G3E-01, G5-E-03).
+ */
+async function classicOrigin(db, env) {
     const [{ n } = { n: 0 }] = (await db.query(`SELECT count(*)::int AS "n" FROM "coin" WHERE "kind" = 'CLASSIC'`)) ?? []
-    if (Number(n) === 0) return
+    if (Number(n) === 0) return undefined
+    const factories = ((await db.query(`SELECT "id", "address" FROM "factory"`)) ?? []).map((f) => ({
+        id: String(f.id).toLowerCase(),
+        address: String(f.address).toLowerCase(),
+    }))
+    const recorded = [...new Set(factories.flatMap((f) => [f.id, f.address]))]
+    const named = programIds('LEGACY_CLASSIC_FACTORY', env.LEGACY_CLASSIC_FACTORY)
+    if (named.length > 0) {
+        if (named.length === 1 && recorded.includes(named[0])) return named[0]
+        throw new Error(
+            `[migration 1796500000000] LEGACY_CLASSIC_FACTORY=${named.join(',')} must name one program, ` +
+            `and one this database recorded (${recorded.join(', ') || 'no factory row'}).`
+        )
+    }
+    const listed = programIds('FACTORY_PROGRAM', env.FACTORY_PROGRAM)
+    const one = recorded.length === 1 ? recorded[0] : undefined
+    if (one && (listed.length === 0 || (listed.length === 1 && listed[0] === one))) return one
+    const why =
+        recorded.length === 0
+            ? 'it has no factory row'
+            : recorded.length > 1
+              ? `its factory row names ${recorded.join(' and ')} (G3E-01: DNS moved it to another program)`
+              : `FACTORY_PROGRAM lists ${listed.join(', ')}, not only the factory it recorded (${one}) (G5-E-03)`
     throw new Error(
-        `[migration 1796500000000] factory ${mixed.map((f) => `${f.id} (now ${f.address})`).join(', ')}: ` +
-        `this database indexed Classic coins of more than one factory program, and which one created ` +
-        `each of its ${n} Classic coins is not recorded. Backfilling coin.factory_program would tag ` +
-        `some with the wrong factory, and a MemeRemoved of that factory would then delete them ` +
-        `(G3E-01). Re-index into an empty database from MIN_BLOCK_NUMBER instead.`
+        `[migration 1796500000000] this database holds ${n} Classic coins, and the factory program ` +
+        `that created them is not certain: ${why}. Tagging them with the wrong one would let a ` +
+        `MemeRemoved of that factory delete the other's coins. If every Classic coin in it came from ` +
+        `one factory, run the migration with LEGACY_CLASSIC_FACTORY=<that program>; otherwise ` +
+        `re-index into an empty database from MIN_BLOCK_NUMBER instead.`
     )
 }
