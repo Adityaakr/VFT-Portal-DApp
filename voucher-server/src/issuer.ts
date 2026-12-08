@@ -291,7 +291,15 @@ export type Nonces = {
 export function nonceManagedSend<Tx>(
 	nonces: Nonces,
 	submit: (tx: Tx, signing: Signing) => Promise<Submitted>,
-	hashOf: (tx: Tx) => string | undefined = (tx) => (tx as { hash?: { toHex(): string } }).hash?.toHex()
+	hashOf: (tx: Tx) => string | undefined = (tx) => (tx as { hash?: { toHex(): string } }).hash?.toHex(),
+	/**
+	 * How long a transaction may go without a status before its fate counts as unknown (held until
+	 * its era ends, then freed). polkadot-js drops `author_*` subscriptions on a reconnect, so
+	 * `included` may never settle; without this the nonce stayed held for good and every later
+	 * issuer transaction queued behind the gap until a restart (G3-D-05). Default: two eras of
+	 * 3-second blocks, after which the transaction can no longer be included.
+	 */
+	silentAfterMs = 2 * 64 * 3_000
 ): (tx: Tx) => Promise<Submitted> {
 	const fate = async (nonce: number, tx: Tx, e: unknown) => {
 		const message = e instanceof Rejected ? e.message : describeError(e)
@@ -308,10 +316,30 @@ export function nonceManagedSend<Tx>(
 			await fate(nonce, tx, e)
 			throw e
 		}
+		// The first of: its status, or no status for `silentAfterMs` (G3-D-05). Once the wait has
+		// run out, a late status changes nothing: the nonce is held as unknown until its era ends,
+		// and a late answer must not free a nonce another transaction may hold by then.
+		let decided = false
+		const timer = setTimeout(() => {
+			if (decided) return
+			decided = true
+			nonces.unknown(nonce, safeHash(hashOf, tx))
+		}, silentAfterMs)
+		;(timer as { unref?: () => void }).unref?.()
 		submitted.included
 			.then(
-				() => nonces.settled(nonce),
-				(e) => fate(nonce, tx, e)
+				() => {
+					if (decided) return
+					decided = true
+					clearTimeout(timer)
+					nonces.settled(nonce)
+				},
+				(e) => {
+					if (decided) return
+					decided = true
+					clearTimeout(timer)
+					return fate(nonce, tx, e)
+				}
 			)
 			.catch(() => undefined)
 		return submitted
