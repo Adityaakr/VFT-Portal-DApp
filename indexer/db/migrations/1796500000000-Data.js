@@ -7,12 +7,17 @@
 // Classic coin) or its launchpad_program (a curve coin): right for a database that indexed one
 // factory, which is every database before this branch. A database that indexed two factories
 // with this branch's earlier code must be re-indexed from MIN_BLOCK_NUMBER instead.
+// G3 review 2026-12-08, G3E-01: such a database is recognised and refused before anything
+// changes. Its factory row's id (the factory first indexed) differs from its address (the last
+// one taken), and its Classic coins came from either: the backfill would give some of them the
+// other factory's program, and a MemeRemoved of that factory would then remove them.
 //
 // RCE-07: coin.admin_count counts the current admins; coin.admins keeps at most the first 16.
 module.exports = class Data1796500000000 {
     name = 'Data1796500000000'
 
     async up(db) {
+        await refuseMixedFactories(db)
         await db.query(`ALTER TABLE "coin" ADD "factory_program" text`)
         await db.query(`CREATE INDEX "IDX_a81674557e60f794bffcc1087f" ON "coin" ("factory_program") `)
         await db.query(`UPDATE "coin" SET "factory_program" = "factory"."address" FROM "factory" WHERE "coin"."factory_id" = "factory"."id" AND "coin"."kind" = 'CLASSIC'`)
@@ -28,4 +33,20 @@ module.exports = class Data1796500000000 {
         await db.query(`DROP INDEX "public"."IDX_a81674557e60f794bffcc1087f"`)
         await db.query(`ALTER TABLE "coin" DROP COLUMN "factory_program"`)
     }
+}
+
+/** G3E-01: refuse a database whose Classic coins may come from two factories (see above). */
+async function refuseMixedFactories(db) {
+    const factories = (await db.query(`SELECT "id", "address" FROM "factory"`)) ?? []
+    const mixed = factories.filter((f) => f.id !== f.address)
+    if (mixed.length === 0) return
+    const [{ n } = { n: 0 }] = (await db.query(`SELECT count(*)::int AS "n" FROM "coin" WHERE "kind" = 'CLASSIC'`)) ?? []
+    if (Number(n) === 0) return
+    throw new Error(
+        `[migration 1796500000000] factory ${mixed.map((f) => `${f.id} (now ${f.address})`).join(', ')}: ` +
+        `this database indexed Classic coins of more than one factory program, and which one created ` +
+        `each of its ${n} Classic coins is not recorded. Backfilling coin.factory_program would tag ` +
+        `some with the wrong factory, and a MemeRemoved of that factory would then delete them ` +
+        `(G3E-01). Re-index into an empty database from MIN_BLOCK_NUMBER instead.`
+    )
 }

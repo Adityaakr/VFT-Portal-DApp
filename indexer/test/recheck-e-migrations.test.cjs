@@ -58,8 +58,8 @@ function replayMigrations(skipLast = 0) {
         delete tables.get(m[1]).get(m[2]).default
       } else if ((m = /^ALTER TABLE "([^"]+)" ALTER COLUMN "([^"]+)" SET DEFAULT (.+)$/.exec(sql))) {
         tables.get(m[1]).get(m[2]).default = m[3]
-      } else if (/^UPDATE "[^"]+" SET /.test(sql)) {
-        // a backfill of existing rows: data, not schema
+      } else if (/^(UPDATE "[^"]+" SET |SELECT )/.test(sql)) {
+        // a backfill of existing rows, or a read before it (G3E-01): data, not schema
       } else throw new Error(`unparsed migration statement: ${sql.slice(0, 80)}`)
     }
     return { tables, indexes, files, count: stmts.length }
@@ -149,4 +149,35 @@ test('schema.graphql (what the GraphQL API selects) maps onto columns the migrat
   }
   console.log(`schema.graphql properties checked against migration columns: ${checked}; missing: ${problems.length}`)
   assert.deepEqual(problems, [])
+})
+
+test('G3E-01: migration 1796500000000 refuses a database whose factory row names two programs', async () => {
+  const M = require(path.join(INDEXER, 'db/migrations/1796500000000-Data.js'))
+  const X = '0x' + 'a'.repeat(64)
+  const Y = '0x' + 'b'.repeat(64)
+  const run = async (factory, classicCoins) => {
+    const stmts = []
+    const db = {
+      query: async (sql) => {
+        stmts.push(sql)
+        if (/^SELECT "id", "address" FROM "factory"/.test(sql)) return factory
+        if (/^SELECT count\(\*\)/.test(sql)) return [{ n: classicCoins }]
+        return []
+      },
+    }
+    await new M().up(db)
+    return stmts
+  }
+  // one factory (or an empty database): migrated as before
+  assert.ok((await run([{ id: X, address: X }], 5)).some((s) => /ADD "factory_program"/.test(s)))
+  assert.ok((await run([], 0)).some((s) => /ADD "factory_program"/.test(s)))
+  // the row was first indexed with X and now names Y, but there are no Classic coins: nothing to mis-tag
+  assert.ok((await run([{ id: X, address: Y }], 0)).some((s) => /ADD "factory_program"/.test(s)))
+  // X then Y with Classic coins: refused before any statement changes the database
+  await assert.rejects(run([{ id: X, address: Y }], 3), /G3E-01.*Re-index into an empty database/s)
+  const seen = []
+  const db = { query: async (sql) => { seen.push(sql); return /FROM "factory"/.test(sql) ? [{ id: X, address: Y }] : [{ n: 3 }] } }
+  await assert.rejects(new M().up(db))
+  assert.ok(seen.every((s) => /^SELECT /.test(s)), seen.join('\n'))
+  console.log(`G4 G3E-01: refused with only ${seen.length} SELECTs run`)
 })
