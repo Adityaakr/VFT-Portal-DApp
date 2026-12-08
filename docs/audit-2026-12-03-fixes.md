@@ -4,6 +4,7 @@ The external audit of Tokenator Curve Launch v2 (report `Tokenator-Curve-Launch-
 
 - Branch: `audit-fixes-2026-12-03`, pushed to `github.com/shashwatweb3/VFT-Portal-DApp`. Base `d00963e`; head `14e34ec` when this file was first written. Updated on 2026-12-04 with the owners' decisions on every open item (section 4); each decided row says "Owner decision 2026-12-04: …" and names its commits.
 - Corrected on 2026-12-05 after the re-check of 2026-12-04 (re-check fix plan, section 12): every row has a status in the vocabulary below, a test, a re-review and a residual; the counts are generated; the false statements are struck through; the re-check's findings and their progress are in the last section.
+- Updated on 2026-12-08 after the G3 review (2026-12-06) and the G4 fix round: the re-check rows say what is on this branch and what G3 found, and the last section lists G3's own findings and what G4 did about each. No status changed: the G4 fixes wait for the next independent review.
 - Nothing was deployed and no transaction was sent to any public network. The full local-node run in AGENTS.md was done on 2026-12-04 on a Gear 2.1.1 dev node (M-15); what was not run is in "Not run".
 - Each fix is its own commit referencing the finding ids. Contract fixes have a gtest or unit test that fails on the code before the fix, unless the row says otherwise.
 
@@ -36,9 +37,10 @@ Generated from the tables by `scripts/record-counts.sh`; CI fails when it does n
 - Register (Critical, High, Medium): 32 ids: 16 Fixed, 13 Partly fixed, 2 Accepted, 1 Not fixed.
 - Every id of the 2026-12-03 audit: 179, of which 62 are the same issue as another id; the 117 distinct findings: 68 Fixed, 27 Partly fixed, 12 Accepted, 3 Not fixed, 7 Not applicable.
 - Rows marked Fixed without a test or without a re-review, so not valid as Fixed until they have both: 8 (L0-02, L0-04, L0-05, L1-06, P2C-19, P4B-14, P4B-17, P5-12).
-- Re-check of 2026-12-04: 77 findings: 77 Not fixed. Fix written on this branch (in part or whole): 20; with a test: 15; re-reviewed: 0.
+- Re-check of 2026-12-04: 77 findings: 77 Not fixed. Fix written on this branch (in part or whole): 74; with a test: 71; re-reviewed: 59.
 <!-- record-counts:end -->
 
+- G3 review (2026-12-06) and the G4 fixes (2026-12-08): G3 re-read the merged branch at `1d7f4a1`; its verdict on each re-check row is in that table's Re-reviewed column, and its own findings (N-1 to N-8, G3-C, G3-D, G3-FE, G3E) with what G4 did about each are in the last section. Every G4 fix is written and tested but not yet independently re-reviewed, so no row changed status.
 - 179 finding ids in the 2026-12-03 report: 32 in the register (Critical, High, Medium) and 147 in the phase and verification reports.
 - ~~Register: 31 fixed, 1 owner action (C-02). All distinct findings: 96 fixed, 11 accepted, 3 owner action (C-02, L0-06, L1-05), 7 not applicable. None is left needing a decision or partly fixed.~~ The re-check of 2026-12-04 counted 16 fixed, 13 partly fixed, 2 accepted and 1 not fixed in the register; this record now agrees (`RECHECK-REPORT.md` section 10).
 - An internal review of this branch on 2026-12-04 found holes in four fixes and new issues: section 8. The re-check's own findings are in the section "Re-check of 2026-12-04".
@@ -387,82 +389,188 @@ after it exists, and whether the fix has been independently re-reviewed. No row 
 it passes the plan's gate (G3, plan 10.4), whatever the other columns say; streams S1 to S5 work on
 their own branches and their rows change here when they land.
 
+<!-- g4: re-check rows updated -->
+Updated on 2026-12-08 after the G3 review (2026-12-06, of the merged branch at `1d7f4a1`) and the
+G4 fix round (branch `fm/tokenator-g4-fixes`). **Fix written** and **Tested** now say what is on
+this branch: "merged in G2 (1d7f4a1)" for the stream fixes G3 read, and the G4 commit for each
+later fix (G3-C-07: until now these columns still said "no" for merged fixes). **Re-reviewed** gives
+G3's verdict on the code at `1d7f4a1`: "yes" where G3 closed the finding, "partly" or "no" where it
+did not. The fixes G4 wrote after G3 have not been re-reviewed by anyone; each row says so. **Status**
+stays **Not fixed** on every row: G4 changed the contract, the keeper and the services after G3
+read them, so a row moves to Fixed (or Partly fixed, or Accepted with an owners' decision) only
+after the next independent review. G3's own findings (N-1 to N-8, G3-C, G3-D, G3-FE, G3E) are in
+the section "G3 review of 2026-12-06 and the G4 fixes" below.
+
 | ID | Severity | Status | Plan item | Stream | Fix written | Tested (fails before, passes after) | Re-reviewed |
 |---|---|---|---|---|---|---|---|
-| RCA-01 | High | **Not fixed** | 4.4 | S2 (contract), S4 (keeper), S7 (RivrDEX ask) | no (not on this branch) | no | no |
-| RCA-02 | High | **Not fixed** | 4.3 | S2 | no (not on this branch) | no | no |
-| RCA-03 | Medium | **Not fixed** | 4.3 | S2 | no (not on this branch) | no | no |
-| RCA-04 | Medium | **Not fixed** | 5.1 | S2 (contract), S4 (keeper) | no (not on this branch) | no | no |
-| RCA-05 | Low | **Not fixed** | 4.4 | S2 (contract), S4 (keeper), S7 (RivrDEX ask) | no (not on this branch) | no | no |
-| RCA-06 | Low | **Not fixed** | 7.1 | S2 | no (not on this branch) | no | no |
-| RCA-07 | Low | **Not fixed** | 4.3 | S2 | no (not on this branch) | no | no |
-| RCA-08 | Info | **Not fixed** | 4.5 | S2 | no (not on this branch) | no | no |
-| RCA-09 | Info | **Not fixed** | 7.1 (`AGENTS.md`) | S6 | 431fadb (`AGENTS.md`) | review only | no |
-| RCA-10 | Info | **Not fixed** | 7.1 (4.5) | S2 | no (not on this branch) | no | no |
-| RCA-11 | Info | **Not fixed** | 7.1 | S2 (events), S5 (handlers) | no (not on this branch) | no | no |
-| RCB-01 | High | **Not fixed** | 4.2 | S1 | no (not on this branch) | no | no |
-| RCB-02 | Critical | **Not fixed** | 4.1 | S1 | no (not on this branch) | no | no |
-| RCB-03 | Low | **Not fixed** | 7.1 | S1 | no (not on this branch) | no | no |
-| RCB-04 | Low | **Not fixed** | 5.6 | S1 (contract), S6 (wording) | wording: e615c64; contract (S1): no | `frontend/test/statements.test.ts` (wording); contract: no | no |
-| RCB-05 | Low | **Not fixed** | 7.1 | S1 | no (not on this branch) | no | no |
-| RCB-06 | Info | **Not fixed** | 7.1 | S1/S2 (contract), S6 (disclosure) | disclosure: e615c64; contract (S1/S2): no | `frontend/test/admin-timelock.test.ts` (wording); contract: no | no |
-| RCB-07 | Info | **Not fixed** | 7.1 | S1 | no (not on this branch) | no | no |
-| RCB-08 | Info | **Not fixed** | 7.1 | S6 (`AGENTS.md`), S2 (`expect("event")` after awaits) | `AGENTS.md`: 431fadb; `expect("event")` (S2): no | no | no |
-| RCB-09 | Low | **Not fixed** | 7.1 | S1 | no (not on this branch) | no | no |
-| RCC-01 | Low | **Not fixed** | 5.5 | S3 | no (not on this branch) | no | no |
-| RCC-02 | Medium | **Not fixed** | 5.5 | S3 | no (not on this branch) | no | no |
-| RCC-03 | Low | **Not fixed** | 5.5 | S3 | no (not on this branch) | no | no |
-| RCC-04 | Low | **Not fixed** | 5.5 | S3 | no (not on this branch) | no | no |
-| RCC-05 | Info | **Not fixed** | 5.5 | S3 | no (not on this branch) | no | no |
-| RCC-06 | Low | **Not fixed** | 7.2 | S3 | no (not on this branch) | no | no |
-| RCC-07 | Low | **Not fixed** | 7.2 | S3 | no (not on this branch) | no | no |
-| RCC-08 | Low | **Not fixed** | 7.2 | S3 | no (not on this branch) | no | no |
-| RCC-09 | Info | **Not fixed** | 7.2 | S3 | no (not on this branch) | no | no |
-| RCC-10 | Low | **Not fixed** | 7.2 | S3 | no (not on this branch) | no | no |
-| RCC-11 | Low | **Not fixed** | 7.1 | S1 | no (not on this branch) | no | no |
-| RCC-12 | Medium | **Not fixed** | 5.1 | S2 (contract), S4 (keeper) | no (not on this branch) | no | no |
-| RCC-13 | Low | **Not fixed** | 7.1 | S1 | no (not on this branch) | no | no |
-| RCC-14 | Medium (privileged key) | **Not fixed** | 5.3 | S3 | no (not on this branch) | no | no |
-| RCD-01 | Low | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-02 | Low | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-03 | Low | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-04 | Medium | **Not fixed** | 5.2 | S4 | no (not on this branch) | no | no |
-| RCD-05 | Low | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-06 | Low | **Not fixed** | 7.1, 7.4 | S2 (contract), S4 (keeper) | no (not on this branch) | no | no |
-| RCD-07 | Low | **Not fixed** | 7.4 | S6 | c984a3d | dev-node dry run, 2026-12-05 (Gear 2.1.1, runtime 20101, dev accounts, a balance transfer as the wrapped call): a first approver with 50 VARA fails with `InsufficientBalance`; 1,390.5 VARA is reserved on the first approver; a second approval with timepoint `null` fails with `NoTimepoint`; with the timepoint it executes and the deposit returns | no |
-| RCD-08 | Low | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-09 | Info | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-10 | Info | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-11 | Info | **Not fixed** | 7.4 | S4 | no (not on this branch) | no | no |
-| RCD-12 | Info | **Not fixed** | 7.1 (`AGENTS.md`) | S6 | 431fadb (`AGENTS.md`) | review only | no |
-| RCE-01 | Medium | **Not fixed** | 5.4 | S5 | no (not on this branch) | no | no |
-| RCE-02 | Medium | **Not fixed** | 5.4 | S5 | no (not on this branch) | no | no |
-| RCE-03 | Low | **Not fixed** | 5.4 | S5 | no (not on this branch) | no | no |
-| RCE-04 | Low | **Not fixed** | 5.4 | S5 | no (not on this branch) | no | no |
-| RCE-05 | Low (Medium if `RemoveMeme` is used to moderate the new factory) | **Not fixed** | 7.5 | S5 | no (not on this branch) | no | no |
-| RCE-06 | Low (Medium with `ALLOW_UPLOADS_WITHOUT_TURNSTILE=true`) | **Not fixed** | 7.5 | S5 | no (not on this branch) | no | no |
-| RCE-07 | Low | **Not fixed** | 7.5 | S5 (indexer), S3 (producer) | no (not on this branch) | no | no |
-| RCE-08 | Info | **Not fixed** | 7.5 | S5 | no (not on this branch) | no | no |
-| RCE-09 | Low | **Not fixed** | 7.5 | S5 | no (not on this branch) | no | no |
-| RCE-10 | Low | **Not fixed** | 7.5 | S5 | no (not on this branch) | no | no |
-| RCE-11 | Info | **Not fixed** | 7.5 | S5 | no (not on this branch) | no | no |
-| RCE-12 | Info | **Not fixed** | 5.4 | S5 | no (not on this branch) | no | no |
-| RCF-01 | Medium | **Not fixed** | 5.1 | S2 (contract), S4 (keeper), S6 (page, documents) | page and documents: e615c64, c984a3d; contract (S2) and keeper (S4): no | page: `frontend/test/statements.test.ts` "re-check RCF-01"; contract and keeper: no | no |
-| RCF-02 | Low | **Not fixed** | 7.6 | S6 | fdcbc5b | `frontend/test/csp.test.ts` "re-check RCF-02"; `next start` probe: one policy with `script-src` and `connect-src` on `/images/nope`, `/favicon.icoX`, `/robots.txt`, `/_next/imageX` | no |
-| RCF-03 | Low | **Not fixed** | 7.6 (4.1) | S6 (page), S1/S2 (interface batch) | page side: 91bb651; `Launch(max_launch_fee, terms_version)` waits for the S1/S2 interface batch | `frontend/test/launch-fee.test.ts` "re-check RCF-03" | no |
-| RCF-04 | Low | **Not fixed** | 7.6 (4.1) | S6 (page), S1/S2 (interface batch) | page side: 8e808d6 (the zero-token claim); `PayoutsOf` waits for the S1/S2 interface batch | `frontend/test/claims.test.ts` "re-check RCF-04" | no |
-| RCF-05 | Low | **Not fixed** | 7.6 | S6 | 4435d3c | `frontend/test/sanitize.test.ts` "re-check RCF-05" | no |
-| RCF-06 | Info | **Not fixed** | 7.6 | S6 | 86f39e5 | `frontend/test/telegram-guard.test.ts` | no |
-| RCF-07 | Low | **Not fixed** | 7.6 | S6 | 731b7fa, b6fa8a0 (id check before any fetch, and a 404 status; the per-id `revalidate` cache is not done) | `frontend/test/token-pages.test.ts` "re-check RCF-07" (both blocks); `next start` probe: 404 for `/tokens/<script>` | no |
-| RCF-08 | Low | **Not fixed** | 7.6 | S6 | 011e063 | `frontend/test/classic-powers.test.ts` "re-check RCF-08" | no |
-| RCF-09 | Low | **Not fixed** | 7.6 | S6 | e615c64, 8e808d6, a26e4b9 | `frontend/test/statements.test.ts` "re-check RCF-09", `disclosures.test.ts`, `admin-timelock.test.ts` | no |
-| RCF-10 | Low | **Not fixed** | 7.6 (4.5) | S6, S7 | c984a3d (drafts, not approved for sending) | review only | no |
-| RCF-11 | Low | **Not fixed** | 7.4 | S6 | c984a3d | dev-node dry run, 2026-12-05 (Gear 2.1.1, runtime 20101, dev accounts, a balance transfer as the wrapped call): a first approver with 50 VARA fails with `InsufficientBalance`; 1,390.5 VARA is reserved on the first approver; a second approval with timepoint `null` fails with `NoTimepoint`; with the timepoint it executes and the deposit returns | no |
-| RCF-12 | Info | **Not fixed** | 7.6 | S6 | e1041f2 | `frontend/test/signing-flow.test.ts` "re-check RCF-12", `launch-fee.test.ts` | no |
-| RCF-13 | Info | **Not fixed** | 7.6 | S6 | e615c64 (privacy page) | `frontend/test/statements.test.ts` "privacy page" | no |
-| RCF-14 | Info | **Not fixed** | 7.1 (`AGENTS.md`) | S6 | 431fadb (`AGENTS.md`), this record | review only | no |
-| RCG-01 | Low (part of RCB-01) | **Not fixed** | 4.2 | S1 | no (not on this branch) | no | no |
-| RCG-02 | High (part of RCB-01) | **Not fixed** | 4.2 | S1 | no (not on this branch) | no | no |
-| RCG-03 | Info | **Not fixed** | 4.4 | S2 | no (not on this branch) | no | no |
-| RCG-04 | Info | **Not fixed** | 4.1 | S1 | no (not on this branch) | no | no |
-| RCG-05 | Info | **Not fixed** | 4.2 | S1 | no (not on this branch) | no | no |
+| RCA-01 | High | **Not fixed** | 4.4 | S2 (contract), S4 (keeper), S7 (RivrDEX ask) | yes: contract scenario B merged in G2 (1d7f4a1) (deferred burn); keeper N-1 G4 34e2f04; contract scenario A (dust collisions until the listing deadline) not fixed | G4: `g3_rca01_addliquidity_collisions_until_the_listing_deadline` (documents the residual: Aborted at the deadline), `g3_rca01_burnlp_collision_defers_the_burn_and_lists`; keeper `voucher-server/test/g3-keeper-attacks.test.ts` (N-1) | partly: G3 2026-12-06, partly closed (A converted, B closed; N-1); G4 keeper fix not re-reviewed |
+| RCA-02 | High | **Not fixed** | 4.3 | S2 | yes: merged in G2 (1d7f4a1); per-launch residual N-5 G4 7b68679 | `g3_rca02_a_starved_graduate_stops_only_its_own_launch`; `g3_n5_a_starved_graduate_never_brings_the_unwind_closer` | yes: G3 2026-12-06, closed (global part); G4 N-5 not re-reviewed |
+| RCA-03 | Medium | **Not fixed** | 4.3 | S2 | yes: merged in G2 (1d7f4a1) | G3: original `a_freeze` T2, T3 ports | yes: G3 2026-12-06, closed |
+| RCA-04 | Medium | **Not fixed** | 5.1 | S2 (contract), S4 (keeper) | yes: merged in G2 (1d7f4a1) (Reclaim); N-2, N-3 (a) G4 7b68679 | `g3_reclaim_after_unwind_is_shared_pro_rata`, `g3_stray_wvara_in_the_pair_writes_off_a_pool_that_came_back`, `g2_finding_reclaim_takes_another_launchs_returned_pool` (un-ignored); residual N-3 (b) `g3_reclaim_two_stuck_launches_attribution` | partly: G3 2026-12-06, closed with N-2 and N-3 open; G4 fixes not re-reviewed |
+| RCA-05 | Low | **Not fixed** | 4.4 | S2 (contract), S4 (keeper), S7 (RivrDEX ask) | yes: merged in G2 (1d7f4a1) (deferred burn, `BurnDeferredLp`); the pair being busy stays possible (design) | `g3_rca01_burnlp_collision_defers_the_burn_and_lists` | yes: G3 2026-12-06, accepted design, works |
+| RCA-06 | Low | **Not fixed** | 7.1 | S2 | yes: merged in G2 (1d7f4a1) | `recheck_g2_gas_scan` (41 entry-point scans) | yes: G3 2026-12-06, closed |
+| RCA-07 | Low | **Not fixed** | 4.3 | S2 | yes: merged in G2 (1d7f4a1); keeper rotation (G3-D-04) G4 34e2f04 | `voucher-server/test/g3-keeper-attacks.test.ts` "G3-D-04 (fix)" | yes: G3 2026-12-06, closed (contract); G3-D-04 not re-reviewed |
+| RCA-08 | Info | **Not fixed** | 4.5 | S2 | yes: merged in G2 (1d7f4a1) | `recheck_a_ports::rcp_c02_*` | yes: G3 2026-12-06, closed |
+| RCA-09 | Info | **Not fixed** | 7.1 (`AGENTS.md`) | S6 | 431fadb (`AGENTS.md`); G4 f7113a4 | review only | yes: G3 2026-12-06, closed |
+| RCA-10 | Info | **Not fixed** | 7.1 (4.5) | S2 | yes: merged in G2 (1d7f4a1) | G2 suites (G3 §2.1) | yes: G3 2026-12-06, closed |
+| RCA-11 | Info | **Not fixed** | 7.1 | S2 (events), S5 (handlers) | yes: merged in G2 (1d7f4a1) | G2 invariant fuzz `recheck_g2_invariants` | yes: G3 2026-12-06, closed |
+| RCB-01 | High | **Not fixed** | 4.2 | S1 | yes: merged in G2 (1d7f4a1) | `recheck_b_holder_table_growth` (60 000 holders, G3 §2.3) | yes: G3 2026-12-06, closed |
+| RCB-02 | Critical | **Not fixed** | 4.1 | S1 | yes: merged in G2 (1d7f4a1) | `g3_rcb02_parked_entries_and_sell_gas`; G2 dust PoCs | yes: G3 2026-12-06, closed |
+| RCB-03 | Low | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | G2 suites (G3 §2.2) | yes: G3 2026-12-06, closed |
+| RCB-04 | Low | **Not fixed** | 5.6 | S1 (contract), S6 (wording) | wording: e615c64; contract G4 7b68679 (per-wallet total, paused clock; G3 N-4) | `g3_rcb04_snipe_cap_is_per_buy_and_the_window_runs_during_a_pause` (inverted), `g3_n4_no_launch_while_buys_are_paused_and_the_first_buy_counts`; `frontend/test/g3-terms-vs-contract.test.ts` | no: G3 2026-12-06, not closed (N-4); G4 fix not re-reviewed |
+| RCB-05 | Low | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | G2 suites (`BadConfig: min trade`) | yes: G3 2026-12-06, closed |
+| RCB-06 | Info | **Not fixed** | 7.1 | S1/S2 (contract), S6 (disclosure) | disclosure: e615c64; contract unchanged (Info) | `frontend/test/admin-timelock.test.ts` (wording) | yes: G3 2026-12-06, unchanged, disclosure |
+| RCB-07 | Info | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | `recheck_s1::recheck_b_m05_a_sub_ed_fee_cannot_be_claimed_alone` (rewritten in G4 for the fee split) | yes: G3 2026-12-06, closed |
+| RCB-08 | Info | **Not fixed** | 7.1 | S6 (`AGENTS.md`), S2 (`expect("event")` after awaits) | `AGENTS.md`: 431fadb; `expect("event")` after awaits: not changed | no | yes: G3 2026-12-06, closed (reviewer steering) |
+| RCB-09 | Low | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | `recheck_c_rcc11` port (G3 §2.2) | yes: G3 2026-12-06, closed |
+| RCC-01 | Low | **Not fixed** | 5.5 | S3 | yes: merged in G2 (1d7f4a1) | G3 sub-review C (`g3_names_cases.rs`) | yes: G3 2026-12-06, closed |
+| RCC-02 | Medium | **Not fixed** | 5.5 | S3 | G4 1aad08c: the re-check's stricter rules (doubled letters, one edit from 6 letters, brands across words, wrapped and staked affixes, glued filler in the key) | `names/tests/recheck_c_names.rs` (`recheck_c_impersonations_that_still_pass`, `recheck_c_copies_of_a_taken_name_that_get_their_own_key`), `names/tests/g3_names_cases.rs` (`g3_orig_cases_rcc02`, `g3_new_impersonation_names`, `g3_new_uniqueness_copies`; residual inputs asserted) | no: G3 2026-12-06, owners' call (G3 §5 item 9); G4 fix not re-reviewed |
+| RCC-03 | Low | **Not fixed** | 5.5 | S3 | G4 1aad08c (honest names restored, G3-C-01; digit-only words keep their digits) | `recheck_c_honest_names_that_are_refused`, `recheck_c_distinct_honest_names_collide`, `g3_orig_cases_rcc03`, `g3_new_honest_names_refused` (refusals kept by RCC-02 asserted) | partly: G3 2026-12-06, partly closed (G3-C-01); G4 fix not re-reviewed |
+| RCC-04 | Low | **Not fixed** | 5.5 | S3 | yes: merged in G2 (1d7f4a1) | G3 sub-review C | yes: G3 2026-12-06, closed |
+| RCC-05 | Info | **Not fixed** | 5.5 | S3 | G4 1aad08c, 7f4c504 (private and loopback hosts, Discord hosts, invisible and stacked marks) | `recheck_c_link_rules`, `recheck_c_description_rules`, `g3_orig_cases_rcc05_links`, `g3_new_links`, `g3_new_descriptions`; frontend `launch-rules.test.ts` | partly: G3 2026-12-06, partly closed; G4 fix not re-reviewed |
+| RCC-06 | Low | **Not fixed** | 7.2 | S3 | yes: merged in G2 (1d7f4a1) | G3: 10 000 creations, 50 054 gas probes | yes: G3 2026-12-06, closed |
+| RCC-07 | Low | **Not fixed** | 7.2 | S3 | yes: contract merged in G2 (1d7f4a1); UI (G3-FE-05) G4 4a0740b | `frontend/test/g3-site.test.ts` (G3-FE-05) | yes: G3 2026-12-06, closed in the contract; G4 UI not re-reviewed |
+| RCC-08 | Low | **Not fixed** | 7.2 | S3 | G4 aa12737 (`RemoveMeme` frees the name and symbol keys) | `classic-factory/tests/g3_factory_attacks.rs` `g3_remove_meme`, `g3_name_squat_cost`; `recheck_c_factory.rs` | partly: G3 2026-12-06; G4 fix not re-reviewed |
+| RCC-09 | Info | **Not fixed** | 7.2 | S3 | G4 1e70bd2 (the token constructors apply the rules, G3-C-03) | `classic-factory/tests/g3_factory_attacks.rs` `g3_vft_roles_kill_metadata` | partly: G3 2026-12-06, partly closed (G3-C-03); G4 fix not re-reviewed |
+| RCC-10 | Low | **Not fixed** | 7.2 | S3 | yes: merged in G2 (1d7f4a1) | G3: `MemeCoinsPage` ≤ 7.5 Ggas at 10 000 tokens | yes: G3 2026-12-06, closed |
+| RCC-11 | Low | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | `recheck_c_rcc11` port | yes: G3 2026-12-06, closed |
+| RCC-12 | Medium | **Not fixed** | 5.1 | S2 (contract), S4 (keeper) | yes: contract merged in G2 (1d7f4a1); UI (G3-FE-03) G4 8d57123; N-2, N-3 (a) G4 7b68679 | `frontend/test/unwind.test.ts`, `g3-site.test.ts`; `g3_reclaim_after_unwind_is_shared_pro_rata` | yes: G3 2026-12-06, closed (contract); G4 UI not re-reviewed |
+| RCC-13 | Low | **Not fixed** | 7.1 | S1 | yes: merged in G2 (1d7f4a1) | G3: original attack, `reconcile committed = false` | yes: G3 2026-12-06, closed |
+| RCC-14 | Medium (privileged key) | **Not fixed** | 5.3 | S3 | yes: merged in G2 (1d7f4a1) | G2 suites (G3 §2.4) | yes: G3 2026-12-06, closed |
+| RCD-01 | Low | **Not fixed** | 7.4 | S4 | retry part (G3-D-06): G4 e4f5bb2; flood part: no, accepted residual (sponsorship off by default, OD-11) | `voucher-server/test/g3-rcd-http.test.ts` (G3-D-06; residual asserted) | partly: G3 2026-12-06, partly closed; G4 fix not re-reviewed |
+| RCD-02 | Low | **Not fixed** | 7.4 | S4 | yes: merged in G2 (1d7f4a1); rotation (G3-D-04) G4 34e2f04 | `g3-keeper-attacks.test.ts` "G3-D-04 (fix)" | yes: G3 2026-12-06, closed (reported shape); G3-D-04 not re-reviewed |
+| RCD-03 | Low | **Not fixed** | 7.4 | S4 | yes: merged in G2 (1d7f4a1) | `voucher-server/test/keeper.test.ts` (nonces) | yes: G3 2026-12-06, closed |
+| RCD-04 | Medium | **Not fixed** | 5.2 | S4 | global stop: merged in G2 (1d7f4a1); N-1 G4 34e2f04 | `voucher-server/test/g3-keeper-attacks.test.ts` (N-1, 11 tests) | partly: G3 2026-12-06, partly closed (N-1); G4 fix not re-reviewed |
+| RCD-05 | Low | **Not fixed** | 7.4 | S4 | yes: merged in G2 (1d7f4a1); issuer nonce of a lost subscription (G3-D-05) not fixed | G2 suites | yes: G3 2026-12-06, closed; G3-D-05 open |
+| RCD-06 | Low | **Not fixed** | 7.1, 7.4 | S2 (contract), S4 (keeper) | yes: merged in G2 (1d7f4a1) | G2 keeper suites | yes: G3 2026-12-06, closed |
+| RCD-07 | Low | **Not fixed** | 7.4 | S6 | c984a3d | dev-node dry run, 2026-12-05 (Gear 2.1.1, runtime 20101, dev accounts, a balance transfer as the wrapped call): a first approver with 50 VARA fails with `InsufficientBalance`; 1,390.5 VARA is reserved on the first approver; a second approval with timepoint `null` fails with `NoTimepoint`; with the timepoint it executes and the deposit returns | yes: G3 2026-12-06, closed (docs) |
+| RCD-08 | Low | **Not fixed** | 7.4 | S4 | no: accepted residual (one voucher per network per hour, sponsorship off by default, OD-11) | `g3-rcd-http.test.ts` "RCD-08 residual (accepted)" | yes: G3 2026-12-06, not closed (accepted residual) |
+| RCD-09 | Info | **Not fixed** | 7.4 | S4 | yes: merged in G2 (1d7f4a1) | G2 voucher suites | yes: G3 2026-12-06, closed |
+| RCD-10 | Info | **Not fixed** | 7.4 | S4 | (a) G4 2d1c7d6 (`FINAL_ADMIN_SIGNATORY_PROOFS`); (b)-(e) G2 | `devnet/src/mainnet-checks.test.ts` (G3-D-07, both directions) | partly: G3 2026-12-06, (a) partly, (b)-(e) closed; G4 (a) not re-reviewed |
+| RCD-11 | Info | **Not fixed** | 7.4 | S4 | yes: merged in G2 (1d7f4a1) | G2 suites | yes: G3 2026-12-06, closed |
+| RCD-12 | Info | **Not fixed** | 7.1 (`AGENTS.md`) | S6 | 431fadb (`AGENTS.md`) | review only | yes: G3 2026-12-06, closed |
+| RCE-01 | Medium | **Not fixed** | 5.4 | S5 | G4 03020f0, 54a30bd (byte pricing, every alias, per-lane pools, response byte budget) | `indexer/test/graphql-limits.test.mjs`, `g4-graphql-stack.test.mjs`, `g3-indexer.test.mjs` | partly: G3 2026-12-06, partly closed (Medium residual); G4 fix not re-reviewed |
+| RCE-02 | Medium | **Not fixed** | 5.4 | S5 | G4 54a30bd (separate lanes and DB pools, 1 s public statement timeout) | `indexer/test/g4-gateway-lanes.test.mjs` | partly: G3 2026-12-06, partly closed (Medium residual); G4 fix not re-reviewed |
+| RCE-03 | Low | **Not fixed** | 5.4 | S5 | yes: merged in G2 (1d7f4a1) | G2 gateway suites | yes: G3 2026-12-06, closed |
+| RCE-04 | Low | **Not fixed** | 5.4 | S5 | yes: merged in G2 (1d7f4a1) | G2 gateway suites | yes: G3 2026-12-06, closed |
+| RCE-05 | Low (Medium if `RemoveMeme` is used to moderate the new factory) | **Not fixed** | 7.5 | S5 | yes: merged in G2 (1d7f4a1); migration check (G3E-01) G4 0ff50d7 | `indexer/test/recheck-e-migrations.test.cjs` (G3E-01) | yes: G3 2026-12-06, closed in code; G3E-01 not re-reviewed |
+| RCE-06 | Low (Medium with `ALLOW_UPLOADS_WITHOUT_TURNSTILE=true`) | **Not fixed** | 7.5 | S5 | G4 4142fdc (returning cookies share the network quota) | `pinata-proxy/test/g4-rce06-09.test.cjs`, `src/upload-limits.spec.ts` | partly: G3 2026-12-06, partly closed; G4 fix not re-reviewed |
+| RCE-07 | Low | **Not fixed** | 7.5 | S5 (indexer), S3 (producer) | yes: merged in G2 (1d7f4a1) | G2 suites | yes: G3 2026-12-06, closed |
+| RCE-08 | Info | **Not fixed** | 7.5 | S5 | yes: merged in G2 (1d7f4a1) | G3 differential fuzz (6 900 events); `indexer/test/g3-indexer.test.mjs` | yes: G3 2026-12-06, closed |
+| RCE-09 | Low | **Not fixed** | 7.5 | S5 | G4 4142fdc (failed and deadline-hit bodies charged to the client and its /48; 4 reading slots per /48) | `pinata-proxy/test/g4-rce06-09.test.cjs`, `src/file.controller.spec.ts` | no: G3 2026-12-06, not closed; G4 fix not re-reviewed |
+| RCE-10 | Low | **Not fixed** | 7.5 | S5 | yes: merged in G2 (1d7f4a1) (content); re-encode cost (G3E-02, -03, -05) not changed | G2 proxy suites | yes: G3 2026-12-06, closed for content |
+| RCE-11 | Info | **Not fixed** | 7.5 | S5 | yes: merged in G2 (1d7f4a1) | G2 suites | yes: G3 2026-12-06, closed |
+| RCE-12 | Info | **Not fixed** | 5.4 | S5 | yes: merged in G2 (1d7f4a1) | G2 suites | yes: G3 2026-12-06, closed |
+| RCF-01 | Medium | **Not fixed** | 5.1 | S2 (contract), S4 (keeper), S6 (page, documents) | page and documents: e615c64, c984a3d; contract merged in G2 (1d7f4a1); UI (G3-FE-02, G3-FE-03) G4 f7088e7, 8d57123 | `frontend/test/unwind.test.ts`, `g3-site.test.ts` | partly: G3 2026-12-06, partly closed; G4 UI not re-reviewed |
+| RCF-02 | Low | **Not fixed** | 7.6 | S6 | fdcbc5b | `frontend/test/csp.test.ts` "re-check RCF-02"; `next start` probe: one policy with `script-src` and `connect-src` on `/images/nope`, `/favicon.icoX`, `/robots.txt`, `/_next/imageX` | yes: G3 2026-12-06, closed |
+| RCF-03 | Low | **Not fixed** | 7.6 (4.1) | S6 (page), S1/S2 (interface batch) | page side: 91bb651; `Launch(max_launch_fee, terms_version)`: merged in G2 (1d7f4a1) | `frontend/test/launch-fee.test.ts` "re-check RCF-03" | yes: G3 2026-12-06, closed |
+| RCF-04 | Low | **Not fixed** | 7.6 (4.1) | S6 (page), S1/S2 (interface batch) | page side: 8e808d6 (the zero-token claim); `PayoutsOf`: merged in G2 (1d7f4a1) | `frontend/test/claims.test.ts` "re-check RCF-04" | yes: G3 2026-12-06, closed |
+| RCF-05 | Low | **Not fixed** | 7.6 | S6 | 4435d3c | `frontend/test/sanitize.test.ts` "re-check RCF-05" | yes: G3 2026-12-06, closed |
+| RCF-06 | Info | **Not fixed** | 7.6 | S6 | 86f39e5 | `frontend/test/telegram-guard.test.ts` | yes: G3 2026-12-06, closed |
+| RCF-07 | Low | **Not fixed** | 7.6 | S6 | id check: 731b7fa, b6fa8a0; per-id cache and trusted-key cap: G4 a1eddb9 (site), 54a30bd (indexer) | `frontend/test/token-pages.test.ts`, `g3-site.test.ts`; `indexer/test/g4-gateway-lanes.test.mjs` | partly: G3 2026-12-06, partly closed; G4 fix not re-reviewed |
+| RCF-08 | Low | **Not fixed** | 7.6 | S6 | 011e063 | `frontend/test/classic-powers.test.ts` "re-check RCF-08" | yes: G3 2026-12-06, closed |
+| RCF-09 | Low | **Not fixed** | 7.6 | S6 | e615c64, 8e808d6, a26e4b9; G4 faf4ea9 (G3-FE-07), 46184a3 (N-4, N-5 statements) | `frontend/test/statements.test.ts`, `disclosures.test.ts`, `g3-site.test.ts`, `g3-terms-vs-contract.test.ts` | partly: G3 2026-12-06, partly closed (N-4, G3-FE-07); G4 fix not re-reviewed |
+| RCF-10 | Low | **Not fixed** | 7.6 (4.5) | S6, S7 | c984a3d (drafts, not approved for sending) | review only | yes: G3 2026-12-06, closed (docs) |
+| RCF-11 | Low | **Not fixed** | 7.4 | S6 | c984a3d | dev-node dry run, 2026-12-05 (Gear 2.1.1, runtime 20101, dev accounts, a balance transfer as the wrapped call): a first approver with 50 VARA fails with `InsufficientBalance`; 1,390.5 VARA is reserved on the first approver; a second approval with timepoint `null` fails with `NoTimepoint`; with the timepoint it executes and the deposit returns | yes: G3 2026-12-06, closed (docs) |
+| RCF-12 | Info | **Not fixed** | 7.6 | S6 | e1041f2 | `frontend/test/signing-flow.test.ts` "re-check RCF-12", `launch-fee.test.ts` | yes: G3 2026-12-06, closed |
+| RCF-13 | Info | **Not fixed** | 7.6 | S6 | e615c64 (privacy page) | `frontend/test/statements.test.ts` "privacy page" | yes: G3 2026-12-06, closed |
+| RCF-14 | Info | **Not fixed** | 7.1 (`AGENTS.md`) | S6 | 431fadb (`AGENTS.md`), this record | review only | yes: G3 2026-12-06, closed |
+| RCG-01 | Low (part of RCB-01) | **Not fixed** | 4.2 | S1 | yes: merged in G2 (1d7f4a1) | G3: original g_tables, no tombstones | yes: G3 2026-12-06, closed |
+| RCG-02 | High (part of RCB-01) | **Not fixed** | 4.2 | S1 | yes: merged in G2 (1d7f4a1) | as RCB-01 | yes: G3 2026-12-06, closed |
+| RCG-03 | Info | **Not fixed** | 4.4 | S2 | yes: merged in G2 (1d7f4a1) | `g3_rca01_addliquidity_collisions_until_the_listing_deadline` (`ListingDeadlinePassed` after the deadline) | yes: G3 2026-12-06, closed |
+| RCG-04 | Info | **Not fixed** | 4.1 | S1 | no: unchanged (Info, memory statement) | no | yes: G3 2026-12-06, unchanged (Info) |
+| RCG-05 | Info | **Not fixed** | 4.2 | S1 | no: unchanged (Info, state-dependent base costs) | `g3_rcb02_parked_entries_and_sell_gas` (measures it) | yes: G3 2026-12-06, unchanged (Info) |
+
+## G3 review of 2026-12-06 and the G4 fixes
+
+The G3 review (2026-12-06) re-read the merged branch at `1d7f4a1` on a Gear 2.1.1 node and in
+gtest, ran its own attacks (its Appendix B), and gave a verdict on every re-check id (the
+Re-reviewed column above) and new findings of its own (below). The G4 round (2026-12-08, branch
+`fm/tokenator-g4-fixes`) wrote fixes for G3's recommendations 1 to 8, in five streams merged here:
+contract and keeper (this branch), voucher server, site, indexer and proxy, and names.
+
+**Open blocker, found by the G4 gate on 2026-12-08: the merged launchpad does not deploy.** On a
+Gear 2.1.1 dev node (the mainnet runtime) `deploy:local` fails with `CodeTooLarge`. Gear checks the
+code after its gas and stack instrumentation against the schedule's `codeLen` (524,288 bytes).
+Measured with gear-core's own instrumentation, the launchpad grew from about 495 to 498 KB
+instrumented (294,310 bytes raw) at `1d7f4a1`, to about 519 to 523 KB (308,912 raw, still
+accepted by the node) with the G4 contract fixes, to about 528 to 532 KB (313,947 raw, refused)
+with the stricter name rules. The contract suites pass in both builds because gtest does not
+enforce this limit. Until the launchpad is made smaller, the merged branch has no node run, and
+the size limit needs a test of its own. The token (about 184 KB) and the Classic factory (about
+278 KB) are well inside the limit.
+
+The words in the G4 column:
+
+- **fix written / tested**: the code is changed, and a test fails on the code before the change and
+  passes after it. Nobody independent has re-read these fixes yet; a separate review follows. None
+  of them is Fixed in this record's vocabulary until that review.
+- **accepted residual**: left on purpose in this round, named in a test or a document, and
+  disclosed where users see it. It is an owners' decision only where one is cited.
+- **out of scope**: not part of this round (an owners' gate, or not in any stream's brief).
+- **not fixed**: in scope of nobody this round, and still open.
+
+G3's Appendix B attacks are ported as tests: `contracts/launchpad/launchpad/tests/g3_attacks.rs`
+and `g3_attacks2.rs`, `voucher-server/test/g3-keeper-attacks.test.ts`, `g3-rcd-http.test.ts` and
+`g3-issuer-nonce.test.ts`, `frontend/test/g3-site.test.ts` and `g3-terms-vs-contract.test.ts`,
+`indexer/test/g3-indexer.test.mjs` and `g4-graphql-stack.test.mjs`, `pinata-proxy/test/g4-rce06-09.test.cjs`,
+`contracts/launchpad/names/tests/g3_names_cases.rs` and `classic-factory/tests/g3_factory_attacks.rs`.
+Where a fix was written, the attack's assertion is inverted (it passes because the attack no longer
+works); where it was not, the test asserts what the attack still achieves, so a change either way
+fails it.
+
+| Id | Severity | Finding (G3) | G4 | Commit | Test |
+|---|---|---|---|---|---|
+| N-1 (= G3-D-01) | High | The keeper's tip doubled on every pair veto or contention and reset only on success; a spent daily share held the launch until UTC midnight. About 11 vetoes over 7 days made the keeper unwind a sold-out launch itself. | **fix written / tested**. The tip is capped at 5 % of the launch's daily share and starts each day at the base; a pair veto neither raises the tip nor holds the launch; the keeper pages a human instead of unwinding a launch whose deposit was refused in the last day. Residual: RCA-01 scenario A (below). | 34e2f04 | `voucher-server/test/g3-keeper-attacks.test.ts`: the six "G3 N-1 (fix)" tests (tip cap, pair veto, UTC day boundary, 7 days of vetoes, lock contest, the estimate), "G3 N-1: … the unwind withheld at the deadline turns /health red" |
+| N-2 | Medium | A pool-size stray in the pinned pair turned a pool that came back into a permanent write-off (`Stuck`). | **fix written / tested**. When the launchpad's own wVARA, net of other launches' write-offs, covers the pool, the deposit ends as not landed and is retried, whatever the pair holds. Residual: while another launch has a pool written off, the ambiguous case falls back to the pair check, and `Reclaim` (N-3) books what came back. | 7b68679 | `g3_stray_wvara_in_the_pair_writes_off_a_pool_that_came_back` (inverted: the launch retries and lists) |
+| N-3 | Medium | `Reclaim` booked any unattributed wVARA: (a) a partial return of another launch's pool; (b) a stray that left one pair while another launch's pool came back. | (a) **fix written / tested**: the write-off records the pinned pair's wVARA, and `Reclaim` books at most what left that pair since, and never more than the surplus. (b) **accepted residual**, disclosed (`STUCK_POOL_RISK` in the signed terms, OPERATIONS.md Stuck runbook): with two launches Stuck at once and RivrDEX's admin sending one pool elsewhere, whichever is booked first may take the other's; the operator reclaims the launch RivrDEX names. | 7b68679, 46184a3, f7113a4 | `recheck_g2_invariants::g2_finding_reclaim_takes_another_launchs_returned_pool` (un-ignored), `g3_reclaim_after_unwind_is_shared_pro_rata`; residual `g3_reclaim_two_stuck_launches_attribution`; `frontend/test/g3-terms-vs-contract.test.ts` |
+| N-4 (= G3-FE-01) | Medium | The hashed launch terms stated four things the contract did not do: a per-wallet cap, a window clock that stops during a pause, no launch while paused, the fee refilling the reserve. | **fix written / tested**: the contract does what the terms say. The cap counts each wallet's total in the window (`SnipeBought`); the window's clock stops while buys are paused (`snipe_until` moves, `snipe_window_blocks` is the signed length); `Launch` is refused while paused (`BuysPaused`); the fee's first part, up to the existential deposit, refills the reserve (so a fee is 0, 1 ED or at least 2 ED). The site reads the wallet's total and the moved end. | 7b68679, 46184a3 | `g3_rcb04_snipe_cap_is_per_buy_and_the_window_runs_during_a_pause` (inverted), `g3_n4_no_launch_while_buys_are_paused_and_the_first_buy_counts`, `recheck_s1::recheck_b_m05_a_sub_ed_fee_cannot_be_claimed_alone`, `decisions_2026_12_04.rs`; `frontend/test/g3-terms-vs-contract.test.ts` (each sentence pinned to the contract code), `buy-caps.test.ts` |
+| N-5 | Medium | One launch could be starved by a cheap `Graduate` that takes the lock and cannot finish; with the listing deadline that became an unwind. | **fix written / tested**: a `Graduate` refused for the lock is an error reply that records the contest; the blocks a message that could not finish held the lock while one was refused move the listing deadline (`listing_extension`), so starving a launch never brings its unwind closer. The keeper reads the typed refusal as contention. **Accepted residual**: whoever pays gas every block (about 0.64 VARA a block in G3's node run) still delays the launch while they pay (the owners' OD-3 trade-off); a refused `Graduate` is not checked to have been funded, since a gas check cannot be made reliably under the node's estimate. Disclosed in `GRADUATION_DELAY_RISK` and OPERATIONS.md. | 7b68679, edf7428, 46184a3 | `g3_n5_a_starved_graduate_never_brings_the_unwind_closer`, `g3_rca02_a_starved_graduate_stops_only_its_own_launch`, `recheck_g2_gas_scan.rs`; keeper "G3 N-5" tests (2) |
+| N-6 | Low | `pair_settle_blocks` reached live launches; AGENTS.md and OPERATIONS.md disagreed. | **fix written / tested**: frozen per launch with the other graduation terms; the site keeps it in the reviewed terms key; both documents corrected. | 7b68679, 46184a3, f7113a4 | `g3_n6_pair_settle_wait_is_frozen_per_launch`; `frontend/test/g3-site.test.ts` (terms key) |
+| N-7 | Info | A sell committing while a `Reclaim`'s burn awaited its reply did not record the redemption. | **fix written / tested**: redemptions are recorded for every Aborted launch whose pool was ever written off. The race itself is not exercised. | 7b68679 | unit `state::tests::rca04_the_reclaimed_pot_is_shared_pro_rata` ("a reclaim in flight leaves the pot open") |
+| N-8 | Info | Token-call gas still grows with the holder count (6.39 Ggas at 60 000 holders against a 20 Ggas budget). | **accepted residual**, no change needed: the contract refuses a token-ops gas below 10 Ggas (`MIN_GAS_FOR_TOKEN_OPS`), G3's threshold, and the mainnet script sets 20 Ggas. | — | G3's measurement; `recheck_b_holder_table_growth` |
+| C-02 | — | RivrDEX's admin can take or move a pool (G3 reproduced both). | **out of scope**: owners' gate, no mainnet launch with real funds until RivrDEX's admin is a timelocked multisig. | — | `g3_attacks2.rs`: `g3_c02_rogue_pair_registered_before_the_pin_takes_the_pool`, `g3_c02_rivrdex_admin_moves_a_graduated_pool` (assert the attack still works) |
+| G3-C-01 | Low | The name rules refused ordinary names (Dai, Bellwether, Varanasi …) and collided honest pairs (Route 66/88, 1984/1964). | **fix written / tested** for the cases G3 listed; the names still refused under RCC-02's stricter rules (Varanasi, Solana Beach, Eth, Gear5 …) are an **accepted residual** of that choice, listed in the test. | 1aad08c | `names/tests/g3_names_cases.rs`: `g3_orig_cases_rcc03`, `g3_new_honest_names_refused`; `recheck_c_distinct_honest_names_collide` |
+| G3-C-02 | Info | Invisible descriptions (U+1D173 with joiners) passed. | **fix written / tested** | 1aad08c | `g3_new_descriptions`, `g3_vft_roles_kill_metadata` |
+| G3-C-03 | Info | A direct instance of the token code skipped the name and link rules. | **fix written / tested**: the token's constructors apply the rules. | 1e70bd2 | `classic-factory/tests/g3_factory_attacks.rs` `g3_vft_roles_kill_metadata` |
+| G3-C-04 | Info | Value sent with a factory query is kept. | **out of scope** (the Classic factory's value handling; recorded, unchanged) | — | `g3_remove_meme` |
+| G3-C-05 | Info | The Classic `pay()` sends with 0 gas, so a program creator may never get its `ResolveSpawn` payout (reading only). | **not fixed** (in no stream's brief) | — | none |
+| G3-C-06 | Info | The Classic factory's constructor accepts a code id that does not exist; the factory is then dead for good. | **not fixed** (in no stream's brief; a deploy that checks the code id avoids it) | — | none |
+| G3-C-07 | Info | This record still said "Fix written: no" for merged fixes. | **fix written** (this update of the re-check rows) | this record | review only |
+| G3-D-04 | Low | The keeper's rotation served the same first 8 due launches every pass. | **fix written / tested** | 34e2f04 | "G3-D-04 (fix): with more actionable launches than maxInFlight, every one is served in rotation" |
+| G3-D-05 | Low | The issuer never freed a nonce whose status subscription was lost (polkadot-js drops them on reconnect): every later issue waited behind the gap until a restart. | **fix written / tested**: a transaction with no status for two eras counts as of unknown fate (held until its era ends, then freed, as the keeper does). Residual: after such a loss the issuer's later transactions wait about 6.5 minutes (two eras of 3-second blocks) before the nonce is reused. | 2547a8d | `voucher-server/test/g3-issuer-nonce.test.ts` "G3-D-05 (fix) …" (G3's model, inverted; on the code before, nonce 8 is never reused and the chain stays at 8) |
+| G3-D-06 | Low | A funded retry in the same minute as a flood got 503; a distributed signature flood still switched sponsorship off. | Retry: **fix written / tested**. Flood: **accepted residual** (sponsorship off by default in production, OD-11; an edge rate limit is the remedy). | e4f5bb2 | `g3-rcd-http.test.ts` "G3-D-06 (RCD-01) …", "G3-D-06: a network that sent a forged signature …", "RCD-01 residual (accepted) …" |
+| G3-D-07 | Info | The mainnet script's signatory check accepted any value that decodes as a curve point. | **fix written / tested**: each signatory signs a proof text (`FINAL_ADMIN_SIGNATORY_PROOFS`). | 2d1c7d6 | `devnet/src/mainnet-checks.test.ts` "G3-D-07 (RCD-10 a) …" (2) |
+| G3-D-08 | Info | Stale documents: the Stuck runbook's step 1, no runbook for a launch "held for the day", AGENTS.md on the starvation's scope, OPERATIONS.md §4 against the AGENTS.md invariant. | **fix written** (documents) | 34e2f04, f7113a4, this record | review only |
+| G3-D-09 | Info | The keeper never re-read an Aborted launch with a written-off pool: no Reclaim, no alert. | **fix written / tested**: one alert per such launch (only RivrDEX can return the pool; then anyone sends `Reclaim`). | edf7428 | "G3 N-1, G3-D-09: … reports the written-off pool once" |
+| G3-FE-02 | Low | The unwind button did not follow `unwind_allowed`: past the listing deadline the site offered only "Complete graduation", which the contract refuses. | **fix written / tested** (the listing deadline includes `listing_extension`) | f7088e7, 46184a3 | `frontend/test/unwind.test.ts` (transcription of the contract, 8 640-case sweep), `launch-states.test.ts` |
+| G3-FE-03 | Low | No Reclaim or ClaimReclaimed in the UI. | **fix written / tested** | 8d57123 | `g3-site.test.ts` "G3-FE-03 / RCF-01 / RCC-12", `unwind.test.ts` |
+| G3-FE-04 | Low | The graduation terms were not in the signed terms; the text hard-coded 7 days. | **fix written / tested** (the frozen settle wait is in the key too, N-6) | faf4ea9, 46184a3 | `g3-site.test.ts` "G3-FE-04 …" |
+| G3-FE-05 | Low | A Classic `SpawnPending` was shown as "not created, try again"; the retry got `NameTaken`. | **fix written / tested** (unit tests and reading; not run against a deployed new factory). Residual: after a reload the site cannot find the pending creation again (anyone can still call `ResolveSpawn`). | 4a0740b | `g3-site.test.ts` "G3-FE-05 …" |
+| G3-FE-06 | Info | A queued `reply_timeout` was shown as "0 Ggas". | **fix written / tested** | faf4ea9 | `g3-site.test.ts` "a queued reply timeout is shown in blocks …" |
+| G3-FE-07 | (part of RCF-09, Low) | "Redeem all the VARA it raised" is net of fees. | **fix written / tested** | faf4ea9 | `g3-site.test.ts` "G3-FE-07 / RCF-09 …", `disclosures.test.ts` |
+| G3E-01 | Low | The RCE-05 backfill reopened `factory.id ≠ address`. | **fix written / tested** against a stand-in database (not on real Postgres) | 0ff50d7 | `indexer/test/recheck-e-migrations.test.cjs` "G3E-01 …" |
+| G3E-02 | Low | A crafted 176 KB JPEG held the re-encode pool for 9.5 s. | **out of scope** (not in this round's brief); not fixed | — | none |
+| G3E-03 | Low | 8 × 16 MP re-encodes took the proxy to 2.2 GiB (an OOM restart resets every limit). | **out of scope**; not fixed | — | none |
+| G3E-04 | Info | `Reclaimed` and `ReclaimedPaid` were not indexed. | **fix written / tested** | efc60b3 | `indexer/test/launchpad-idl.test.mjs` "G3E-04 …", `g3-indexer.test.mjs` (fuzz) |
+| G3E-05 | Info | sharp's timeout does not stop a decode. | **out of scope**; not fixed | — | none |
+| G3E-06 | Info | A connection's `edges` were costed as 1 000 rows whatever `first` was. | **fix written / tested** | 03020f0 | `indexer/test/graphql-limits.test.mjs` "G3E-06 …" |
+| G3E-07 | Info | The upload limiter forgets a key after 200 000 others. | **out of scope**; not fixed | — | none |
+
+Residuals of the re-check rows that this round leaves open, besides those above:
+
+- **RCA-01 scenario A** (a third party keeps the RivrDEX pair busy with dust until the listing
+  deadline): the launch is still unwound, not only delayed. The keeper no longer forces it (N-1):
+  it pages a human and keeps sending at the base tip; anyone can still call `Unwind` after the
+  deadline. `g3_rca01_addliquidity_collisions_until_the_listing_deadline` asserts the unwind.
+- **RCD-01 flood** and **RCD-08 / M-20**: accepted residuals with sponsorship off by default (OD-11).
+- **RCF-07**: each random id still costs one indexer query; past 60 a minute the site's queries
+  go out on the per-client lane. The site does not yet send `x-client-address`, so the indexer's
+  per-visitor bound does not apply to its queries.
+- **RCE-06 / RCE-09** on IPv4: no network share and no network reading cap.
+- **RCC-02 / RCC-03**: the impersonations and honest-name refusals listed in `g3_names_cases.rs`.
+
+G3 also gave a verdict on the register ids (its §2). Where it found one not closed, the gap is a
+re-check or G3 id above: M-05, M-09 and M-11 are N-4 (and RCB-04, RCF-09); M-07 is RCC-02 (the
+frontend port of the stricter rules matches the contract on the parity corpus, 0 differences);
+M-20 is RCD-08. The register rows keep their status and point at those ids.

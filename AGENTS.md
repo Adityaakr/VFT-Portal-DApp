@@ -258,17 +258,18 @@ harder:
 
 Known risks and their status. Findings about them are welcome, especially where the status is
 wrong; each row's status is the record's (`docs/audit-2026-12-03-fixes.md`, sections 1, 2 and
-"Re-check of 2026-12-04"), in its vocabulary.
+"Re-check of 2026-12-04"), in its vocabulary. G3's own findings (N-1 to N-8 and the rest) and
+what the G4 round did about each are in the record's last section.
 
 | Risk | Status | Where |
 |---|---|---|
 | A day's launch quota can be used up by many wallets that pay the launch fee | Accepted (owners, 2026-12-04) | record §4 |
 | Curve tokens cannot be sent between wallets before graduation | Accepted (design) | record §4 |
 | RivrDEX's admin key can migrate a pool, recover a paused pair or re-point the factory | Not fixed (third party): no mainnet launch with real funds until RivrDEX's admin is a timelocked multisig (OD-5 (i)) | C-02, RCA-08; `docs/rivrdex-asks.md` |
-| A third party keeps a RivrDEX pair busy with dust: the funded graduation step fails, and the launch can be unwound (not only delayed) | Not fixed | RCA-01, RCA-05 |
-| Someone paying gas every block delays every launch's wVARA step, not one graduation | Not fixed | H-01, RCA-02, RCA-03, RCD-04 |
-| In `Stuck`, the wVARA the pair kept is written off at the first unwind | Not fixed (OD-4 (b): own timeout, no keeper unwind, `Reclaim`) | H-02, RCA-04, RCF-01 |
-| Payouts below the existential deposit are parked per (token, account), without bound | Not fixed (Critical) | P2A-12, RCB-02 |
+| A third party keeps a RivrDEX pair busy with dust: the deposit is retried, never failed, but kept up until the listing deadline it ends in an unwind (not only a delay); at BurnLp the burn is deferred and the launch lists | Not fixed (G3: partly closed; the keeper no longer forces the unwind, N-1) | RCA-01, RCA-05, N-1 |
+| Someone paying gas every block delays one launch's graduation for as long as they pay (other launches go on); the blocks their message holds the launch while a `Graduate` is refused move its listing deadline, so it never brings the unwind closer | Not fixed (G3 closed the global part; the per-launch delay is OD-3's trade-off, N-5) | H-01, RCA-02, RCA-03, RCD-04, N-5 |
+| In `Stuck`, the wVARA the pair kept is written off at the first unwind; `Reclaim` books back at most what has left the launch's own pair since, and with two launches Stuck at once and RivrDEX's admin sending one pool elsewhere, whichever is booked first may take the other's | Not fixed (OD-4 (b): own timeout, no keeper unwind, `Reclaim`; N-3 case (b) disclosed) | H-02, RCA-04, RCF-01, N-2, N-3 |
+| Payouts below the existential deposit are parked per (account, launch); a partial sell below it is refused, and 150,000 dust exits added about 3 Ggas to a sell in G3's run | Not fixed (Critical; G3 closed it on `1d7f4a1`, the record moves it after the next review) | P2A-12, RCB-02 |
 | The contract has no withdrawal path: the reserve and planck rounding stay in it | Accepted (owners, 2026-12-04) | P2A-06, P2C-17 |
 | Whoever drives UnlockTransfers can trade first on the DEX; sandwiching is bounded by the buyer's slippage | Accepted (owners, 2026-12-04) | record §4 |
 | Approved spenders can push tokens into the launchpad while transfers are locked | Accepted; `Reconcile` reads that balance | RCC-13 |
