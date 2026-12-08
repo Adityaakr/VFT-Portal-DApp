@@ -42,8 +42,9 @@ is Classic only.
   partly fixed, 2 accepted and 1 (C-02, RivrDEX's key) not fixed, and reported new findings
   (RCA-01 to RCG-05, one Critical). The fixes for those are in progress; the record's section
   "Re-check of 2026-12-04" gives the status of each, and none is fixed until it passes the gate.
-  Two later reviews of this branch (G3, 2026-12-06; G5, 2026-12-08) and the fix rounds after
-  them (G4, G6) are in the record's last two sections; nobody has re-reviewed the G6 fixes yet.
+  Later reviews of this branch (G3, 2026-12-06; G5, 2026-12-08) and the fix rounds after them
+  (G4, G6) are in the record's last sections. G7 (2026-12-08) reviewed the G6 round and found
+  G5's blockers closed: go for mainnet apart from C-02 (the record's last section).
   `docs/OPERATIONS.md` covers keys, the admin timelock and monitoring.
   `docs/audit/audit-2026-12.md` is an earlier internal AI-assisted review.
 - **Early mainnet beta:** what such a run would rely on, the trade-offs the owners accepted and
@@ -147,7 +148,7 @@ cargo clippy --release --all-targets    # expect no warnings
                                         # the wasm lands in target/deploy/ and matches wasm-hashes.txt
 
 cd ../../voucher-server && pnpm install && pnpm typecheck && pnpm test   # 163 pass
-cd ../indexer && npm ci && npm test                                      # 154 pass, 2 skipped
+cd ../indexer && npm ci && npm test                                      # 156 pass, 2 skipped
 cd ../pinata-proxy && npm ci && npm run build && npm test                # 96 + 21 pass
 cd ../frontend && pnpm install && npx tsc --noEmit && pnpm lint && pnpm test && pnpm build   # 260 pass, 1 skipped
 ```
@@ -336,7 +337,7 @@ the listing deadline it pages (`ALERT PAGE`) instead of unwinding a launch obstr
 
 | Id | Accepted | Bound |
 |---|---|---|
-| OD-3 (N-5, G5-A1) | Whoever contests every `Graduate` of a launch delays its listing, and its unwind while its pool is also kept busy | That launch only, for as long as they pay for each refused `Graduate` (about 0.67 VARA a contest on the 2.1.1 node); each contest moves the deadline by the blocks since the previous one, capped at 1,200; no VARA is lost, the escrow stays booked |
+| OD-3 (N-5, G5-A1, G7-2) | Whoever contests every `Graduate` of a launch delays its listing; a launch that cannot list (its pool kept busy, RivrDEX paused) is kept from its deadline, and its holders from unwinding, by a self-contest at least every 1,200 blocks | That launch only, for as long as they pay: about 0.67 VARA a contest on the 2.1.1 node, and G7 measured 1 to 1.25 VARA an hour (26 to 33 VARA a day) for the self-contest; each contest moves the deadline by the blocks since the previous one, capped at 1,200; no VARA is lost, the escrow stays booked |
 | RCA-01 (not fixed) | A RivrDEX pair kept busy until the listing deadline ends in an unwind, not a listing | Holders redeem pro-rata what the launch holds, less the trade fees paid and the 1 VARA pair fee |
 | OD-4 (b) (H-02, RCA-04, N-3 (b)) | A pair that keeps a deposit leaves the launch `Stuck`; only RivrDEX's admin can return the pool; unwindable after `stuck_timeout_blocks` (7 days) | That launch's pool, about five sixths of its raise, until returned; with two launches `Stuck`, the first booked may take the other's |
 | Decision 18, OD-1 | No withdrawal path; payouts below the existential deposit parked; rounding stays in the contract | Below one existential deposit per (account, launch) |
@@ -345,30 +346,41 @@ the listing deadline it pages (`ALERT PAGE`) instead of unwinding a launch obstr
 | Decision 2 (H-04) | wVARA's admin can pause it or change its roles | Monitored (`WVARA_EXPECTED_ROLES`, indexer `BridgeEvent`); a pause holds graduations and unwinds that move wVARA, not curve trading |
 | Code size | Gear's limit on instrumented code is 524,288 bytes | Launchpad 498,601 (25,687 below); `code_size.rs` fails above 512,000 |
 
-Open Lows and Infos (among them G5-A7, G5-C-04 to G5-C-13, G5-D-03, G5-D-11, G5-D-12, G5-FE-01,
-G5-FE-09, G3-C-05, G3-C-06, G3E-02, G3E-03, G3E-05, G3E-07) are in the record with their status.
+Open Lows and Infos (among them G7-3, G7-4, G5-A7, G5-C-04 to G5-C-13, G5-D-03, G5-D-11,
+G5-D-12, G5-FE-01, G5-FE-09, G3-C-05, G3-C-06, G3E-02, G3E-03, G3E-05, G3E-07) are in the record
+with their status.
+
+**Review status.** G7 (2026-12-08), an independent review of the G6 round at `7efeaf0`: go for
+mainnet apart from C-02, once the regenerated `wasm-hashes.txt` (H-1) and the record's G5/G6
+section (H-2) were committed (both are). It found G5-A1, G5-A2 and G5-E-01 closed, G5-E-02, E-06
+and D-02 partly closed, no new High or Medium, and three Lows: G7-1 (one IPv4 /24 could hold the
+indexer's public lane; fix written / tested after the review, `networkOf`), G7-2 (the OD-3 row
+above) and G7-3 (about 6 visitors use up the trusted lane the site's server shares; not fixed).
 
 **Not met, or outside this repo:**
 - C-02 (owners' gate, OD-5 (i)): no launch with real funds until RivrDEX's admin is a timelocked
   multisig. Today that key can move or take any graduated pool and any kept deposit. The record
   lists the asks in `docs/rivrdex-asks.md` as drafts, not yet approved.
-- No independent review has read the G6 fixes. The record keeps every re-check row at Not fixed
-  until one has, RCB-02 (Critical) included.
+- The record's status columns still read Not fixed for the re-check rows, RCB-02 (Critical)
+  included (G3 found it closed; the record moves it after the next review); the G3, G5 and G7
+  verdicts are in their own sections. Nobody has reviewed the G7-1 fix.
+- Before the public indexer opens (G7, G5): G7-3, a lower per-visitor rate on the trusted lane,
+  or a rate-limiting proxy in front of the gateway and the upload proxy (also G5-E-06's remedy).
 - Never deployed on mainnet or a public testnet. Not run: the browser flows on a node, the Docker
   images, the G4 and G6 indexer migrations on real Postgres (stand-in database only).
 - The owners' actions in the record §4 "Left for the owners": multisig setup and handover
   rehearsal, Turnstile, wVARA monitoring settings, the Classic factory's admin, branch
   protection, staging, the legal review of the terms.
 
-**Evidence.** The record's id tables give each finding's fix commit, test and status: sections 1
-and 2 (external audit), "Re-check of 2026-12-04", "G3 review of 2026-12-06" and "G5 review of
-2026-12-08", which ends with the G6 gate. Tests: `contracts/launchpad/launchpad/tests/` (one file
-per round: `audit_2026_12_03.rs`, `recheck_*.rs`, `g3_attacks*.rs`, `g5_attacks.rs`),
-`voucher-server/test/`, and `frontend/test/g3-terms-vs-contract.test.ts` for the signed terms
-(`frontend/src/lib/terms.ts`, v6) against the contract. Deployable bytes:
-`contracts/launchpad/wasm-hashes.txt` (`scripts/wasm-hashes.sh --check`). Reproduce: "Fast
-checks" (both gtest builds) and "Full local run" (node deploy and smoke) above, then
-`pnpm -C devnet g5:contest 60 6` on the same node.
+**Evidence.** The record's id tables give each finding's fix commit, test and status: sections 1 and
+2 (external audit), "Re-check of 2026-12-04", "G3 review of 2026-12-06" and "G5 review of
+2026-12-08", which ends with the G6 gate and the G7 review. Tests:
+`contracts/launchpad/launchpad/tests/` (one file per round: `audit_2026_12_03.rs`, `recheck_*.rs`,
+`g3_attacks*.rs`, `g5_attacks.rs`), `voucher-server/test/`, and
+`frontend/test/g3-terms-vs-contract.test.ts` for the signed terms (`frontend/src/lib/terms.ts`, v6)
+against the contract. Deployable bytes: `contracts/launchpad/wasm-hashes.txt`
+(`scripts/wasm-hashes.sh --check`). Reproduce: "Fast checks" (both gtest builds) and "Full local
+run" (node deploy and smoke) above, then `pnpm -C devnet g5:contest 60 6` on the same node.
 
 ## Rules for changing this repo
 

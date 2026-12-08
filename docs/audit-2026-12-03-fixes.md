@@ -576,9 +576,10 @@ Residuals of the re-check rows that this round leaves open, besides those above:
   deadline. `g3_rca01_addliquidity_collisions_until_the_listing_deadline` asserts the unwind.
 - **RCD-01 flood** and **RCD-08 / M-20**: accepted residuals with sponsorship off by default (OD-11).
 - **RCF-07**: each random id still costs one indexer query; past 60 a minute the site's queries
-  go out on the per-client lane. The site does not yet send `x-client-address`, so the indexer's
-  per-visitor bound does not apply to its queries.
-- **RCE-06 / RCE-09** on IPv4: no network share and no network reading cap.
+  went out on the per-client lane. Since G6 (G5-FE-08) the site sends `x-client-address` and the
+  60-a-minute bucket is gone; the residual is G7-3 (below).
+- **RCE-06 / RCE-09** on IPv4: no network share and no network reading cap. Since G6 an IPv4 /24
+  shares the upload proxy's reading slots (G5-E-06), and since G7-1 the gateway's network budgets.
 - **RCC-02 / RCC-03**: the impersonations and honest-name refusals listed in `g3_names_cases.rs`.
 
 G3 also gave a verdict on the register ids (its §2). Where it found one not closed, the gap is a
@@ -696,3 +697,17 @@ changes `GRADUATION_DELAY_RISK` (G5-A1), `STUCK_POOL_RISK` (G5-A2), `SMALL_AMOUN
 Not run in this gate: the browser flows, the Docker images, the indexer against the node (it ran on
 2026-12-05), `gasless` with the voucher server and keeper on the node (2026-12-04 and 2026-12-05),
 and the indexer migrations on real Postgres.
+
+**G7 review of 2026-12-08** (`tokenator-g7-review/report.md`, of `7efeaf0`, the diff
+`93cb9b6..7efeaf0`): go for mainnet apart from C-02, once H-1 (the regenerated `wasm-hashes.txt`,
+committed in `d89a151`) and H-2 (this section, the N-5 row, the RCF-07 line above and the
+`unwind_allowed` comment) are in. Its verdicts: G5-A1, G5-A2, G5-A3 to A6, G5-E-01, E-03, E-04,
+E-05, E-07, G5-C-01 to C-03 (with their recorded residuals) and G5-D-01, D-10 closed; G5-E-02,
+E-06 and G5-D-02 partly closed; no new High or Medium. Its new findings:
+
+| Id | Severity | Finding (G7) | Now | Test |
+|---|---|---|---|---|
+| G7-1 | Low | The gateway's network budgets grouped only IPv6, so one IPv4 /24 (64 addresses) still held the public lane (G5-E-02 residual). | **fix written / tested**: `networkOf` groups an IPv4 address by its /24 (a CGNAT /24 shares one budget, as in the upload proxy) | `indexer/test/g7-gateway.test.mjs` (G7's Appendix A.2 as an assertion: before, honest clients got 19 answers and 24 `503 BUSY` after 15 s; after, 24 of 24) |
+| G7-2 | Low | A self-contest every ≤ 1,200 blocks (about 1 to 1.25 VARA an hour) keeps a launch that cannot list from its deadline, and its holders from unwinding. The trade-off of G5-A1's fix. | **accepted residual** (OD-3), disclosed in the v6 terms and OPERATIONS.md; the `unwind_allowed` comment that said the opposite is corrected. A total cap on `listing_extension` was not added (G7 advises against it now). | G7's `g7_self_contest_holds_the_deadline_away_with_no_keeper` (scratch); `g5_a1_contests_further_apart_than_the_cap_let_the_clock_run` |
+| G7-3 | Low | About 6 named visitors use up the trusted lane that the site's server shares (G6's recorded residual). | **not fixed**: before the public indexer opens, a lower per-visitor rate on the trusted lane, or a rate-limiting proxy in front | G7's `g7-trusted.test.mjs` (scratch) |
+| G7-4 | Info | The contest clock runs while the keeper is silent for longer than the cap (an outage or a spent global budget). | **not fixed** (G7: let the paced probe of an obstructed launch go out from a small floor of its own) | none |

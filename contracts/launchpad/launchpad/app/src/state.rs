@@ -392,11 +392,11 @@ impl Launch {
     }
 
     /// Whether `Unwind` may run now. A graduation that failed for real waits
-    /// `graduation_timeout_blocks` from its first failure. Whatever delays it, a launch whose pool
-    /// is not deposited may be unwound `listing_deadline_blocks` after it became `Ready` (OD-3),
-    /// so nobody can keep its holders locked for longer by paying for the delay. A `Stuck` launch
-    /// waits `stuck_timeout_blocks` for RivrDEX to return its pool, or none once `Reclaim` has
-    /// booked all of it (OD-4).
+    /// `graduation_timeout_blocks` from its first failure. A launch whose pool is not deposited
+    /// may be unwound `listing_deadline_blocks` after `Ready`, plus `listing_extension` (OD-3), so
+    /// whoever pays for a contest every `CONTEST_GAP_CAP_BLOCKS` keeps a launch that cannot list
+    /// from its deadline while they pay (G7-2, v6 terms). A `Stuck` launch waits `stuck_timeout_blocks`
+    /// for RivrDEX to return its pool, or none once `Reclaim` has booked all of it (OD-4).
     pub fn unwind_allowed(&self, now: u32) -> bool {
         let since_failure = |wait: u32| self.failed_since.is_some_and(|at| now >= at.saturating_add(wait));
         match self.state {
