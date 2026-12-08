@@ -129,7 +129,8 @@ describe('Owner decisions 17 and 18: graduation delay, stuck pools, no withdrawa
 		// listing deadline (G3-FE-04), after which it is unwound (G3 N-5); an unwind redeems what the
 		// launch holds, net of the trade fees and any pair fee, not the whole raise (G3-FE-07).
 		expect(GRADUATION_DELAY_RISK).toMatch(/or the RivrDEX pool it deposits into, busy, and paying gas for every block.*That delays this launch only: it does not fail the graduation and other launches go on/)
-		expect(GRADUATION_DELAY_RISK).toMatch(/listing deadline \(7 days after it sold out with the default settings; the launch screen and the token page show each launch’s own\) and the pool has not reached RivrDEX by then, the launch can no longer list: from then on anyone can unwind it/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/Blocks in which they hold the launch itself while a graduation call is refused move its listing deadline later by as much/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/If they keep the RivrDEX pool busy until the launch’s listing deadline \(7 days after it sold out with the default settings, later by any such blocks; the launch screen and the token page show each launch’s own\) and the pool has not reached RivrDEX by then, the launch can no longer list: from then on anyone can unwind it/)
 		expect(GRADUATION_DELAY_RISK).toMatch(/redeem pro-rata, without a fee, the VARA the launch still holds: what the curve raised, less the trade fees already paid and, if the launch had created its RivrDEX pair, RivrDEX’s pair creation fee\.$/)
 		expect(GRADUATION_DELAY_RISK).not.toMatch(/all the VARA it raised/)
 		// Re-check RCF-01/RCA-04 with OD-4: the keeper never unwinds a stuck launch, the stuck timeout, how much is left, Reclaim.

@@ -54,9 +54,9 @@ const raw = {
 describe('G3-FE-04: the graduation terms are part of what a creator reviews and signs', () => {
 	const change = { Graduation: { listing_deadline_blocks: 30 * DAY_BLOCKS, stuck_timeout_blocks: 30 * DAY_BLOCKS, pair_settle_blocks: 400 } }
 
-	it('the queued Graduation change is described with its values, and says which part reaches live launches (N-6)', () => {
+	it('the queued Graduation change is described with its values, all three for new launches only (N-6)', () => {
 		expect(describeAdminChange(change)).toBe(
-			'Graduation terms for new launches: listing deadline 864,000 blocks after the curve sells out, stuck timeout 864,000 blocks; wait for a RivrDEX pair to settle a deposit, for every launch, live ones included: 400 blocks'
+			'Graduation terms for new launches: listing deadline 864,000 blocks after the curve sells out, stuck timeout 864,000 blocks, wait for a RivrDEX pair to settle a deposit 400 blocks'
 		)
 	})
 
@@ -65,14 +65,14 @@ describe('G3-FE-04: the graduation terms are part of what a creator reviews and 
 		expect(applicableLaunchTermChanges(q, 100).map((c) => c.id)).toEqual(['1'])
 	})
 
-	it('the listing deadline and stuck timeout are in the reviewed terms key; the global settle wait is not', () => {
+	it('the listing deadline, the stuck timeout and (frozen per launch since G3 N-6) the pair settle wait are in the reviewed terms key', () => {
 		const base = termsKey(parseLaunchpadConfig(raw))
 		for (const g of [
 			{ ...raw.graduation, listing_deadline_blocks: 600 },
 			{ ...raw.graduation, stuck_timeout_blocks: 1201 },
+			{ ...raw.graduation, pair_settle_blocks: 400 },
 		])
 			expect(termsKey(parseLaunchpadConfig({ ...raw, graduation: g }))).not.toBe(base)
-		expect(termsKey(parseLaunchpadConfig({ ...raw, graduation: { ...raw.graduation, pair_settle_blocks: 400 } }))).toBe(base)
 	})
 
 	it('a launch that froze other graduation terms says so after the launch', () => {
@@ -86,7 +86,7 @@ describe('G3-FE-04: the graduation terms are part of what a creator reviews and 
 
 	it('the launch screen and the token page show each launch’s own figures', () => {
 		expect(graduationTermsText({ graduationTimeoutBlocks: DAY_BLOCKS, listingDeadlineBlocks: 7 * DAY_BLOCKS, stuckTimeoutBlocks: 7 * DAY_BLOCKS })).toBe(
-			'if a graduation step fails before the pool reaches RivrDEX, anyone can unwind 28,800 blocks (about 24 hours) after the first failure · if the pool has not reached RivrDEX 201,600 blocks (about 7 days) after the curve sold out, it is no longer listed and anyone can unwind · if the RivrDEX pair keeps the pool, anyone can unwind 201,600 blocks (about 7 days) after that, or at once if the pool has been booked back in full'
+			'if a graduation step fails before the pool reaches RivrDEX, anyone can unwind 28,800 blocks (about 24 hours) after the first failure · if the pool has not reached RivrDEX 201,600 blocks (about 7 days) after the curve sold out, later by any blocks a graduation call that could not finish held the launch, it is no longer listed and anyone can unwind · if the RivrDEX pair keeps the pool, anyone can unwind 201,600 blocks (about 7 days) after that, or at once if the pool has been booked back in full'
 		)
 		expect(src('components/sections/tokens/create-token/confirm.tsx')).toMatch(/label="Graduation deadlines"[\s\S]{0,80}graduationTermsText\(curveConfig\)/)
 		const view = src('components/sections/tokens/curve/curve-token-view.tsx')
@@ -96,7 +96,7 @@ describe('G3-FE-04: the graduation terms are part of what a creator reviews and 
 
 	it('the hashed terms no longer state a fixed 7 days as the rule, only as the default', () => {
 		expect(GRADUATION_DELAY_RISK).not.toMatch(/7 days after it sold out, anyone can unwind/)
-		expect(GRADUATION_DELAY_RISK).toMatch(/7 days after it sold out with the default settings; the launch screen and the token page show each launch’s own/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/7 days after it sold out with the default settings, later by any such blocks; the launch screen and the token page show each launch’s own/)
 		expect(STUCK_POOL_RISK).toMatch(/7 days with the default settings/)
 		expect(termsText()).toMatch(/Each launch keeps the graduation timeout, listing deadline and stuck timeout it was created with/)
 	})

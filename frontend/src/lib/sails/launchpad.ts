@@ -167,10 +167,16 @@ export type LaunchpadError =
   */
   | { SellBelowExistentialDeposit: { min_amount: number | string | bigint } }
   /**
-   * `Reclaim` found nothing it can book for this launch: no pool written off, the pinned pair
-   * still holds a stray deposit, or no unattributed wVARA covers it yet (RCA-04).
+   * `Reclaim` found nothing it can book for this launch: no pool written off, nothing of it
+   * left the pinned pair since the write-off, or no unattributed wVARA covers it yet (RCA-04,
+   * G3 N-3).
   */
-  | { NotReclaimable: null };
+  | { NotReclaimable: null }
+  /**
+   * Another message holds the launch's lock. The refusal is recorded: if that message then
+   * cannot finish its step, the blocks it held the lock move the listing deadline (G3 N-5).
+  */
+  | { GraduationInProgress: null };
 
 export type GradStep = "WrapVara" | "FindOrCreatePair" | "ApproveToken" | "ApproveWvara" | "AddLiquidity" | "BurnLp" | "UnlockTransfers" | "RevokeMinter" | "RevokeBurner" | "RevokeAdmin" | "Settle" | "Done";
 
@@ -220,7 +226,7 @@ export type AdminChange =
   | { Admin: ActorId }
   /**
    * Listing deadline, `Stuck` timeout and pair settle wait of launches created after the
-   * change (the settle wait applies to every launch: it describes RivrDEX, not the launch).
+   * change; live launches keep theirs (G3 N-6).
   */
   | { Graduation: GraduationTerms };
 
@@ -309,14 +315,31 @@ export interface Launch {
   creator_fee_bps: number;
   graduation_creator_share_bps: number;
   /**
-   * Launch fee the creator paid (booked to `protocol_fees`), M-05.
+   * Launch fee the creator paid (M-05). Its first part, up to the existential deposit,
+   * refilled the operating reserve, which pays each spawn's deposit; the rest was booked to
+   * `protocol_fees` (G3 N-4).
   */
   launch_fee: number | string | bigint;
   /**
-   * Block the anti-snipe window ends (exclusive): until then a buy may take at most
-   * `snipe_max_tokens` (M-09).
+   * Block the anti-snipe window ends (exclusive) if buys are never paused: `created_at` plus
+   * the window. The window's clock stops while buys are paused, so the window really ends
+   * `State::snipe_end` (G3 N-4). `LaunchInfo` returns that block here.
   */
   snipe_until: number;
+  /**
+   * Frozen `Config::snipe_window_blocks`: the window's length before any pause stretches it
+   * (the term the creator signed; `snipe_until` moves, this does not).
+  */
+  snipe_window_blocks: number;
+  /**
+   * `State::pause_clock` when the launch was created: the window is extended by the blocks
+   * buys were paused after that.
+  */
+  pause_clock_at_launch: number | string | bigint;
+  /**
+   * Most curve tokens one wallet may buy in total during the anti-snipe window (M-09, G3 N-4;
+   * `State::snipe_bought`).
+  */
   snipe_max_tokens: number | string | bigint;
   /**
    * Most curve tokens the creator's wallet may hold from the curve (M-09).
@@ -343,6 +366,33 @@ export interface Launch {
    * Frozen `GraduationTerms::stuck_timeout_blocks` (OD-4).
   */
   stuck_timeout_blocks: number;
+  /**
+   * Frozen `GraduationTerms::pair_settle_blocks`: the settle wait of a deposit whose outcome
+   * was not clean, like the other graduation terms out of an admin change's reach (G3 N-6).
+  */
+  pair_settle_blocks: number;
+  /**
+   * Blocks added to the listing deadline: the blocks (at least one each time) a message that
+   * could not finish its step (too little gas to send or wait for its calls, a lost lock, a
+   * trap) held the lock while another `Graduate` was refused for it. Whoever starves a
+   * graduation that way delays it only while paying for it, and never brings the listing
+   * deadline, and with it the unwind, any closer (G3 N-5).
+  */
+  listing_extension: number;
+  /**
+   * Block the current lock was taken.
+  */
+  lock_taken_at: number;
+  /**
+   * A `Graduate` was refused (`GraduationInProgress`) while the current lock was held.
+  */
+  lock_contested: boolean;
+  /**
+   * The pinned pair's wVARA balance when the pool was written off (`Stuck`), `None` for a
+   * pool never written off. `Reclaim` books at most what the pair's balance dropped since,
+   * so it never books wVARA another launch's pair returned (G3 N-3).
+  */
+  pair_wvara_at_write_off: number | string | bigint | null;
   /**
    * wVARA of the pool the pair kept (`Stuck`) and that has not been reclaimed. It is off the
    * books; `Reclaim` books it for the holders once RivrDEX returns it (RCA-04).
@@ -421,13 +471,13 @@ export class LaunchpadProgram {
       Addrs: {"rivr_factory":"[u8;32]","wvara":"[u8;32]","lp_dead":"[u8;32]","treasury":"[u8;32]"},
       GasConfig: {"gas_for_vft_init":"u64","gas_for_token_ops":"u64","gas_for_reply_deposit":"u64","reply_timeout":"u32","gas_for_create_pair":"u64","gas_for_add_liquidity":"u64"},
       GraduationTerms: {"listing_deadline_blocks":"u32","stuck_timeout_blocks":"u32","pair_settle_blocks":"u32"},
-      LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null","SellBelowExistentialDeposit":{"min_amount":"U256"},"NotReclaimable":"Null"}},
+      LaunchpadError: {"_enum":{"SpawnFailed":"String","TransferFailed":"Null","TradeStuck":"Null","NotStuck":"Null","Unreconcilable":"Null","GraduationFailed":{"step":"GradStep","reason":"String","retryable":"bool"},"NotGraduating":"Null","FirstBuySkipped":"String","NotUnwindable":"Null","NothingToClaim":"Null","BelowExistentialDeposit":"Null","SellBelowExistentialDeposit":{"min_amount":"U256"},"NotReclaimable":"Null","GraduationInProgress":"Null"}},
       GradStep: {"_enum":["WrapVara","FindOrCreatePair","ApproveToken","ApproveWvara","AddLiquidity","BurnLp","UnlockTransfers","RevokeMinter","RevokeBurner","RevokeAdmin","Settle","Done"]},
       TradeReceipt: {"seq":"u64","side":"Side","vara":"u128","tokens":"U256","fee":"u128","price_after_e18":"U256","completed_curve":"bool"},
       Side: {"_enum":["Buy","Sell"]},
       TokenMeta: {"name":"String","symbol":"String","description":"String","image":"String","website":"Option<String>","telegram":"Option<String>","twitter":"Option<String>","discord":"Option<String>","tokenomics":"Option<String>"},
       AdminChange: {"_enum":{"RaiseTarget":"u128","Treasury":"[u8;32]","Gas":"GasConfig","Fees":{"fee_bps":"u16","creator_fee_bps":"u16","graduation_fee_vara":"u128"},"Limits":{"min_trade_vara":"u128","min_free_balance":"u128","graduation_timeout_blocks":"u32","launch_cooldown_blocks":"u32"},"LaunchPolicy":{"graduation_creator_share_bps":"u16","max_launches_per_day":"u32"},"LaunchFee":"u128","AntiSnipe":{"snipe_window_blocks":"u32","snipe_max_buy_bps":"u16","creator_max_bps":"u16"},"Admin":"[u8;32]","Graduation":"GraduationTerms"}},
-      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","lock_owner":"Option<[u8;32]>","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","deposit_sent_at":"u32","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16","launch_fee":"u128","snipe_until":"u32","snipe_max_tokens":"U256","creator_max_tokens":"U256","creator_bought":"U256","lp_burn_deferred":"bool","listing_deadline_blocks":"u32","stuck_timeout_blocks":"u32","pool_written_off":"u128","sold_at_abort":"U256","reclaimed":"u128"},
+      Launch: {"token":"[u8;32]","creator":"[u8;32]","name":"String","symbol":"String","state":"LaunchState","step":"GradStep","v0":"U256","t0":"U256","virtual_vara":"U256","virtual_tokens":"U256","curve_supply":"U256","real_remaining":"U256","pool_tokens":"U256","escrow":"u128","pool_vara":"u128","graduation_fee":"u128","pair_creation_fee":"u128","creator_fees":"u128","protocol_fees":"u128","trade_seq":"u64","busy":"Option<PendingTrade>","lock":"bool","lock_expires_at":"u32","lock_owner":"Option<[u8;32]>","pair":"[u8;32]","pair_created_by_us":"bool","wvara_is_token0":"bool","wrapped":"bool","liquidity_added":"bool","pre_add_balances":"Option<(U256, U256)>","deposit_sent_at":"u32","lp_burned":"U256","roles_renounced":"bool","created_at":"u32","ready_at":"u32","fail_reason":"String","fail_retryable":"bool","failed_since":"Option<u32>","graduation_timeout_blocks":"u32","addrs":"Addrs","terms_hash":"[u8; 32]","fee_bps":"u16","creator_fee_bps":"u16","graduation_creator_share_bps":"u16","launch_fee":"u128","snipe_until":"u32","snipe_window_blocks":"u32","pause_clock_at_launch":"u64","snipe_max_tokens":"U256","creator_max_tokens":"U256","creator_bought":"U256","lp_burn_deferred":"bool","listing_deadline_blocks":"u32","stuck_timeout_blocks":"u32","pair_settle_blocks":"u32","listing_extension":"u32","lock_taken_at":"u32","lock_contested":"bool","pair_wvara_at_write_off":"Option<U256>","pool_written_off":"u128","sold_at_abort":"U256","reclaimed":"u128"},
       LaunchState: {"_enum":["Trading","Ready","Graduating","Graduated","Failed","Aborted","Stuck","Spawning"]},
       PendingTrade: {"side":"Side","trader":"[u8;32]","seq":"u64","vara_gross":"u128","vara_net":"u128","fee_creator":"u128","fee_protocol":"u128","tokens":"U256","prev_virtual_vara":"U256","prev_virtual_tokens":"U256","prev_real_remaining":"U256","prev_escrow":"u128","stuck":"bool","expires_at":"u32"},
       QueuedChange: {"id":"u64","change":"AdminChange","eta":"u32","expires_at":"u32"},
@@ -785,10 +835,10 @@ export class LaunchpadService {
    * the unwind shares, so holders who already redeemed get their part (`ClaimReclaimed`).
    * Anyone may call it, any number of times (re-check RCA-04, OD-4).
    * 
-   * It books only wVARA it can attribute to this launch: the pinned pair no longer holds a
-   * stray deposit of the pool's size, and the launchpad's wVARA exceeds its books by at least
-   * that much once every other launch's wVARA in motion is counted (`wvara_surplus_floor`).
-   * Otherwise `NotReclaimable`, changing nothing.
+   * It books only wVARA it can attribute to this launch: no more than the pinned pair's wVARA
+   * dropped since the write-off (less what was booked already, G3 N-3), and no more than the
+   * launchpad's wVARA exceeds its books once every other launch's wVARA in motion is counted
+   * (`wvara_surplus_floor`). Otherwise `NotReclaimable`, changing nothing.
   */
   public reclaim(token: ActorId): TransactionBuilder<{ ok: number | string | bigint } | { err: LaunchpadError }> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -842,8 +892,9 @@ export class LaunchpadService {
   }
 
   /**
-   * Pauses or resumes buys (and first buys at launch). Not timelocked: an emergency pause, and
-   * the resume after it, apply at once (H-03). Sells, graduation, unwinds and claims never stop.
+   * Pauses or resumes buys and launches. Not timelocked: an emergency pause, and the resume
+   * after it, apply at once (H-03). Sells, graduation, unwinds and claims never stop. The
+   * anti-snipe window of every launch stands still while buys are paused (G3 N-4).
   */
   public setPausedBuys(paused: boolean): TransactionBuilder<null> {
     if (!this._program.programId) throw new Error('Program ID is not set');
@@ -1128,6 +1179,23 @@ export class LaunchpadService {
       [token, who],
       '([u8;32], [u8;32])',
       'u128',
+    );
+  }
+
+  /**
+   * Curve tokens `who` bought from `token` inside its anti-snipe window: during the window it
+   * may buy `snipe_max_tokens` less this (G3 N-4).
+  */
+  public snipeBought(token: ActorId, who: ActorId): QueryBuilder<bigint> {
+    return new QueryBuilder<bigint>(
+      this._program.api,
+      this._program.registry,
+      this._program.programId,
+      'Launchpad',
+      'SnipeBought',
+      [token, who],
+      '([u8;32], [u8;32])',
+      'U256',
     );
   }
 

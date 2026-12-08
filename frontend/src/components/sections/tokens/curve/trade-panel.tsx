@@ -33,6 +33,7 @@ import {
 	useExistentialDeposit,
 	useLaunchpad,
 	useQuote,
+	useSnipeBought,
 	useVaraBalance,
 	useVftBalance,
 } from '@/lib/sails/use-launchpad'
@@ -136,8 +137,11 @@ export function TradePanel({ token, launch, symbol }: Props) {
 	const minTrade = config?.minTradeVara ?? ZERO
 	const balancesLoaded = varaBalance !== undefined
 
-	// Anti-snipe window and the creator's cap (M-09): the quote is 0 above the first and ignores the second.
-	const caps = buyCaps(launch, walletAccount?.decodedAddress, config?.headBlock)
+	// Anti-snipe window and the creator's cap (M-09): the quote is 0 above the first and ignores the
+	// second and what this wallet already bought in the window (G3 N-4).
+	const windowOpen = config?.headBlock !== undefined && config.headBlock < Number(launch.snipe_until)
+	const { data: windowBought } = useSnipeBought(token, walletAccount?.decodedAddress, windowOpen && side === 'buy')
+	const caps = buyCaps(launch, walletAccount?.decodedAddress, config?.headBlock, windowBought)
 	const cap = side === 'buy' && !aborted ? bindingCap(caps) : undefined
 	const capMaxVara = cap ? maxGrossForTokens(launch, cap.maxTokens) : undefined
 	const capError = cap && amountUnits > ZERO ? buyCapError(caps, plannedTokensOut(launch, amountUnits)) : undefined
@@ -352,7 +356,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 				{side === 'buy' && !aborted && caps.snipe && (
 					<Row
 						label="Anti-snipe limit"
-						value={`${fmtTokens(caps.snipe.maxTokens, 0)} ${symbol} per buy · ends ${approxDuration(caps.snipe.blocksLeft)} (block ${caps.snipe.until.toLocaleString('en-US')})`}
+						value={`${fmtTokens(caps.snipe.maxTokens, 0)} ${symbol} ${caps.snipe.bought !== undefined ? 'left for this wallet' : 'per wallet'} · ends ${approxDuration(caps.snipe.blocksLeft)} (block ${caps.snipe.until.toLocaleString('en-US')})`}
 					/>
 				)}
 				{side === 'buy' && !aborted && caps.creator && (

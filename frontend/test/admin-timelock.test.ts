@@ -52,7 +52,7 @@ describe('H-03 / M-06: the UI says admin changes are timelocked and fees capped'
 		)
 		expect(describeAdminChange({ launchFee: (VARA * BigInt(5)).toString() })).toBe('Launch fee: 5 VARA')
 		expect(describeAdminChange({ antiSnipe: { snipe_window_blocks: 20, snipe_max_buy_bps: 100, creator_max_bps: 1000 } })).toBe(
-			'Buy caps for new launches: anti-snipe window 20 blocks with at most 1 % of the curve per buy, creator cap 10 % of the curve'
+			'Buy caps for new launches: anti-snipe window 20 blocks with at most 1 % of the curve per wallet, creator cap 10 % of the curve'
 		)
 		expect(describeAdminChange({ Admin: ADMIN })).toBe('Admin handover to 0xababab…ababab: once applied, that account becomes admin as soon as it accepts')
 		// Re-check RCF-09: an applied handover still waiting for the nominee is shown, not dropped.

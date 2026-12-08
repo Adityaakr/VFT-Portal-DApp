@@ -47,6 +47,17 @@ describe('M-09: the trade panel knows the anti-snipe cap and the creator cap', (
 		expect(buyCaps({ ...launch, creator_bought: tokens(90) }, CREATOR, 200).creator?.remaining).toBe(BigInt(0))
 	})
 
+	it('G3 N-4: the anti-snipe cap binds what one wallet buys in the window in total', () => {
+		expect(buyCaps(launch, OTHER, 100, BigInt(0)).snipe).toEqual({ maxTokens: tokens(8), until: 120, blocksLeft: 20 })
+		const some = buyCaps(launch, OTHER, 100, tokens(5))
+		expect(some.snipe).toEqual({ maxTokens: tokens(3), until: 120, blocksLeft: 20, bought: tokens(5) })
+		expect(buyCapError(some, tokens(3))).toBeUndefined()
+		expect(buyCapError(some, tokens(3) + BigInt(1))).toBe('SnipeLimit')
+		expect(buyCaps(launch, OTHER, 100, tokens(9)).snipe?.maxTokens).toBe(BigInt(0))
+		// After the window nothing is left to count.
+		expect(buyCaps(launch, OTHER, 120, tokens(9))).toEqual({})
+	})
+
 	it('refuses exactly what check_buy_caps refuses', () => {
 		const both = buyCaps(launch, CREATOR, 100)
 		expect(buyCapError(both, tokens(8))).toBeUndefined()
@@ -80,7 +91,7 @@ describe('M-09: the trade panel knows the anti-snipe cap and the creator cap', (
 
 	it('words the refusal with the most allowed, and maps the contract errors', () => {
 		expect(capText('SnipeLimit', { tokens: '8,000,000', symbol: 'TEST', vara: '9.3', blocksLeft: 20 })).toBe(
-			'One buy may take at most 8,000,000 TEST until the anti-snipe window ends (about 1 min): buy at most 9.3 VARA.'
+			'This wallet may buy at most 8,000,000 TEST more until the anti-snipe window ends (about 1 min): buy at most 9.3 VARA.'
 		)
 		expect(capText('CreatorCap', { tokens: '50', symbol: 'TEST' })).toBe('As the creator, this wallet may take at most 50 TEST more from the curve.')
 		expect([approxDuration(20), approxDuration(1200), approxDuration(28_800), approxDuration(86_400)]).toEqual([
@@ -95,7 +106,8 @@ describe('M-09: the trade panel knows the anti-snipe cap and the creator cap', (
 
 	it('the panel computes the caps for the connected wallet at the head block, blocks an amount over them and offers the most allowed', () => {
 		const panel = src('components/sections/tokens/curve/trade-panel.tsx')
-		expect(panel).toMatch(/buyCaps\(launch, walletAccount\?\.decodedAddress, config\?\.headBlock\)/)
+		expect(panel).toMatch(/useSnipeBought\(token, walletAccount\?\.decodedAddress, windowOpen && side === 'buy'\)/)
+		expect(panel).toMatch(/buyCaps\(launch, walletAccount\?\.decodedAddress, config\?\.headBlock, windowBought\)/)
 		expect(panel).toMatch(/buyCapError\(caps, plannedTokensOut\(launch, amountUnits\)\)/)
 		expect(panel).toMatch(/else if \(cap && capError\)\s*blocker = capText\(cap\.cap/)
 		expect(panel).toMatch(/else if \(creatorCapReached\) blocker = creatorCapReachedText/)

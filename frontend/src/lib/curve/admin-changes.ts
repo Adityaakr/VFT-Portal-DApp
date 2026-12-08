@@ -56,13 +56,13 @@ export function describeAdminChange(change: unknown): string {
 		case 'launchpolicy':
 			return `Launch policy: creator’s share of the graduation fee for new launches ${formatBps(Number(v.graduation_creator_share_bps))}, at most ${Number(v.max_launches_per_day).toLocaleString('en-US')} launches a day`
 		case 'graduation':
-			// Listing deadline and stuck timeout are frozen by each launch at creation; the pair
-			// settle wait is read by live launches too (G3 N-6).
-			return `Graduation terms for new launches: listing deadline ${blocks(v.listing_deadline_blocks)} after the curve sells out, stuck timeout ${blocks(v.stuck_timeout_blocks)}; wait for a RivrDEX pair to settle a deposit, for every launch, live ones included: ${blocks(v.pair_settle_blocks)}`
+			// All three are frozen by each launch at creation (G3 N-6: the settle wait used to be read
+			// by live launches too).
+			return `Graduation terms for new launches: listing deadline ${blocks(v.listing_deadline_blocks)} after the curve sells out, stuck timeout ${blocks(v.stuck_timeout_blocks)}, wait for a RivrDEX pair to settle a deposit ${blocks(v.pair_settle_blocks)}`
 		case 'launchfee':
 			return `Launch fee: ${vara(value)} VARA`
 		case 'antisnipe':
-			return `Buy caps for new launches: anti-snipe window ${blocks(v.snipe_window_blocks)} with at most ${formatBps(Number(v.snipe_max_buy_bps))} of the curve per buy, creator cap ${formatBps(Number(v.creator_max_bps))} of the curve`
+			return `Buy caps for new launches: anti-snipe window ${blocks(v.snipe_window_blocks)} with at most ${formatBps(Number(v.snipe_max_buy_bps))} of the curve per wallet, creator cap ${formatBps(Number(v.creator_max_bps))} of the curve`
 		case 'admin':
 			return `Admin handover to ${short(value)}: once applied, that account becomes admin as soon as it accepts`
 		default:

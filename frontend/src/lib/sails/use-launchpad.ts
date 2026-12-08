@@ -566,6 +566,18 @@ export const useLaunchInfo = (token: HexString | undefined, enabled = true) => {
 	})
 }
 
+/** What `wallet` bought of `token` in its anti-snipe window so far (`SnipeBought`, G3 N-4). */
+export const useSnipeBought = (token: HexString | undefined, wallet: HexString | undefined, enabled = true) => {
+	const { program, isReady } = useLaunchpad()
+	return useQuery({
+		queryKey: ['snipe-bought', token, wallet],
+		enabled: enabled && isReady && !!token && !!wallet,
+		refetchInterval: CURVE.QUOTE_POLL_MS,
+		queryFn: async (): Promise<bigint> =>
+			BigInt(await program!.launchpad.snipeBought(token!, wallet!).withAddress(ZERO_ADDRESS).call()),
+	})
+}
+
 export const useQuote = (
 	token: HexString | undefined,
 	side: 'buy' | 'sell',

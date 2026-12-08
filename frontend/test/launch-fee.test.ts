@@ -56,7 +56,7 @@ describe('M-05: every launch pays the launch fee, and the UI says so', () => {
 	})
 
 	it('shows the fee, the total and that sponsored gas never pays the fee', () => {
-		expect(launchFeeText(VARA)).toMatch(/^1 VARA, paid from your wallet with the launch \(even when gas is sponsored\) to the protocol treasury/)
+		expect(launchFeeText(VARA)).toMatch(/^1 VARA, paid from your wallet with the launch \(even when gas is sponsored\), on top of any first buy: up to 1 VARA refills the contract’s operating reserve and the rest goes to the protocol treasury$/)
 		expect(launchFeeText(BigInt(1_500_000) * VARA / BigInt(1000))).toMatch(/^1,500 VARA/)
 		expect(launchFeeText(BigInt(0))).toBe('none')
 		expect(sponsoredLaunchText).toMatch(/^gas only: the launch fee and any first buy come from your wallet/)
@@ -123,8 +123,8 @@ describe('re-check RCF-03: the fee and terms the creator saw', () => {
 		const cases: [Record<string, unknown>, string][] = [
 			[{ pool_vara: poolVaraFor({ ...t, raiseTargetVara: BigInt(1_000_000) * VARA }) }, 'raise target'],
 			[{ addrs: { treasury: `0x${'b'.repeat(64)}` } }, 'treasury'],
-			[{ snipe_until: 5_000 }, 'anti-snipe window'],
-			[{ snipe_max_tokens: BigInt(0) }, 'anti-snipe cap per buy'],
+			[{ snipe_window_blocks: 5_000 }, 'anti-snipe window'],
+			[{ snipe_max_tokens: BigInt(0) }, 'anti-snipe cap per wallet'],
 			[{ creator_max_tokens: BigInt(0) }, 'creator cap'],
 			[{ launch_fee: VARA * BigInt(100) }, 'launch fee'],
 		]

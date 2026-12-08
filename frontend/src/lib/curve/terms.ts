@@ -22,7 +22,7 @@ export type LaunchpadTerms = {
 	treasury: string
 	/** VARA `Launch` must carry on top of any first buy; it goes to the treasury (audit M-05). */
 	launchFeeVara: bigint
-	/** Anti-snipe window in blocks (0: off) and the most one buy may take during it, in bps of the curve (M-09). */
+	/** Anti-snipe window in blocks (0: off) and the most one wallet may buy during it in total, in bps of the curve (M-09, G3 N-4). */
 	snipeWindowBlocks: number
 	snipeMaxBuyBps: number
 	/** Most the creator's own wallet may hold from the curve, in bps of the curve (M-09). */
@@ -34,7 +34,7 @@ export type LaunchpadTerms = {
 	 */
 	listingDeadlineBlocks: number
 	stuckTimeoutBlocks: number
-	/** Wait for a RivrDEX pair to settle a deposit. Global: it is read by live launches too (G3 N-6). */
+	/** Wait for a RivrDEX pair to settle a deposit; frozen per launch like the others (G3 N-6). */
 	pairSettleBlocks: number
 }
 
@@ -138,10 +138,13 @@ export type FrozenLaunchTerms = {
 	addrs?: { treasury: string }
 	created_at?: Num
 	snipe_until?: Num
+	/** The window's frozen length; `snipe_until` moves while buys are paused (G3 N-4). */
+	snipe_window_blocks?: Num
 	snipe_max_tokens?: Num
 	creator_max_tokens?: Num
 	listing_deadline_blocks?: Num
 	stuck_timeout_blocks?: Num
+	pair_settle_blocks?: Num
 }
 
 /**
@@ -182,6 +185,7 @@ export const termsKey = (t: LaunchpadTerms) =>
 		t.creatorMaxBps,
 		t.listingDeadlineBlocks,
 		t.stuckTimeoutBlocks,
+		t.pairSettleBlocks,
 	].join('|')
 
 /** `supply * bps / 10 000`, rounded down like the contract's `bps_of`. */
@@ -213,15 +217,20 @@ export function frozenTermsMismatch(reviewed: LaunchpadTerms, launch: FrozenLaun
 	if (BigInt(launch.launch_fee) !== reviewed.launchFeeVara) out.push('launch fee')
 	if (BigInt(launch.pool_vara) !== poolVaraFor(reviewed)) out.push('raise target')
 	if (launch.addrs && String(launch.addrs.treasury).toLowerCase() !== reviewed.treasury) out.push('treasury')
-	if (launch.snipe_until !== undefined && launch.created_at !== undefined && Number(launch.snipe_until) - Number(launch.created_at) !== reviewed.snipeWindowBlocks)
+	// The frozen length: `snipe_until` is the window's end as of now, later by any pause (G3 N-4).
+	if (launch.snipe_window_blocks !== undefined) {
+		if (Number(launch.snipe_window_blocks) !== reviewed.snipeWindowBlocks) out.push('anti-snipe window')
+	} else if (launch.snipe_until !== undefined && launch.created_at !== undefined && Number(launch.snipe_until) - Number(launch.created_at) !== reviewed.snipeWindowBlocks)
 		out.push('anti-snipe window')
 	if (launch.snipe_max_tokens !== undefined && BigInt(launch.snipe_max_tokens) !== bpsOf(reviewed.curveSupply, reviewed.snipeMaxBuyBps))
-		out.push('anti-snipe cap per buy')
+		out.push('anti-snipe cap per wallet')
 	if (launch.creator_max_tokens !== undefined && BigInt(launch.creator_max_tokens) !== bpsOf(reviewed.curveSupply, reviewed.creatorMaxBps))
 		out.push('creator cap')
 	if (launch.listing_deadline_blocks !== undefined && Number(launch.listing_deadline_blocks) !== reviewed.listingDeadlineBlocks)
 		out.push('listing deadline')
 	if (launch.stuck_timeout_blocks !== undefined && Number(launch.stuck_timeout_blocks) !== reviewed.stuckTimeoutBlocks)
 		out.push('stuck timeout')
+	if (launch.pair_settle_blocks !== undefined && Number(launch.pair_settle_blocks) !== reviewed.pairSettleBlocks)
+		out.push('pair settle wait')
 	return out
 }

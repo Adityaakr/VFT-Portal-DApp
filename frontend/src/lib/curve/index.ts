@@ -79,9 +79,16 @@ const BEFORE_DEPOSIT_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'A
 export const poolNotDeposited = (launch: Launch) =>
 	BEFORE_DEPOSIT_STEPS.includes(String(launch.step)) && !launch.liquidity_added && launch.pre_add_balances === null
 
-/** Mirrors `Launch::listing_deadline_passed` (OD-3): `listing_deadline_blocks` after the launch became `Ready`. */
-export const listingDeadlinePassed = (launch: Launch, headBlock: number) =>
-	headBlock >= Number(launch.ready_at) + Number(launch.listing_deadline_blocks)
+/**
+ * Mirrors `Launch::listing_deadline` (OD-3): `listing_deadline_blocks` after the launch became
+ * `Ready`, plus the blocks a graduation call that could not finish its step held the launch while
+ * another `Graduate` was refused (`listing_extension`, G3 N-5).
+ */
+export const listingDeadline = (launch: Launch) =>
+	Number(launch.ready_at) + Number(launch.listing_deadline_blocks) + Number(launch.listing_extension ?? 0)
+
+/** Mirrors `Launch::listing_deadline_passed`. */
+export const listingDeadlinePassed = (launch: Launch, headBlock: number) => headBlock >= listingDeadline(launch)
 
 /**
  * Graduation is permissionless: anyone may send `graduate` while a step is waiting to run. Past

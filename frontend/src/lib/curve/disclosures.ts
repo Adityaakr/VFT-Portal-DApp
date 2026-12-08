@@ -45,10 +45,13 @@ export const WVARA_RISK =
  * The listing deadline is the launch's frozen `listing_deadline_blocks` from `ready_at` (OD-3); what
  * an unwind leaves to redeem is the escrow: the raise less the trade fees already paid out and the
  * pair creation fee if this launch created its pair (service.rs `step_find_pair`), not the whole
- * raise (G3-FE-07, RCF-09). A delay kept up to the deadline therefore ends in an unwind (G3 N-5).
+ * raise (G3-FE-07, RCF-09). Blocks in which a graduation call that could not finish held the
+ * launch while another `Graduate` was refused move the deadline (`listing_extension`, G3 N-5), so
+ * holding the launch itself only delays it; keeping the RivrDEX pool busy until the deadline
+ * still ends in an unwind (RCA-01).
  */
 export const GRADUATION_DELAY_RISK =
-	'Anyone can hold up a graduation by keeping it, or the RivrDEX pool it deposits into, busy, and paying gas for every block they do so. That delays this launch only: it does not fail the graduation and other launches go on. If they stop, graduation continues. If they keep it up until the launch’s listing deadline (7 days after it sold out with the default settings; the launch screen and the token page show each launch’s own) and the pool has not reached RivrDEX by then, the launch can no longer list: from then on anyone can unwind it, and holders redeem pro-rata, without a fee, the VARA the launch still holds: what the curve raised, less the trade fees already paid and, if the launch had created its RivrDEX pair, RivrDEX’s pair creation fee.'
+	'Anyone can hold up a graduation by keeping it, or the RivrDEX pool it deposits into, busy, and paying gas for every block they do so. That delays this launch only: it does not fail the graduation and other launches go on. If they stop, graduation continues. Blocks in which they hold the launch itself while a graduation call is refused move its listing deadline later by as much. If they keep the RivrDEX pool busy until the launch’s listing deadline (7 days after it sold out with the default settings, later by any such blocks; the launch screen and the token page show each launch’s own) and the pool has not reached RivrDEX by then, the launch can no longer list: from then on anyone can unwind it, and holders redeem pro-rata, without a fee, the VARA the launch still holds: what the curve raised, less the trade fees already paid and, if the launch had created its RivrDEX pair, RivrDEX’s pair creation fee.'
 
 /**
  * A RivrDEX pair that keeps a deposit (audit H-02; owners' decision 17): the launch becomes `Stuck`,
@@ -56,7 +59,7 @@ export const GRADUATION_DELAY_RISK =
  * RivrDEX returned it by then; otherwise it is written off and the exit opens with the escrow left.
  */
 export const STUCK_POOL_RISK =
-	'If a RivrDEX pool takes a launch’s VARA without issuing LP tokens, the launch is marked stuck. Tokenator’s keeper does not unwind a stuck launch: the team asks RivrDEX to return the VARA first. Once its stuck timeout has passed (7 days with the default settings), anyone can unwind it, and holders then redeem pro-rata, without a fee, only the VARA the contract still holds: with the default terms about a sixth of the raise. The contract records the VARA the pool kept; if RivrDEX returns it later, anyone can book it back to that launch, and every holder, including those who already redeemed, can claim a pro-rata share of it.'
+	'If a RivrDEX pool takes a launch’s VARA without issuing LP tokens, the launch is marked stuck. Tokenator’s keeper does not unwind a stuck launch: the team asks RivrDEX to return the VARA first. Once its stuck timeout has passed (7 days with the default settings), anyone can unwind it, and holders then redeem pro-rata, without a fee, only the VARA the contract still holds: with the default terms about a sixth of the raise. The contract records the VARA the pool kept; if RivrDEX returns it later, anyone can book it back to that launch, and every holder, including those who already redeemed, can claim a pro-rata share of it. A launch is booked at most what left its own RivrDEX pool after the pool kept it, so another launch’s VARA is not booked to it; but if RivrDEX’s admin sends one stuck launch’s VARA elsewhere and returns another’s, the contract cannot tell them apart, and whichever is booked first may take the other’s.'
 
 /**
  * No way out for VARA except the launch flows (audit P2A-06, P2C-17; owners' decision 18): the
@@ -102,7 +105,7 @@ const varaAmount = (planck: bigint) => {
 /** The launch fee (audit M-05): what it is, where it goes, and that a voucher never pays it. */
 export const launchFeeText = (fee: bigint) =>
 	fee > BigInt(0)
-		? `${varaAmount(fee)} VARA, paid from your wallet with the launch (even when gas is sponsored) to the protocol treasury, on top of any first buy`
+		? `${varaAmount(fee)} VARA, paid from your wallet with the launch (even when gas is sponsored), on top of any first buy: up to 1 VARA refills the contract’s operating reserve and the rest goes to the protocol treasury`
 		: 'none'
 
 /** The gas-sponsorship row on the launch screen: a voucher pays gas only (M-05). */
@@ -148,7 +151,7 @@ const blocksAsTime = (blocks: number) => {
  * contract counts it (`Launch::unwind_allowed`).
  */
 export const graduationTermsText = (t: { graduationTimeoutBlocks: number; listingDeadlineBlocks: number; stuckTimeoutBlocks: number }) =>
-	`if a graduation step fails before the pool reaches RivrDEX, anyone can unwind ${t.graduationTimeoutBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.graduationTimeoutBlocks)}) after the first failure · if the pool has not reached RivrDEX ${t.listingDeadlineBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.listingDeadlineBlocks)}) after the curve sold out, it is no longer listed and anyone can unwind · if the RivrDEX pair keeps the pool, anyone can unwind ${t.stuckTimeoutBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.stuckTimeoutBlocks)}) after that, or at once if the pool has been booked back in full`
+	`if a graduation step fails before the pool reaches RivrDEX, anyone can unwind ${t.graduationTimeoutBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.graduationTimeoutBlocks)}) after the first failure · if the pool has not reached RivrDEX ${t.listingDeadlineBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.listingDeadlineBlocks)}) after the curve sold out, later by any blocks a graduation call that could not finish held the launch, it is no longer listed and anyone can unwind · if the RivrDEX pair keeps the pool, anyone can unwind ${t.stuckTimeoutBlocks.toLocaleString('en-US')} blocks (about ${blocksAsTime(t.stuckTimeoutBlocks)}) after that, or at once if the pool has been booked back in full`
 
 /**
  * `Reclaim` at the button that sends it (G3-FE-03, RCF-01): what it does and that it changes

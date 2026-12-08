@@ -8,7 +8,7 @@ import { useAlert } from '@gear-js/react-hooks'
 import { Sprite } from '@/components/ui/sprite'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { CURVE, LAUNCHPAD } from '@/lib/consts'
-import { big, formatTokens, formatVara, isTransferLocked, progressBps, rivrdexPoolUrl } from '@/lib/curve'
+import { big, formatTokens, formatVara, isTransferLocked, listingDeadline, progressBps, rivrdexPoolUrl } from '@/lib/curve'
 import {
 	age,
 	compact,
@@ -420,7 +420,11 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 			'Listing deadline',
 			`${Number(launch.listing_deadline_blocks).toLocaleString('en-US')} blocks after the curve sells out${
 				Number(launch.ready_at) > 0 && launch.state !== 'Trading'
-					? ` (block ${(Number(launch.ready_at) + Number(launch.listing_deadline_blocks)).toLocaleString('en-US')})`
+					? ` (block ${listingDeadline(launch).toLocaleString('en-US')}${
+							Number(launch.listing_extension ?? 0) > 0
+								? `, moved ${Number(launch.listing_extension).toLocaleString('en-US')} blocks by graduation calls that could not finish`
+								: ''
+						})`
 					: ''
 			}`,
 		],
