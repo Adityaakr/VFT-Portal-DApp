@@ -52,7 +52,8 @@ test('RCE-01 inverted: a 64 kB request with ONE long alias is refused before the
     const perRow = `{transfers(limit:${ROWS}){${Array.from({ length: 16 }, (_, i) => `${String(i).padStart(32, 'c')}:id`).join(' ')}}}`
     const refusedRows = await (await post(stack.upstreamUrl, { query: perRow })).json()
     console.log(`RECHECK RCE-01 16 aliases of 32 bytes on ${ROWS} rows, straight to the server: ${JSON.stringify(refusedRows).slice(0, 160)}`)
-    assert.match(refusedRows.errors[0].message, /aliased fields repeat 128000 values; the limit is 1000/)
+    // G6 (G5-E-01): 8 000 rows are now refused for the row count before the aliases are priced
+    assert.match(refusedRows.errors[0].message, /aliased fields repeat 128000 values; the limit is 1000|transfers asks for 8000 rows; the limit is 1000/)
     assert.equal(transferSql(stack), 1, 'only the one-row request ran')
 
     // 4. The old PoC (27 000 short aliases) stays refused.

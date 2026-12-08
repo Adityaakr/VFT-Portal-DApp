@@ -34,10 +34,17 @@ function ipv6Groups(ip: string): number[] | undefined {
  * The rate-limit bucket of a client address. An IPv4 client is its full address. An IPv6 client is
  * its /64, because one subscriber usually controls a whole /64 and could otherwise rotate through
  * 2^64 addresses. IPv4-mapped IPv6 (::ffff:a.b.c.d, as Node reports IPv4 peers on a dual-stack
- * socket) counts as the IPv4 address.
+ * socket) counts as the IPv4 address. A port is dropped (`a.b.c.d:port`, `[v6]:port`): some load
+ * balancers write one into X-Forwarded-For, and every such entry was `unknown`, one bucket for
+ * all of those clients (G5 review 2026-12-08, G5-E-07).
  */
 export function clientKey(ip: string | undefined): string {
-  const raw = (ip ?? '').trim().split('%')[0].toLowerCase();
+  let raw = (ip ?? '').trim();
+  const bracketed = /^\[([^\]]+)\](?::\d{1,5})?$/.exec(raw);
+  if (bracketed) raw = bracketed[1];
+  else if (/^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$/.test(raw))
+    raw = raw.slice(0, raw.lastIndexOf(':'));
+  raw = raw.split('%')[0].toLowerCase();
   if (isIP(raw) === 4) return raw;
   if (isIP(raw) !== 6) return 'unknown';
   const g = ipv6Groups(raw);
@@ -59,4 +66,16 @@ export function clientKey(ip: string | undefined): string {
 export function networkKey(key: string): string | undefined {
   if (!key.endsWith('::/64')) return undefined;
   return `${key.split(':').slice(0, 3).join(':')}::/48`;
+}
+
+/**
+ * The network whose clients share a few reading slots (`MAX_READING_UPLOADS_PER_NETWORK`): an
+ * IPv6 bucket's /48, an IPv4 address's /24 (G5-E-06: 8 IPv4 addresses with 2 held bodies each
+ * took all 16 slots). Undefined for `unknown`.
+ */
+export function readingNetworkKey(key: string): string | undefined {
+  const v6 = networkKey(key);
+  if (v6) return v6;
+  if (isIP(key) !== 4) return undefined;
+  return `${key.split('.').slice(0, 3).join('.')}.0/24`;
 }

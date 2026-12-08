@@ -846,6 +846,30 @@ describe('reading and processing phases (re-check 2026-12-04, RCE-09)', () => {
     expect(limits.gate.inFlight).toBe(0);
   });
 
+  it('the IPv4 addresses of one /24 share its reading slots, as the /64s of a /48 do (G5-E-06)', () => {
+    const { limits } = setup({ slots: 8, perClientSlots: 2 });
+    limits.readingGate = new ConcurrencyGate(16);
+    const reading = new UploadGateInterceptor(limits);
+    const refused: string[] = [];
+    for (let a = 0; a < 8; a++)
+      for (let i = 0; i < 2; i++) {
+        try {
+          reading
+            .intercept(ctxOf(bodyReq(`198.51.100.${80 + a}`, 1000)), {
+              handle: () => NEVER,
+            })
+            .subscribe();
+        } catch (e) {
+          refused.push(
+            ((e as HttpException).getResponse() as { code: string }).code,
+          );
+        }
+      }
+    expect(limits.readingGate.inFlight).toBe(4);
+    expect(refused).toHaveLength(12);
+    expect(new Set(refused)).toEqual(new Set(['PARALLEL_LIMIT']));
+  });
+
   it('eight slow bodies from four clients leave the upload slots to an honest upload', async () => {
     const { limits } = setup({ slots: 8, perClientSlots: 2 });
     limits.readingGate = new ConcurrencyGate(16);
@@ -854,7 +878,8 @@ describe('reading and processing phases (re-check 2026-12-04, RCE-09)', () => {
     for (let b = 0; b < 4; b++)
       for (let i = 0; i < 2; i++)
         reading
-          .intercept(ctxOf(bodyReq(`192.0.2.${10 + b}`, 1000)), {
+          // four clients of four networks (one /24 gets MAX_READING_UPLOADS_PER_NETWORK, G5-E-06)
+          .intercept(ctxOf(bodyReq(`192.0.${2 + b}.10`, 1000)), {
             handle: () => NEVER,
           })
           .subscribe({ error: () => undefined });

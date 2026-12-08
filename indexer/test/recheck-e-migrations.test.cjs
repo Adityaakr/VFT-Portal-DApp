@@ -175,7 +175,7 @@ test('G3E-01: migration 1796500000000 refuses a database whose factory row names
   // the row was first indexed with X and now names Y, but there are no Classic coins: nothing to mis-tag
   assert.ok((await run([{ id: X, address: Y }], 0)).some((s) => /ADD "factory_program"/.test(s)))
   // X then Y with Classic coins: refused before any statement changes the database
-  await assert.rejects(run([{ id: X, address: Y }], 3), /G3E-01.*Re-index into an empty database/s)
+  await assert.rejects(run([{ id: X, address: Y }], 3), /G3E-01.*re-index into an empty database/s)
   const seen = []
   const db = { query: async (sql) => { seen.push(sql); return /FROM "factory"/.test(sql) ? [{ id: X, address: Y }] : [{ n: 3 }] } }
   await assert.rejects(new M().up(db))

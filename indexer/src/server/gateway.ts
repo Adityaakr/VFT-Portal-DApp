@@ -32,6 +32,8 @@ const contentType: {
  * process with its own database pool, so slow public queries cannot hold the frontend's
  * connections (RCE-02); and the trusted lane has a rate of its own, per end user when the
  * trusted caller names one, so that requests made on behalf of visitors stay bounded (RCF-07).
+ * G5 review of 2026-12-08: every public client also has a budget of the server's time per
+ * minute, per address and per IPv6 /48 (G5-E-02).
  *
  * Plain node:http, no dependency. The upstream must listen on an address that is not public.
  */
@@ -59,6 +61,17 @@ export interface GatewayOptions {
    */
   responseBytesPerMinute: number;
   networkResponseBytesPerMinute: number;
+  /**
+   * Milliseconds of the public lane's server time per minute (and burst) per client address, and
+   * per network (IPv6 /48): from forwarding a request to the end of its answer, charged when it
+   * ends. A client past its budget is refused until it refills (G5 review 2026-12-08, G5-E-02):
+   * the 1 s statement timeout bounds one query, not a slot, and 4 addresses with 4 slow queries
+   * each in flight held the whole public lane.
+   */
+  serverMsPerMinute: number;
+  serverMsBurst: number;
+  networkServerMsPerMinute: number;
+  networkServerMsBurst: number;
   /** Request body cap (bytes). */
   maxRequestBytes: number;
   /** Response body cap (bytes); a larger answer is cut off upstream and replaced by an error. */
@@ -116,6 +129,13 @@ export const GATEWAY_DEFAULTS: Omit<GatewayOptions, "upstreamPort"> = {
   // are a small fraction of the priced size. One address can still take a 4 MiB answer at once.
   responseBytesPerMinute: 32 * 1024 * 1024,
   networkResponseBytesPerMinute: 128 * 1024 * 1024,
+  // A tab of the curve board polls about 30 queries a minute of tens of milliseconds each: about
+  // 2 s of server time. 12 s a minute is a fifth of one slot; holding the 16 slots of the public
+  // lane takes about 80 addresses, or 20 IPv6 /48s.
+  serverMsPerMinute: 12_000,
+  serverMsBurst: 6_000,
+  networkServerMsPerMinute: 48_000,
+  networkServerMsBurst: 24_000,
   maxRequestBytes: 64 * 1024,
   maxResponseBytes: 8 * 1024 * 1024,
   // A browser tab of the curve pages polls about 30 requests a minute; many users can share
@@ -382,6 +402,10 @@ export function createGateway(options: GatewayOptions): http.Server {
   const trustedLimiter = new RateLimiter(o.trustedRequestsPerMinute, o.trustedBurst);
   const bytes = new RateLimiter(o.responseBytesPerMinute, o.responseBytesPerMinute);
   const networkBytes = new RateLimiter(o.networkResponseBytesPerMinute, o.networkResponseBytesPerMinute);
+  const serverTime = new RateLimiter(o.serverMsPerMinute, o.serverMsBurst);
+  const networkServerTime = new RateLimiter(o.networkServerMsPerMinute, o.networkServerMsBurst);
+  /** 0 when the client has server time left (G5-E-02), else the milliseconds until it has. */
+  const serverTimeWait = (key: string) => serverTime.wait(key) || networkServerTime.wait(networkOf(key));
   const trusted = o.trustedClientToken ? digest(o.trustedClientToken) : undefined;
   const isTrusted = (header: string | string[] | undefined) =>
     trusted !== undefined && typeof header === "string" && timingSafeEqual(digest(header), trusted);
@@ -441,6 +465,12 @@ export function createGateway(options: GatewayOptions): http.Server {
     if (spent > 0) {
       drop();
       return refuse(res, 429, "RESPONSE_BUDGET", "Too many response bytes this minute, retry shortly", spent);
+    }
+    // A client whose server time is spent waits for it to refill (G5-E-02).
+    const slow = privileged || wait > 0 ? 0 : serverTimeWait(key);
+    if (slow > 0) {
+      drop();
+      return refuse(res, 429, "SERVER_TIME_BUDGET", "Too many slow queries this minute, retry shortly", slow);
     }
     if (wait > 0) {
       const now = Date.now();
@@ -603,8 +633,14 @@ export function createGateway(options: GatewayOptions): http.Server {
       if (!privileged && active.get(key) >= o.maxConcurrentPerClient) {
         return refuse(res, 429, "PARALLEL_LIMIT", "Too many parallel requests", 1000);
       }
+      // Checked again here: its other requests may have spent it while this body was read.
+      const slow = privileged ? 0 : serverTimeWait(key);
+      if (slow > 0) {
+        return refuse(res, 429, "SERVER_TIME_BUDGET", "Too many slow queries this minute, retry shortly", slow);
+      }
     }
     active.add(slot);
+    const started = Date.now();
     // Response bytes are charged to the client as they arrive from the server, cut or not (RCE-01).
     const charge = (n: number) => {
       if (privileged) return;
@@ -617,6 +653,12 @@ export function createGateway(options: GatewayOptions): http.Server {
       released = true;
       clearTimeout(timer);
       active.remove(slot);
+      // The slot's time is charged to the client however the request ended (G5-E-02).
+      if (!privileged) {
+        const ms = Date.now() - started;
+        serverTime.spend(key, ms);
+        networkServerTime.spend(networkOf(key), ms);
+      }
     };
 
     const headers: http.OutgoingHttpHeaders = {};
