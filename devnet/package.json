@@ -6,6 +6,7 @@
     "deploy:local": "tsx src/deploy.ts",
     "smoke": "tsx src/smoke.ts",
     "gasless": "tsx src/gasless.ts",
+    "g5:contest": "tsx src/g5-live-contest.ts",
     "fetch:mainnet-wasm": "tsx src/fetch-mainnet-wasm.ts",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test src/*.test.ts"
