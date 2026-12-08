@@ -1,4 +1,4 @@
-// G3 review of 2026-12-08, RCE-01 residual, ported from .g3lab/agents/e/new/g3-rce01-graphql.test.mjs
+// G3 review of 2026-12-08, RCE-01 and RCE-02 residuals on the real stack. RCE-01 ported from .g3lab/agents/e/new/g3-rce01-graphql.test.mjs
 // and inverted: the real serve:prod stack (gateway -> squid-graphql-server -> check.ts) with
 // Postgres replaced by test/recheck/fake-pg.cjs (every table "has" FAKE_PG_ROWS rows; raw is about
 // 16 KiB, the indexer's own cap). Ports 4490-4495.
@@ -62,5 +62,27 @@ test('G3 RCE-01 residual inverted: three addresses inside their limits get their
     assert.ok(delivered < 3 * (8 + 4 * 1.5 + 2) * 2 ** 20, `${delivered} bytes`)
     assert.ok((statuses['429 RESPONSE_BUDGET'] ?? 0) > 0)
     assert.equal(honest.status, 200)
+  } finally { await stack.stop() }
+})
+
+test('G3 RCE-02 inverted: serve:prod starts one server per lane, each with its own pool and statement timeout', async () => {
+  const TOKEN = 'g4-trusted-client-token-0123456789abcdef'
+  // Every SELECT takes 1.5 s; the public lane's 4 slots are held by slow public queries.
+  const stack = await startStack(4495, { FAKE_PG_ROWS: '1', FAKE_PG_DELAY_MS: '1500', GQL_TRUST_PROXY_HOPS: '1', GQL_TRUSTED_CLIENT_TOKEN: TOKEN, GQL_MAX_CONCURRENT: '4', GQL_MAX_CONCURRENT_PER_CLIENT: '4' })
+  try {
+    const pools = stack.sql().filter((l) => l.pool).map((l) => l.pool)
+    console.log(`G4 RCE-02 pools the two servers opened: ${JSON.stringify(pools)}`)
+    assert.deepEqual(pools.map((p) => `${p.max}/${p.statement_timeout}`).sort(), ['3/5000', '5/1000'])
+    assert.match(stack.output(), /public lane: 5 DB connections, statements <= 1000 ms.*trusted lane: 127\.0\.0\.1:4497, 3 DB connections, statements <= 5000 ms/)
+    const slow = (i, headers) => postCount(stack.url, JSON.stringify({ query: `{transfers(limit:1,offset:${i}){id}}` }), headers)
+    const held = Array.from({ length: 4 }, (_, i) => slow(i, { 'x-forwarded-for': '10.3.0.1' }))
+    await new Promise((r) => setTimeout(r, 300))
+    const busy = await slow(10, { 'x-forwarded-for': '10.4.0.1' })
+    const trusted = await slow(11, { 'x-forwarded-for': '10.5.0.1', 'x-api-key': TOKEN })
+    console.log(`G4 RCE-02 public lane full: an honest client gets ${busy.status}; the trusted key gets ${trusted.status} in ${trusted.ms} ms (G3: median 4.75 s, worst 8.5 s)`)
+    assert.equal(busy.status, 503)
+    assert.equal(trusted.status, 200)
+    assert.ok(trusted.ms < 3000, `${trusted.ms} ms`)
+    await Promise.all(held)
   } finally { await stack.stop() }
 })
