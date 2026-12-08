@@ -36,6 +36,7 @@ function mainDefaults(now: () => number) {
 		verifications: new SlidingCap(1000, cfg.signatureChecksPerSecond, now),
 		firstVerifications: new SlidingCap(1000, cfg.signatureChecksPerSecond * 5, now),
 		forged: new SlidingCap(60_000, 1, now),
+		unfunded: new SlidingCap(60_000, 1, now),
 	}
 }
 

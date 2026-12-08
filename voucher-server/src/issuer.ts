@@ -296,10 +296,13 @@ export function nonceManagedSend<Tx>(
 	 * How long a transaction may go without a status before its fate counts as unknown (held until
 	 * its era ends, then freed). polkadot-js drops `author_*` subscriptions on a reconnect, so
 	 * `included` may never settle; without this the nonce stayed held for good and every later
-	 * issuer transaction queued behind the gap until a restart (G3-D-05). Default: two eras of
-	 * 3-second blocks, after which the transaction can no longer be included.
+	 * issuer transaction queued behind the gap until a restart (G3-D-05). Default: one era of
+	 * 3-second blocks, the issues' own mortality. Marking the fate unknown frees nothing by itself:
+	 * the nonce is still held until its era has ended on the finalized chain. A longer wait (it was
+	 * two eras) let issues signed after the loss expire behind the gap, each one an error, a 24 h
+	 * wallet hold and a spent budget slot (G5-D-01).
 	 */
-	silentAfterMs = 2 * 64 * 3_000
+	silentAfterMs = 64 * 3_000
 ): (tx: Tx) => Promise<Submitted> {
 	const fate = async (nonce: number, tx: Tx, e: unknown) => {
 		const message = e instanceof Rejected ? e.message : describeError(e)

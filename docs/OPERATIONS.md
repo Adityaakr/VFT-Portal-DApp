@@ -81,7 +81,9 @@ deployment.
    (`Tokenator: I hold this key and approve it as a signatory of FINAL_ADMIN <multisig hex>`) with
    polkadot.js apps (Developer > Sign and verify), the extension or `subkey sign`. The script
    stops unless each signature verifies against its signatory: a mistyped key nobody holds would
-   otherwise turn the 2-of-3 into a 2-of-2.
+   otherwise turn the 2-of-3 into a 2-of-2. Only sr25519, ed25519 or Substrate ecdsa signatures
+   count; an Ethereum-style (keccak) signature is refused, since it checks only 20 bytes of the
+   account (G5-D-10).
 2. It also needs `TREASURY`, `RAISE_TARGET_VARA` and `LAUNCH_FEE_VARA`. The launch fee has no
    default: it is a business choice (M-05), capped at 100 VARA by the contract. Its first part, up
    to the existential deposit (1 VARA), refills the operating reserve that pays for each token's
