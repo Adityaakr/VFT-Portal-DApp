@@ -213,17 +213,19 @@ in `GET /health`. Ship its logs to an alerting channel and page on every `ALERT`
 | Keeper balance low or `canSend: false` | `/health.keeper` | Top up the keeper. |
 | A launch is `Stuck` (the RivrDEX pair kept the pool without issuing LP) | keeper `ALERT … Ask RivrDEX to return it`; the token page's banner | Follow "Stuck launches" below. Do not unwind it. |
 | A pair error at `AddLiquidity` (the pair is busy with someone else's operation, RCA-01) | keeper `ALERT` on the first error of a launch and hourly while it lasts (keeper change of the re-check fix plan, stream S4) | The launch retries; nothing is lost. Check whether a third party keeps the pair busy; if it lasts, tell RivrDEX (`docs/rivrdex-asks.md`, message 2) and note the listing deadline (OD-3). |
+| A launch held for the day (`ALERT the keeper's budget for … today is spent`, `/health` "held for the day") | keeper `ALERT`, `/health.keeper.problems` | Follow "A launch held or obstructed by a third party" below. |
+| A launch over its budget while the pair refuses its deposit (`ALERT … Not holding it`) | keeper `ALERT` hourly, `/health.keeper.problems` | Same runbook. The keeper keeps sending; nothing to stop. |
+| `ALERT PAGE: … reached its listing deadline while its graduation was being obstructed` | keeper `ALERT`, `/health.keeper.problems` "unwind withheld" | Same runbook, step 4: someone may be forcing an unwind. Act within the day. |
 
 **Stuck launches (RCF-01, RCA-04; owners' decision OD-4 (b)).** A `Stuck` launch is one whose
 RivrDEX pair took the pool VARA (about five sixths of the raise with the default terms) and
 issued no LP. Holders cannot trade; the pool comes back only if RivrDEX's admin returns it.
 
 1. **Do not unwind.** An unwind writes the pool off for the time being: holders then redeem only
-   what the launch still holds, about a sixth of the raise. The keeper must not unwind a `Stuck`
-   launch on its own (OD-4 (b); the keeper change is in stream S4 of the re-check fix plan; until
-   it lands, run the keeper with Stuck unwinds disabled or watch it). The contract allows an
-   unwind only after `stuck_timeout_blocks` (7 days by default, a timelocked setting; contract
-   change in stream S2).
+   what the launch still holds, about a sixth of the raise. The keeper never unwinds a `Stuck`
+   launch (OD-4 (b), RCA-04); there is no setting for it. The contract allows anyone to unwind it
+   only after `stuck_timeout_blocks` (7 days by default, frozen per launch at its creation), or
+   at once when `Reclaim` has booked the whole pool back.
 2. **Same day:** write to RivrDEX with the pair id, the launch's token id, the amount kept
    (`pool_vara`) and the block of the failed deposit, and ask them to return it to the
    launchpad. Use message 2 of `docs/rivrdex-asks.md` for the background.
@@ -234,6 +236,42 @@ issued no LP. Holders cannot trade; the pool comes back only if RivrDEX's admin 
    from then on). If the pool comes back after the unwind, `Reclaim(token)` books it to the
    launch and every holder, including those who already redeemed, claims a pro-rata share
    (`ClaimReclaimed`).
+
+**A launch held or obstructed by a third party (RCD-04, RCA-01, G3 N-1).** The keeper drives a
+graduation one step per message. Someone can get in its way in two ways: by holding the launch
+with their own message every block (the keeper's `Graduate` panics `GraduationInProgress`), or by
+keeping the RivrDEX pair busy with a dust operation so the pair refuses the deposit
+(`GraduationRetry` at `AddLiquidity`). Neither loses VARA; both delay the listing, and a delay that
+lasts until the listing deadline (`listing_deadline_blocks` after `Ready`, 7 days by default)
+ends in an unwind.
+
+What the keeper does on its own:
+- Its tip doubles per lost race up to 5 % of the launch's daily share (`KEEPER_TIP_SHARE_BPS`),
+  and starts again from the base tip each UTC day and whenever the launch moves. A pair refusal
+  does not raise the tip: ordering does not help against it.
+- A launch that spent its daily share (`KEEPER_LAUNCH_BUDGET_VARA`) is held, but still gets one
+  `Graduate` at the base tip an hour, so the keeper comes back when the griefer stops.
+- A launch whose deposit the pair keeps refusing is never held: past its share it gets a
+  `Graduate` at the base tip every `KEEPER_VETO_PACE_BLOCKS` blocks from the global budget (once
+  an hour when only a quarter of the global budget is left).
+- At the listing deadline, if the launch was obstructed in the last 24 h, the keeper does not
+  unwind it: it logs `ALERT PAGE` hourly and unwinds only 24 h after the last obstruction. The
+  memory of obstructions is in process: a keeper restart forgets it.
+
+What to do:
+1. Read the launch (`LaunchInfo`): its state and step, `ready_at`, `listing_deadline_blocks`.
+   Find who sends the competing messages or the pair's dust operations (the explorer, by block).
+2. If it is the pair: tell RivrDEX with the pair id and blocks (`docs/rivrdex-asks.md`,
+   message 2). Each refused deposit costs the griefer about 4 VARA, and the keeper keeps trying.
+3. Anyone may call `Graduate`, so a teammate can add attempts from another account with enough
+   gas; a holder can too. Tell holders on the token page's channel what is going on.
+4. On `ALERT PAGE` at the deadline: the launch can no longer graduate (`Graduate` refuses
+   `ListingDeadlinePassed`), and anyone may unwind it; the keeper waits a day so the owners hear
+   of it first. Decide with the owners whether to let the keeper unwind it after the day, and
+   tell the holders. Do not try to stop the unwind: it is the holders' exit.
+5. Raise the budgets (`KEEPER_LAUNCH_BUDGET_VARA`, `KEEPER_DAILY_BUDGET_VARA`) only if the
+   keeper's balance can carry it; the per-launch share is what keeps one contested launch from
+   stopping the others.
 
 The indexer stores wVARA's pause, resume, exit and role events as `BridgeEvent` rows with an
 `ALERT` log line when `WVARA_PROGRAM` is set.

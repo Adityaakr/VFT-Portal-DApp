@@ -244,7 +244,7 @@ test('RCD-06 (H-04 keeper side): after a wVARA pause, a launch failed during it 
 	assert.deepEqual(await k2.tick(1000), [{ token: u, action: 'unwind' }])
 })
 
-test('RCA-01 keeper part: a Retry at the pair is retried next block with a rising tip and an ALERT, hourly while it lasts', async () => {
+test('RCA-01 keeper part: a Retry at the pair is retried next block at the base tip with an ALERT, hourly while it lasts (G3 N-1)', async () => {
 	const lp = new MockLaunchpad()
 	const t = lp.add(1, { state: 'Graduating', step: 'AddLiquidity' })
 	// The re-check's launchpad (S2) answers a Retry with Ok naming the step it ran (plus a
@@ -257,7 +257,9 @@ test('RCA-01 keeper part: a Retry at the pair is retried next block with a risin
 		await keeper.idle()
 	}
 	const tips = lp.calls.map((c) => c.options!.tip!)
-	assert.deepEqual(tips.slice(0, 4), [10n, 20n, 40n, 80n])
+	// Was [10, 20, 40, 80]: a rising tip buys nothing against a pair veto and only spent the
+	// launch's share faster (G3 N-1).
+	assert.deepEqual(tips.slice(0, 4), [10n, 10n, 10n, 10n])
 	assert.equal(alerts().length, 1)
 	assert.match(alerts()[0], /pair refused or timed out the AddLiquidity step .*no progress \(GraduationRetry\).*RCA-01/)
 	now += 3_600_000

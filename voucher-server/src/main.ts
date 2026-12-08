@@ -220,6 +220,8 @@ async function main() {
 				tipPlanck: cfg.keeperTipPlanck,
 				maxTipPlanck: cfg.keeperMaxTipPlanck,
 				tipCeilingBps: cfg.keeperTipCeilingBps,
+				tipShareBps: cfg.keeperTipShareBps,
+				vetoPaceBlocks: cfg.keeperVetoPaceBlocks,
 				fastRetries: cfg.keeperFastRetries,
 				hotPerTick: cfg.keeperHotPerTick,
 				stallBlocks: cfg.keeperStallBlocks,

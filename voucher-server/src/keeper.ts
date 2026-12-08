@@ -77,10 +77,22 @@ const LOCK_LOST = 'the lock expired and another call took over'
 const NOTHING_LANDED = 'nothing landed; run the step again'
 /**
  * Steps at which a `Retry` means RivrDEX's pair refused or timed us out (another caller's
- * operation held its lock, or it paused its LP token): a third party is delaying the listing, so
- * it is treated like contention, with a rising tip and an ALERT (re-check RCA-01, plan 4.4).
+ * operation held its lock, or it paused its LP token): a third party is delaying the listing.
+ * It is retried in the next block with an ALERT (re-check RCA-01, plan 4.4), but at the same tip:
+ * such a veto works whatever the order of the messages, so a higher tip buys nothing (G3 N-1).
  */
 const PAIR_STEPS = ['AddLiquidity', 'BurnLp']
+/**
+ * A pair refusal, or another message holding the launch, counts as recent for this long. A launch
+ * whose deposit the pair refused this recently is never held for the day, and the keeper pages a
+ * human instead of unwinding a launch obstructed this recently at its listing deadline (G3 N-1).
+ */
+export const OBSTRUCTION_MEMORY_MS = 86_400_000
+/**
+ * Blocks between two of the keeper's messages for a launch over its share of the day whose deposit
+ * the pair keeps refusing, once the global budget is down to its reserve (about an hour, G3 N-1).
+ */
+export const SLOW_PACE_BLOCKS = 1_200
 /**
  * Steps after the pair was pinned and before liquidity exists: the keeper approves our tokens
  * to the pair and deposits into it, so it first checks the pair's code (C-02, plan 4.5).
@@ -476,13 +488,31 @@ export type KeeperOptions = {
 	/** Tip on every keeper transaction, so a 1-planck tip cannot order a griefer ahead of it (H-01). */
 	tipPlanck: bigint
 	/**
-	 * The tip doubles with each consecutive failed or contested attempt on a launch, up to the
-	 * launch's ceiling: this, or `tipCeilingBps` of its pool VARA when that is more, and never more
-	 * than the launch's budget has left (RCD-04).
+	 * The tip doubles with each consecutive failed or contested attempt on a launch, on one UTC day
+	 * and at one state and step, up to the launch's ceiling: this, or `tipCeilingBps` of its pool
+	 * VARA when that is more, but never more than `tipShareBps` of the launch's daily share nor
+	 * than what that share has left (RCD-04, G3 N-1).
 	 */
 	maxTipPlanck: bigint
 	/** Basis points of a launch's pool VARA its tip may reach per message (OD-7: 10 = 0.1 %). */
 	tipCeilingBps?: number
+	/**
+	 * Basis points of a launch's daily share (`launchBudget.limit`) one message may tip at most;
+	 * default 500 (5 %: 10 VARA of a 200 VARA share). One message can then never spend the day's
+	 * share on its own (G3 N-1).
+	 */
+	tipShareBps?: number
+	/**
+	 * Blocks between the keeper's messages for a launch whose share of the day is spent while the
+	 * pair keeps refusing its deposit (default 10). Such a launch is never held for the day: it is
+	 * driven at the base tip, from the global budget (G3 N-1).
+	 */
+	vetoPaceBlocks?: number
+	/**
+	 * Basis points of the global daily budget those over-share messages leave for the launches still
+	 * within their share (default 2500); below it they go out once per `SLOW_PACE_BLOCKS` only.
+	 */
+	overShareReserveBps?: number
 	/** Blocks a launch may go without progress while the keeper sends for it before /health is red. */
 	stallBlocks?: number
 	/**
@@ -622,7 +652,11 @@ class ReplyError extends Error {
  * Against a griefer who makes the keeper's `Graduate` fail (H-01): a failure the keeper did not
  * cause (another message holds the launch, or someone else's message failed the step) is
  * retried in the next block without backing off, every transaction carries a tip that doubles
- * with each consecutive failure, and the first such failure is an ALERT.
+ * with each consecutive lost race or own failure (on one UTC day and at one state, and never
+ * above a small part of the launch's daily share), and the first such failure is an ALERT.
+ * A pair that refuses the deposit (RCA-01) does not raise the tip, never gets its launch held
+ * for the day, and makes the keeper page a human rather than unwind the launch at its listing
+ * deadline (G3 N-1).
  */
 export class Keeper {
 	/** When the last pass ended (ms since epoch); 0 before the first. */
@@ -635,8 +669,21 @@ export class Keeper {
 	private readonly inflight = new Map<HexString, Promise<void>>()
 	private readonly backoff: Backoff
 	private readonly alerted = new Map<string, number>()
-	/** Consecutive failed or contested attempts per launch, since its last success. */
-	private readonly streak = new Map<HexString, number>()
+	/**
+	 * Consecutive failed or contested attempts per launch since its last success, counted on one
+	 * UTC day (`day`) at one state and step (`key`, as in `progress`): a new day or any change of
+	 * state starts again from the base tip (G3 N-1).
+	 */
+	private readonly streak = new Map<HexString, { n: number; day: string; key: string }>()
+	/**
+	 * When the keeper last saw a launch's graduation obstructed: the pair refusing a pair step
+	 * (`pair`) or another message holding the launch (`contended`), with the block and counts.
+	 */
+	private readonly obstructed = new Map<HexString, { at: number; head: number; step: string; pair: number; contended: number }>()
+	/** Launches over their share whose deposit the pair refuses: the block their next message may go out in (G3 N-1). */
+	private readonly overSharePace = new Map<HexString, { next: number; day: string }>()
+	/** Launches at their listing deadline whose unwind the keeper withholds, and until when (ms, G3 N-1). */
+	private readonly unwindWithheld = new Map<HexString, number>()
 	/** Blocks in which the keeper's own failing `Graduate` may have stamped `failed_since`. */
 	private readonly ownFailure = new Map<HexString, { from: number; to: number }>()
 	/** The `failed_since` already examined per launch. */
@@ -647,8 +694,11 @@ export class Keeper {
 	 * only in rotation (RCD-02). Absent: read every pass.
 	 */
 	private readonly waitingUntil = new Map<HexString, number>()
-	private dueCursor = 0
 	private idleCursor = 0
+	/** Pass counter, and per due launch the pass it was last read in and last sent for (G3-D-04). */
+	private passSeq = 0
+	private readonly lastRead = new Map<HexString, number>()
+	private readonly lastSent = new Map<HexString, number>()
 	/** Each launch's pool VARA, last read: what its tip ceiling scales with (RCD-04). */
 	private readonly poolVara = new Map<HexString, bigint>()
 	/** Cost of the keeper's messages per launch that may have been paid since the last balance read. */
@@ -707,6 +757,9 @@ export class Keeper {
 			now: Date.now,
 			wvaraPaused: () => false,
 			tipCeilingBps: 10,
+			tipShareBps: 500,
+			vetoPaceBlocks: 10,
+			overShareReserveBps: 2_500,
 			stallBlocks: 100,
 			...opts,
 			launchBudget: opts.launchBudget ?? new KeyedDailyBudget(opts.budget.limit / 10n, {}, () => {}, opts.now ?? Date.now),
@@ -744,6 +797,10 @@ export class Keeper {
 
 	private setPlace(token: HexString, place: Place) {
 		this.place.set(token, place)
+		if (place !== 'hot') {
+			this.lastRead.delete(token)
+			this.lastSent.delete(token)
+		}
 	}
 
 	/** Something happened to `token` (an event): read it in the next pass, whatever it was. */
@@ -762,6 +819,7 @@ export class Keeper {
 		const t = token.toLowerCase() as HexString
 		this.wake(t)
 		if (this.inflight.has(t) || !PAIR_STEPS.includes(String(detail.step))) return
+		this.noteObstruction(t, 'pair', String(detail.step))
 		this.pairAlert(t, String(detail.step), `${String(detail.reason ?? 'no progress (GraduationRetry)')}, in a message the keeper did not send`)
 	}
 
@@ -848,8 +906,15 @@ export class Keeper {
 				else waiting.push(t)
 			} else if (p === 'fresh' && fresh.length < this.o.newPerTick) fresh.push(t)
 		}
-		const first = rotating(due, this.dueCursor, this.o.hotPerTick)
-		this.dueCursor = first.next
+		// Due launches are read least recently read first, and sent for least recently sent first:
+		// neither `hotPerTick` nor the in-flight limit can serve the same few every pass (RCD-02,
+		// G3-D-04: the cursor advanced by the whole due list, so the first eight took every slot).
+		const seq = (m: Map<HexString, number>, t: HexString) => m.get(t) ?? -1
+		due.sort((a, b) => seq(this.lastRead, a) - seq(this.lastRead, b))
+		const first = { taken: due.slice(0, this.o.hotPerTick) }
+		first.taken.sort((a, b) => seq(this.lastSent, a) - seq(this.lastSent, b))
+		this.passSeq++
+		for (const t of first.taken) this.lastRead.set(t, this.passSeq)
 		const rest = rotating(waiting, this.idleCursor, this.o.hotPerTick - first.taken.length)
 		this.idleCursor = rest.next
 		const hot = [...first.taken, ...rest.taken]
@@ -930,7 +995,53 @@ export class Keeper {
 		}
 		const key = `${info.state}/${info.step}/${info.busy ? 'busy' : ''}/${String(info.failed_since ?? '')}`
 		const p = this.progress.get(token)
-		if (!p || p.key !== key) this.progress.set(token, { key, since: this.lastHead, sends: 0 })
+		if (!p || p.key !== key) {
+			this.progress.set(token, { key, since: this.lastHead, sends: 0 })
+			// Any change of state starts the tip again from its base (G3 N-1).
+			this.streak.delete(token)
+		}
+	}
+
+	/** Consecutive contested or failed attempts on `token` today at its current state (G3 N-1). */
+	private streakOf(token: HexString): number {
+		const s = this.streak.get(token)
+		if (!s) return 0
+		if (s.day !== utcDay(this.o.now()) || s.key !== (this.progress.get(token)?.key ?? '')) {
+			this.streak.delete(token)
+			return 0
+		}
+		return s.n
+	}
+
+	private bumpStreak(token: HexString) {
+		this.streak.set(token, { n: this.streakOf(token) + 1, day: utcDay(this.o.now()), key: this.progress.get(token)?.key ?? '' })
+	}
+
+	/** The keeper saw `token`'s graduation obstructed: by the pair at `step`, or by another message. */
+	private noteObstruction(token: HexString, kind: 'pair' | 'contended', step: string) {
+		const o = this.obstructed.get(token) ?? { at: 0, head: 0, step, pair: 0, contended: 0 }
+		o.at = this.o.now()
+		o.head = this.lastHead
+		if (step) o.step = step
+		o[kind] += 1
+		this.obstructed.set(token, o)
+	}
+
+	/** The obstruction of `token` seen within `OBSTRUCTION_MEMORY_MS`, if any. */
+	private recentObstruction(token: HexString) {
+		const o = this.obstructed.get(token)
+		if (!o) return undefined
+		if (this.o.now() - o.at >= OBSTRUCTION_MEMORY_MS) {
+			this.obstructed.delete(token)
+			return undefined
+		}
+		return o
+	}
+
+	/** The pair refused `token`'s pair step recently and the launch is still at it: its deposit is being vetoed. */
+	private depositVetoed(token: HexString, step: string | undefined): boolean {
+		const o = this.recentObstruction(token)
+		return !!o && o.pair > 0 && step !== undefined && PAIR_STEPS.includes(step)
 	}
 
 	/**
@@ -1063,17 +1174,53 @@ export class Keeper {
 					this.waitingUntil.set(token, Infinity)
 					continue
 				}
-				// Held for the rest of the UTC day: its own budget is spent (RCD-04).
-				if (this.heldForBudget.get(token) === utcDay(this.o.now())) {
-					this.waitingUntil.set(token, nextUtcMidnight(this.o.now()))
-					continue
+				// Over its own budget for the day (RCD-04): a held Graduate goes out at the base tip once its
+				// pace allows (hourly), so the keeper comes back when a griefer stops; anything else waits
+				// for UTC midnight. A launch whose deposit the pair keeps refusing is not held at all: it
+				// goes on at its own pace (G3 N-1).
+				const today = utcDay(this.o.now())
+				const graduateStep = info.state === 'Ready' ? 'WrapVara' : info.step
+				let pace = this.overSharePace.get(token)
+				if (pace && pace.day !== today) {
+					this.overSharePace.delete(token)
+					pace = undefined
 				}
+				if (this.heldForBudget.get(token) === today) {
+					if (action === 'graduate' && this.depositVetoed(token, graduateStep)) this.heldForBudget.delete(token)
+					else if (action !== 'graduate' || !pace) {
+						this.waitingUntil.set(token, nextUtcMidnight(this.o.now()))
+						continue
+					}
+				}
+				if (pace && action === 'graduate' && this.lastHead < pace.next) continue
+				// At its listing deadline a launch whose graduation was obstructed within the last day
+				// (the pair refusing its deposit, or messages holding it) may be the target of a forced
+				// unwind: the keeper pages a human instead of unwinding it itself, and unwinds only a
+				// day after the last obstruction. Anyone may still send the Unwind (G3 N-1).
+				if (action === 'unwind' && pastListingDeadline(info, this.lastHead)) {
+					const ob = this.recentObstruction(token)
+					if (ob) {
+						const until = ob.at + OBSTRUCTION_MEMORY_MS
+						this.unwindWithheld.set(token, until)
+						this.waitingUntil.set(token, until)
+						this.alert(
+							`page-unwind:${token}`,
+							`PAGE: ${token} reached its listing deadline (block ${Number(info.ready_at) + Number(info.listing_deadline_blocks)}) while its graduation ` +
+								`was being obstructed (${ob.pair} pair refusals, ${ob.contended} contested messages; the last at block ${ob.head}). Someone may be ` +
+								`forcing an unwind (RCA-01, N-1). The keeper does not unwind it before ${new Date(until).toISOString()}; anyone else still may. ` +
+								'An operator must look now: see "A launch held or obstructed by a third party" in docs/OPERATIONS.md',
+							HOURLY
+						)
+						continue
+					}
+				}
+				this.unwindWithheld.delete(token)
 				if (action === 'graduate' && !(await this.pairAllowed(token, info))) {
 					this.waitingUntil.set(token, Infinity)
 					continue
 				}
 				// Every launch read is still classified; one that finds no free slot is sent for in a
-				// later pass (the driven set rotates, RCD-02).
+				// later pass, ahead of those sent for in this one (RCD-02, G3-D-04).
 				if (this.inflight.size >= this.o.maxInFlight) continue
 				if (pauseRetry) this.pauseRetries.set(pauseRetry, (this.pauseRetries.get(pauseRetry) ?? 0) + 1)
 				if (action === 'unwind') {
@@ -1085,6 +1232,7 @@ export class Keeper {
 					)
 				}
 				this.dispatch(token, action, action === 'graduate' ? (info.state === 'Ready' ? 'WrapVara' : info.step) : undefined)
+				this.lastSent.set(token, this.passSeq)
 				const p = this.progress.get(token)
 				// The deferred LP burn fails by design while RivrDEX keeps the LP token paused.
 				if (p && action !== 'burnlp') p.sends++
@@ -1146,11 +1294,16 @@ export class Keeper {
 	 */
 	private tipCeiling(token: HexString): bigint {
 		const byPool = ((this.poolVara.get(token) ?? 0n) * BigInt(this.o.tipCeilingBps)) / 10_000n
-		return byPool > this.o.maxTipPlanck ? byPool : this.o.maxTipPlanck
+		let ceiling = byPool > this.o.maxTipPlanck ? byPool : this.o.maxTipPlanck
+		// One message never tips more than a small part of the launch's share of the day, so a few
+		// outbid messages cannot spend that share (G3 N-1).
+		const byShare = (this.o.launchBudget.limit * BigInt(this.o.tipShareBps)) / 10_000n
+		if (byShare < ceiling) ceiling = byShare
+		return ceiling > this.o.tipPlanck ? ceiling : this.o.tipPlanck
 	}
 
 	private tipFor(token: HexString): bigint {
-		const doublings = BigInt(Math.min(this.streak.get(token) ?? 0, 64))
+		const doublings = BigInt(Math.min(this.streakOf(token), 64))
 		const tip = this.o.tipPlanck << doublings
 		const ceiling = this.tipCeiling(token)
 		return tip < ceiling ? tip : ceiling
@@ -1180,20 +1333,22 @@ export class Keeper {
 		this.alert(
 			`pair:${token}`,
 			`the pair refused or timed out the ${step} step of ${token} (${reason}); nothing left the launchpad. ` +
-				`Another caller's operation may be holding the pair (RCA-01): retrying every block, tip now ${this.tipFor(token)} planck`,
+				`Another caller's operation may be holding the pair (RCA-01): retrying every block at tip ${this.tipFor(token)} planck ` +
+				'(a higher tip does not help against the pair), and not holding the launch for the day while it lasts',
 			HOURLY
 		)
 	}
 
 	/**
 	 * The launchpad answered "nothing left, run the step again". At a pair step it is a third
-	 * party's doing: no backoff, a rising tip and an ALERT (RCA-01, plan 4.4); else simply again.
+	 * party's doing: no backoff and an ALERT (RCA-01, plan 4.4), but no tip rise: the pair's veto
+	 * does not depend on the order of the messages (G3 N-1). Anywhere else simply again.
 	 */
 	private retried(token: HexString, key: string, action: string, r: { step?: unknown; reason?: unknown }) {
 		this.backoff.contended(key)
 		const step = String(r.step ?? '')
 		if (PAIR_STEPS.includes(step)) {
-			this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
+			this.noteObstruction(token, 'pair', step)
 			this.pairAlert(token, step, String(r.reason ?? NOTHING_LANDED))
 			return
 		}
@@ -1226,9 +1381,14 @@ export class Keeper {
 		this.log(`[keeper] ${action} ${token} refused: ${reason} (the launch moved on); reading it again`)
 	}
 
-	/** Another message held the launch: no backoff, a higher tip, and an ALERT the first time. */
-	private contended(token: HexString, key: string, action: string, reason: string) {
-		this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
+	/**
+	 * Another message held the launch: no backoff, and an ALERT the first time. The tip rises
+	 * only when our own message lost (`raise`): a lock already held when the gas was estimated is
+	 * not a lost ordering, and no message was sent (G3 N-1).
+	 */
+	private contended(token: HexString, key: string, action: string, reason: string, raise = true) {
+		if (raise) this.bumpStreak(token)
+		this.noteObstruction(token, 'contended', '')
 		this.backoff.contended(key)
 		this.alert(
 			`contended:${token}`,
@@ -1249,7 +1409,7 @@ export class Keeper {
 		try {
 			gas = await this.gasFor(tx, name, this.backoff.failures(key))
 		} catch (e) {
-			if (e instanceof ContendedError) return this.contended(token, key, action, e.message)
+			if (e instanceof ContendedError) return this.contended(token, key, action, e.message, false)
 			if (e instanceof RereadError) return this.reread(token, key, action, e.message)
 			throw e
 		}
@@ -1258,6 +1418,13 @@ export class Keeper {
 		// Never tip more than the launch's own budget has left after the gas (RCD-04).
 		const left = launchBudget.remaining(token) - gasCost
 		if (tip > left) tip = left > 0n ? left : 0n
+		// A Graduate over the launch's share of the day goes at the base tip, from the global budget,
+		// at a pace (G3 N-1): every `vetoPaceBlocks` while the pair keeps refusing its deposit (such a
+		// launch is never held for the day), else once an hour while it is held. Holding it until
+		// midnight let a few vetoes a day stop the keeper and run the launch into its listing deadline.
+		const overShare = action === 'graduate' && !launchBudget.covers(token, gasCost + tip)
+		const vetoed = overShare && this.depositVetoed(token, step)
+		if (overShare) tip = this.o.tipPlanck
 		const cost = gasCost + tip
 		const available = (this.balance ?? 0n) - this.reserved
 		if (available < cost + keepAlivePlanck) {
@@ -1275,10 +1442,42 @@ export class Keeper {
 			return
 		}
 		this.budgetSpentOn = undefined
-		// One launch's share of the day: a launch somebody keeps outbidding the keeper on spends its
-		// own share, then waits for the next day, and every other launch keeps going (RCD-04).
-		if (!launchBudget.covers(token, cost)) {
-			this.heldForBudget.set(token, utcDay(this.o.now()))
+		const today = utcDay(this.o.now())
+		if (overShare && !vetoed && this.heldForBudget.get(token) !== today) {
+			// One launch's share of the day: a launch somebody keeps outbidding the keeper on spends
+			// its own share, then is held while every other launch keeps going (RCD-04); it is still
+			// tried at the base tip once an hour (G3 N-1).
+			this.heldForBudget.set(token, today)
+			this.overSharePace.set(token, { next: this.lastHead + SLOW_PACE_BLOCKS, day: today })
+			this.alert(
+				`launch-budget:${token}`,
+				`the keeper's budget for ${token} today is spent (${launchBudget.spent(token)} of ${launchBudget.limit} planck); ` +
+					`holding it until UTC midnight while the other launches go on, except one Graduate at the base tip every ${SLOW_PACE_BLOCKS} blocks. ` +
+					'Someone may be outbidding the keeper on it (RCD-04)'
+			)
+			return
+		}
+		if (overShare) {
+			// The launches within their share keep a reserve of the global budget: below it, one
+			// message an hour (G3 N-1).
+			const reserve = (budget.limit * BigInt(this.o.overShareReserveBps)) / 10_000n
+			const slow = !vetoed || !budget.covers(cost + this.reserved + reserve)
+			const pace = slow ? SLOW_PACE_BLOCKS : this.o.vetoPaceBlocks
+			this.overSharePace.set(token, { next: this.lastHead + pace, day: today })
+			if (vetoed) {
+				this.heldForBudget.delete(token)
+				this.alert(
+					`veto-over-share:${token}`,
+					`the keeper's budget for ${token} today is spent while the pair keeps refusing its deposit (RCA-01). ` +
+						`Not holding it: sending Graduate at the base tip every ${pace} blocks from the global budget, so the delay still ` +
+						'costs whoever vetoes each attempt. An operator should look: see "A launch held or obstructed by a third party" in docs/OPERATIONS.md',
+					HOURLY
+				)
+			}
+		}
+		// Unwind, Reconcile and BurnDeferredLp over the launch's share wait for the next day (RCD-04).
+		else if (!launchBudget.covers(token, cost)) {
+			this.heldForBudget.set(token, today)
 			this.alert(
 				`launch-budget:${token}`,
 				`the keeper's budget for ${token} today is spent (${launchBudget.spent(token)} of ${launchBudget.limit} planck); ` +
@@ -1286,7 +1485,7 @@ export class Keeper {
 			)
 			return
 		}
-		this.heldForBudget.delete(token)
+		if (!overShare || vetoed) this.heldForBudget.delete(token)
 		this.canSend = true
 		this.reserved += cost
 		const sentAt = this.lastHead
@@ -1307,13 +1506,17 @@ export class Keeper {
 			if (result && typeof result === 'object' && 'err' in result) throw new ReplyError(result.err)
 			// The re-check's launchpad (S2) answers a Retry with `Ok` naming the step it ran, plus a
 			// `GraduationRetry` event; progress names the next step. At a pair step a Retry means a
-			// third party held the pair up: next block, a rising tip and an ALERT (RCA-01, plan 4.4).
+			// third party held the pair up: next block and an ALERT, at the same tip (RCA-01, G3 N-1).
 			const answered = result && typeof result === 'object' && 'ok' in result ? String(result.ok) : undefined
 			if (action === 'graduate' && step !== undefined && answered === step && PAIR_STEPS.includes(step)) {
 				return this.retried(token, key, action, { step, reason: 'the step made no progress (GraduationRetry)' })
 			}
 			this.backoff.succeeded(key, action === 'reconcile' ? RECONCILE_GAP_MS : 0)
 			this.streak.delete(token)
+			// Progress over the launch's share: the next step may go out at once, still at the base
+			// tip; an obstruction puts it back on its pace (G3 N-1).
+			const paced = this.overSharePace.get(token)
+			if (paced) paced.next = 0
 			this.log(`[keeper] ${action} ${token} -> ${toJson(result)}`)
 			// Read it again next pass: the launch is finished once its LP is burned.
 			if (action === 'burnlp') this.wake(token)
@@ -1353,7 +1556,7 @@ export class Keeper {
 					this.alert(`stopped:${token}`, `graduation of ${token} failed at ${String(failed.step)} and cannot be retried (${String(failed.reason)}); it needs an operator`)
 				}
 			}
-			this.streak.set(token, (this.streak.get(token) ?? 0) + 1)
+			this.bumpStreak(token)
 			this.backoff.failed(key)
 			this.log(`[keeper] ${action} ${token} failed (gas ${gas}, tip ${tip}): ${message}`)
 			if (this.backoff.alerting(key)) {
@@ -1401,6 +1604,14 @@ export class Keeper {
 		if (this.budgetSpentOn === today) out.push('the keeper daily budget is spent: nothing is sent until UTC midnight')
 		const held = [...this.heldForBudget].filter(([, day]) => day === today).map(([t]) => t)
 		if (held.length) out.push(`${held.length} launch(es) held for the day, their keeper budget spent: ${held.slice(0, 5).join(', ')}`)
+		const paced = [...this.overSharePace].filter(([, p]) => p.day === today).map(([t]) => t)
+		if (paced.length) {
+			out.push(`${paced.length} launch(es) over their keeper budget while the pair refuses their deposit, driven at the base tip: ${paced.slice(0, 5).join(', ')}`)
+		}
+		const withheld = [...this.unwindWithheld].filter(([, until]) => now < until).map(([t]) => t)
+		if (withheld.length) {
+			out.push(`${withheld.length} launch(es) at their listing deadline after an obstructed graduation, unwind withheld for an operator: ${withheld.slice(0, 5).join(', ')}`)
+		}
 		const stalled = [...this.progress]
 			.filter(([, p]) => p.sends > 0 && this.lastHead - p.since >= this.o.stallBlocks)
 			.map(([t, p]) => `${t} (${p.key.split('/').slice(0, 2).join('/')} since block ${p.since}, ${p.sends} messages)`)

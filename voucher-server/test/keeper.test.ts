@@ -357,7 +357,7 @@ test('ListingDeadlinePassed is a re-read, not a failure: no backoff, no tip rise
 	assert.equal(logs.filter((l) => l.includes('the launch moved on')).length, 1, 'the re-read is logged once')
 })
 
-test('a lost lock is a race (no backoff, rising tip); "nothing landed" is simply run again (contract 2026-12)', async () => {
+test('a lost lock is a race (no backoff, rising tip); "nothing landed" is simply run again, at the same tip (contract 2026-12, G3 N-1)', async () => {
 	const lp = new MockLaunchpad()
 	lp.add(1, { state: 'Graduating', step: 'AddLiquidity' })
 	const failure = (reason: string) => ({ err: { graduationFailed: { step: 'AddLiquidity', reason, retryable: true } } })
@@ -370,8 +370,9 @@ test('a lost lock is a race (no backoff, rising tip); "nothing landed" is simply
 	}
 	const tips = lp.calls.map((c) => c.options?.tip)
 	assert.deepEqual(tips.slice(0, 6), [10n, 20n, 40n, 80n, 160n, 320n], 'each lost race raises the tip')
-	// At a pair step "nothing landed" means a third party held the pair: bid up like a race (RCA-01).
-	assert.deepEqual(tips.slice(6, 11), [640n, 1000n, 1000n, 1000n, 1000n], '"nothing landed" at AddLiquidity raises it too')
+	// At a pair step "nothing landed" means a third party held the pair (RCA-01). Was: bid up like
+	// a race. The pair's veto does not depend on ordering, so the tip stays where it is (G3 N-1).
+	assert.deepEqual(tips.slice(6, 11), [320n, 320n, 320n, 320n, 320n], '"nothing landed" at AddLiquidity does not raise it')
 	const est = (lp.estimate * 3n) / 2n
 	assert.ok(lp.calls.every((c) => c.gas === est), 'neither counts as our failure: gas is not raised')
 

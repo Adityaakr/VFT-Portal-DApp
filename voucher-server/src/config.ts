@@ -196,12 +196,19 @@ export function loadConfig(env: Env) {
 		// its pool VARA per message (10 = 0.1 %), never below KEEPER_MAX_TIP_VARA, and never more
 		// than the launch's own budget has left (owner decision OD-7, re-check RCD-04).
 		keeperTipCeilingBps: num(env, 'KEEPER_TIP_CEILING_BPS', '10', 0, 10_000),
+		// One message never tips more than this share of the launch's daily budget (basis points;
+		// 500 = 5 %), so a few outbid messages cannot spend the day's share (G3 N-1).
+		keeperTipShareBps: num(env, 'KEEPER_TIP_SHARE_BPS', '500', 1, 10_000),
+		// Blocks between Graduates for a launch over its share whose deposit the pair keeps
+		// refusing: never held for the day, it goes on at the base tip at this pace (G3 N-1).
+		keeperVetoPaceBlocks: num(env, 'KEEPER_VETO_PACE_BLOCKS', '10', 1, 28_800),
 		// Own failures retried in the next block before exponential backoff starts.
 		keeperFastRetries: num(env, 'KEEPER_FAST_RETRIES', '3', 0, 20),
 		keeperDailyBudgetPlanck: vara(env, 'KEEPER_DAILY_BUDGET_VARA', '2000', 0.001, 1e9),
 		// What the keeper may spend on one launch per UTC day; unset, a tenth of the daily budget.
-		// A launch that spends its share is held (ALERT, /health red) while the others go on
-		// (owner decision OD-7, re-check RCD-04).
+		// A launch that spends its share is held (ALERT, /health red) while the others go on, and
+		// still gets one Graduate at the base tip an hour; one whose deposit the pair keeps refusing
+		// is not held (owner decision OD-7, re-check RCD-04, G3 N-1).
 		keeperLaunchBudgetPlanck: env.KEEPER_LAUNCH_BUDGET_VARA?.trim()
 			? vara(env, 'KEEPER_LAUNCH_BUDGET_VARA', '200', 0.001, 1e9)
 			: undefined,
