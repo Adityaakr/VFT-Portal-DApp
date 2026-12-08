@@ -17,7 +17,7 @@ import {
 } from '@/lib/curve/disclosures'
 import { frozenTermsMismatch, parseLaunchpadConfig, termsKey } from '@/lib/curve/terms'
 import { termsText } from '@/lib/terms'
-import { ResponseCache, TokenBucket } from '@/lib/indexer/server-cache'
+import { ResponseCache } from '@/lib/indexer/server-cache'
 import { ClassicSpawnPendingError, spawnPendingFor, spawnResolutionText } from '@/lib/sails/classic-tx'
 import { makeLaunch } from './fixtures/launch'
 
@@ -234,21 +234,11 @@ describe('RCF-07 (site side): server-rendered token pages cannot spend the trust
 		expect(cache.size).toBe(3)
 	})
 
-	it('lets only so many queries a minute carry the trusted key', () => {
-		let t = 0
-		const bucket = new TokenBucket(60, 60 / 60_000, () => t)
-		let keyed = 0
-		for (let i = 0; i < 1_000; i++) if (bucket.take()) keyed++
-		expect(keyed).toBe(60)
-		t = 30_000
-		keyed = 0
-		for (let i = 0; i < 1_000; i++) if (bucket.take()) keyed++
-		expect(keyed).toBe(30)
-	})
-
-	it('the server fetch goes through both', () => {
+	// The site-wide cap of 60 keyed queries a minute is gone (G5-FE-08): past it, queries fell to the
+	// public lane of the server's own address. Each query now names its visitor; see g5-site.test.ts.
+	it('the server fetch goes through the cache', () => {
 		const server = src('lib/indexer/server.ts')
-		expect(server).toMatch(/cache\.get\(JSON\.stringify\(\[query, variables\]\)/)
-		expect(server).toMatch(/indexerHeaders\(trusted\.take\(\) \? process\.env\.GQL_TRUSTED_CLIENT_TOKEN : undefined\)/)
+		expect(server).toMatch(/cache\.get\(\s*JSON\.stringify\(\[query, variables\]\)/)
+		expect(server).not.toMatch(/TokenBucket|trusted\.take/)
 	})
 })
