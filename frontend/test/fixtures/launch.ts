@@ -59,6 +59,12 @@ export function makeLaunch(overrides: Partial<Launch> = {}): Launch {
 		creator_max_tokens: BigInt(800_000_000) * E18,
 		creator_bought: BigInt(0),
 		lp_burn_deferred: false,
+		// Graduation terms and the reclaim books (OD-3, OD-4, RCA-04): 7 days at 3-second blocks.
+		listing_deadline_blocks: 201_600,
+		stuck_timeout_blocks: 201_600,
+		pool_written_off: BigInt(0),
+		sold_at_abort: BigInt(0),
+		reclaimed: BigInt(0),
 	}
 	return { ...base, ...overrides } as Launch
 }

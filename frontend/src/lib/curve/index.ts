@@ -72,11 +72,27 @@ export const canSell = (launch: Launch | null | undefined, headBlock?: number) =
 export const isReconcilable = (launch: Launch, headBlock?: number) =>
 	!!launch.busy && (launch.busy.stuck || (headBlock !== undefined && headBlock >= Number(launch.busy.expires_at)))
 
-/** Graduation is permissionless: anyone may send `graduate` while a step is waiting to run. */
+/** Steps before the deposit into the pair (mirrors `GradStep::is_before_deposit`). */
+const BEFORE_DEPOSIT_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara', 'AddLiquidity']
+
+/** Mirrors `Launch::is_unwindable`: the pool has not reached the pair, so it can still go back to the holders. */
+export const poolNotDeposited = (launch: Launch) =>
+	BEFORE_DEPOSIT_STEPS.includes(String(launch.step)) && !launch.liquidity_added && launch.pre_add_balances === null
+
+/** Mirrors `Launch::listing_deadline_passed` (OD-3): `listing_deadline_blocks` after the launch became `Ready`. */
+export const listingDeadlinePassed = (launch: Launch, headBlock: number) =>
+	headBlock >= Number(launch.ready_at) + Number(launch.listing_deadline_blocks)
+
+/**
+ * Graduation is permissionless: anyone may send `graduate` while a step is waiting to run. Past
+ * the listing deadline the contract refuses a step before the deposit (`ListingDeadlinePassed`),
+ * so the site offers the unwind instead (G3-FE-02).
+ */
 export const canGraduateNow = (launch: Launch, headBlock?: number) =>
 	!launch.busy &&
 	!lockHeld(launch, headBlock) &&
-	(launch.state === 'Ready' || launch.state === 'Graduating' || (launch.state === 'Failed' && launch.fail_retryable))
+	(launch.state === 'Ready' || launch.state === 'Graduating' || (launch.state === 'Failed' && launch.fail_retryable)) &&
+	!(headBlock !== undefined && listingDeadlinePassed(launch, headBlock) && poolNotDeposited(launch))
 
 /** Curve tokens move only to and from the launchpad until they graduate. */
 export const isTransferLocked = (launch: Launch | null | undefined) => !!launch && launch.state !== 'Graduated'
@@ -130,24 +146,45 @@ export const GRAD_STEP_INDEX: Record<string, number> = {
 }
 export const GRAD_STEPS_TOTAL = 11
 
-/** Steps before the deposit into the pair (mirrors `GradStep::is_before_deposit`). */
-const BEFORE_DEPOSIT_STEPS = ['WrapVara', 'FindOrCreatePair', 'ApproveToken', 'ApproveWvara', 'AddLiquidity']
+/**
+ * Mirrors `Launch::unwind_allowed` (state.rs) line for line, all frozen per launch:
+ * - `Ready`, `Graduating`, `Failed` with the pool not deposited: a `Failed` launch once its
+ *   graduation timeout has passed since the first failure; any of them once the listing deadline
+ *   has passed since `Ready` (OD-3).
+ * - `Stuck`: once the stuck timeout has passed since the failure, or at once when `Reclaim` has
+ *   booked the whole written-off pool (OD-4).
+ */
+export const unwindAllowed = (launch: Launch, headBlock: number) => {
+	const sinceFailure = (wait: number) =>
+		launch.failed_since !== null && launch.failed_since !== undefined && headBlock >= Number(launch.failed_since) + wait
+	switch (String(launch.state)) {
+		case 'Ready':
+		case 'Graduating':
+		case 'Failed': {
+			const failedForGood = launch.state === 'Failed' && sinceFailure(Number(launch.graduation_timeout_blocks))
+			return poolNotDeposited(launch) && (failedForGood || listingDeadlinePassed(launch, headBlock))
+		}
+		case 'Stuck':
+			return big(launch.pool_written_off) === BigInt(0) || sinceFailure(Number(launch.stuck_timeout_blocks))
+		default:
+			return false
+	}
+}
 
 /**
- * Mirrors the contract's `unwind` precondition so the button only shows when it will work: a
- * graduation that failed before any liquidity reached the pair (`Launch::is_unwindable`), and has
- * stayed failed for the launch's own timeout (frozen at creation). A launch waiting in `Ready` is
- * never unwound: anyone can call `graduate` instead.
+ * The unwind button shows only when the contract's `unwind` will run: `unwind_allowed`, and no
+ * lock or trade in flight (`GraduationInProgress`). Without a head block nothing is offered
+ * (G3-FE-02: it used to follow the old rule and missed the listing deadline and stuck timeout).
  */
-export const isUnwindableNow = (launch: Launch, headBlock?: number) => {
-	if (headBlock === undefined || lockHeld(launch, headBlock) || launch.busy) return false
-	// `Stuck` (the pair kept the pool VARA): unwind takes back what RivrDEX returned once the
-	// launch's graduation timeout has passed since the failure (contract `unwind`, ff648b4).
-	if (String(launch.state) === 'Stuck')
-		return launch.failed_since !== null && headBlock >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
-	if (launch.state !== 'Failed') return false
-	if (!BEFORE_DEPOSIT_STEPS.includes(String(launch.step))) return false
-	if (launch.liquidity_added || launch.pre_add_balances !== null) return false
-	if (launch.failed_since === null || launch.failed_since === undefined) return false
-	return headBlock >= Number(launch.failed_since) + Number(launch.graduation_timeout_blocks)
-}
+export const isUnwindableNow = (launch: Launch, headBlock?: number) =>
+	headBlock !== undefined && !lockHeld(launch, headBlock) && !launch.busy && unwindAllowed(launch, headBlock)
+
+/**
+ * `Reclaim` can book something for this launch: its pool was written off (`Stuck`, or unwound
+ * from `Stuck`) and not all of it has come back. Whether RivrDEX returned it is only known on
+ * chain; the contract answers `NotReclaimable` otherwise, changing nothing (RCA-04, OD-4).
+ */
+export const canReclaim = (launch: Launch, headBlock?: number) =>
+	(String(launch.state) === 'Stuck' || launch.state === 'Aborted') &&
+	big(launch.pool_written_off) > BigInt(0) &&
+	!lockHeld(launch, headBlock)
