@@ -20,7 +20,7 @@ import { quoteFirstBuy } from '@/lib/curve/math'
 import { CURVE, CURVE_ENABLED, TURNSTILE_SITE_KEY } from '@/lib/consts'
 import { POOL_RISK, raiseSplitText } from '@/lib/curve/disclosures'
 import { formatBps, launchPayment, raiseSplit } from '@/lib/curve/terms'
-import { launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
+import { graduationTermsText, launchFeeText, sponsoredLaunchText } from '@/lib/curve/disclosures'
 import { approxDuration, bindingCap, buyCapError, capText, firstBuyCaps, firstBuyMaxGross } from '@/lib/curve/caps'
 import Link from 'next/link'
 import { QueuedChangesNotice } from '@/components/sections/tokens/curve/queued-changes'
@@ -360,6 +360,10 @@ export const ConfirmCreate = ({ data }: Props) => {
 											<InfoRow
 												label="Lists on RivrDEX"
 												value={curveConfig ? `when the curve sells out · ${raiseSplitText(raiseSplit(curveConfig))}` : 'Loading…'}
+											/>
+											<InfoRow
+												label="Graduation deadlines"
+												value={curveConfig ? graduationTermsText(curveConfig) : 'Loading…'}
 											/>
 											<InfoRow label="Token roles" value="held by the launchpad until graduation, then given up" />
 											{curveConfig && (

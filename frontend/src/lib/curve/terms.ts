@@ -27,6 +27,15 @@ export type LaunchpadTerms = {
 	snipeMaxBuyBps: number
 	/** Most the creator's own wallet may hold from the curve, in bps of the curve (M-09). */
 	creatorMaxBps: number
+	/**
+	 * Graduation terms a new launch freezes (OD-3, OD-4; G3-FE-04): blocks after it sells out
+	 * before a launch whose pool is not deposited may be unwound, and blocks a `Stuck` launch
+	 * waits for RivrDEX before it may be unwound.
+	 */
+	listingDeadlineBlocks: number
+	stuckTimeoutBlocks: number
+	/** Wait for a RivrDEX pair to settle a deposit. Global: it is read by live launches too (G3 N-6). */
+	pairSettleBlocks: number
 }
 
 type Num = number | string | bigint
@@ -47,6 +56,7 @@ type RawConfig = {
 	snipe_window_blocks: Num
 	snipe_max_buy_bps: Num
 	creator_max_bps: Num
+	graduation: { listing_deadline_blocks: Num; stuck_timeout_blocks: Num; pair_settle_blocks: Num }
 }
 
 /** Normalises the sails-js `Config` (numbers arrive as number | string | bigint). */
@@ -68,6 +78,9 @@ export function parseLaunchpadConfig(cfg: RawConfig): LaunchpadTerms {
 		snipeWindowBlocks: Number(cfg.snipe_window_blocks),
 		snipeMaxBuyBps: Number(cfg.snipe_max_buy_bps),
 		creatorMaxBps: Number(cfg.creator_max_bps),
+		listingDeadlineBlocks: Number(cfg.graduation.listing_deadline_blocks),
+		stuckTimeoutBlocks: Number(cfg.graduation.stuck_timeout_blocks),
+		pairSettleBlocks: Number(cfg.graduation.pair_settle_blocks),
 	}
 }
 
@@ -127,6 +140,8 @@ export type FrozenLaunchTerms = {
 	snipe_until?: Num
 	snipe_max_tokens?: Num
 	creator_max_tokens?: Num
+	listing_deadline_blocks?: Num
+	stuck_timeout_blocks?: Num
 }
 
 /**
@@ -165,6 +180,8 @@ export const termsKey = (t: LaunchpadTerms) =>
 		t.snipeWindowBlocks,
 		t.snipeMaxBuyBps,
 		t.creatorMaxBps,
+		t.listingDeadlineBlocks,
+		t.stuckTimeoutBlocks,
 	].join('|')
 
 /** `supply * bps / 10 000`, rounded down like the contract's `bps_of`. */
@@ -202,5 +219,9 @@ export function frozenTermsMismatch(reviewed: LaunchpadTerms, launch: FrozenLaun
 		out.push('anti-snipe cap per buy')
 	if (launch.creator_max_tokens !== undefined && BigInt(launch.creator_max_tokens) !== bpsOf(reviewed.curveSupply, reviewed.creatorMaxBps))
 		out.push('creator cap')
+	if (launch.listing_deadline_blocks !== undefined && Number(launch.listing_deadline_blocks) !== reviewed.listingDeadlineBlocks)
+		out.push('listing deadline')
+	if (launch.stuck_timeout_blocks !== undefined && Number(launch.stuck_timeout_blocks) !== reviewed.stuckTimeoutBlocks)
+		out.push('stuck timeout')
 	return out
 }

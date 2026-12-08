@@ -414,7 +414,17 @@ function AboutTab({ token, meta, launch }: { token: HexString; meta: CurveTokenM
 			`${formatVara(split.graduationFeeVara, 0)} VARA, ${formatBps(split.graduationFeeBps)} of the raise. After RivrDEX’s pair creation fee, ${formatBps(split.graduationCreatorShareBps)} of it to the creator`,
 		],
 		['Goes into the RivrDEX pool', `${formatVara(big(launch.pool_vara), 0)} VARA, ${formatBps(split.poolBps)} of the raise`],
-		['Graduation timeout', `${Number(launch.graduation_timeout_blocks).toLocaleString('en-US')} blocks`],
+		// The graduation terms this launch froze (G3-FE-04), as `unwind_allowed` counts them.
+		['Graduation timeout', `${Number(launch.graduation_timeout_blocks).toLocaleString('en-US')} blocks after a failed step`],
+		[
+			'Listing deadline',
+			`${Number(launch.listing_deadline_blocks).toLocaleString('en-US')} blocks after the curve sells out${
+				Number(launch.ready_at) > 0 && launch.state !== 'Trading'
+					? ` (block ${(Number(launch.ready_at) + Number(launch.listing_deadline_blocks)).toLocaleString('en-US')})`
+					: ''
+			}`,
+		],
+		['Stuck timeout', `${Number(launch.stuck_timeout_blocks).toLocaleString('en-US')} blocks after the RivrDEX pair kept the pool`],
 		[
 			'Token roles',
 			launch.roles_renounced

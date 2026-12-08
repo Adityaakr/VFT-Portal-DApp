@@ -21,7 +21,7 @@ describe('H-03 / M-06: the UI says admin changes are timelocked and fees capped'
 	})
 
 	it('the terms carry the new statements, under a new version', () => {
-		expect(TERMS_VERSION).toBe('tokenator-curve-terms-v4')
+		expect(TERMS_VERSION).toBe('tokenator-curve-terms-v5')
 		const text = termsText()
 		for (const s of [ADMIN_POWERS, LAUNCH_FEE_AND_CAPS, ALLOWANCE_RISK]) expect(text).toContain(s)
 	})

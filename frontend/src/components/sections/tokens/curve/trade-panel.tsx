@@ -150,7 +150,7 @@ export function TradePanel({ token, launch, symbol }: Props) {
 		blocker = `Graduating · step ${GRAD_STEP_INDEX[launch.step] ?? 1}/${GRAD_STEPS_TOTAL}`
 	else if (launch.busy) blocker = 'A trade is settling, try again in a moment'
 	else if (launch.state === 'Failed') blocker = 'Graduation paused'
-	else if (String(launch.state) === 'Stuck') blocker = 'Graduation stuck: unwindable after the timeout'
+	else if (String(launch.state) === 'Stuck') blocker = 'Graduation stuck: unwindable after the stuck timeout'
 	else if (!tradable) blocker = 'Trading is closed on this curve'
 	else if (parsed === undefined) blocker = side === 'buy' ? 'Enter a VARA amount' : `Enter a ${symbol} amount`
 	else if (creatorCapReached) blocker = creatorCapReachedText(fmtTokens(caps.creator!.maxTokens, 0), symbol)

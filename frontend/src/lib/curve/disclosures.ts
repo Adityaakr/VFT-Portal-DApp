@@ -42,9 +42,13 @@ export const WVARA_RISK =
 /**
  * Holding up a graduation (audit H-01; owners' decision 17). A step that only ran out of gas is not
  * a failure (service.rs `graduate`), so paying gas every block delays a graduation without failing it.
+ * The listing deadline is the launch's frozen `listing_deadline_blocks` from `ready_at` (OD-3); what
+ * an unwind leaves to redeem is the escrow: the raise less the trade fees already paid out and the
+ * pair creation fee if this launch created its pair (service.rs `step_find_pair`), not the whole
+ * raise (G3-FE-07, RCF-09). A delay kept up to the deadline therefore ends in an unwind (G3 N-5).
  */
 export const GRADUATION_DELAY_RISK =
-	'Anyone can hold up a graduation by keeping it, or the RivrDEX pool it deposits into, busy, and paying gas for every block they do so. That delays this launch only: it does not fail the graduation, other launches go on, and graduation continues once they stop. If a sold-out launch has not reached the RivrDEX pool 7 days after it sold out, anyone can unwind it, and holders redeem pro-rata, without a fee, all the VARA it raised.'
+	'Anyone can hold up a graduation by keeping it, or the RivrDEX pool it deposits into, busy, and paying gas for every block they do so. That delays this launch only: it does not fail the graduation and other launches go on. If they stop, graduation continues. If they keep it up until the launch’s listing deadline (7 days after it sold out with the default settings; the launch screen and the token page show each launch’s own) and the pool has not reached RivrDEX by then, the launch can no longer list: from then on anyone can unwind it, and holders redeem pro-rata, without a fee, the VARA the launch still holds: what the curve raised, less the trade fees already paid and, if the launch had created its RivrDEX pair, RivrDEX’s pair creation fee.'
 
 /**
  * A RivrDEX pair that keeps a deposit (audit H-02; owners' decision 17): the launch becomes `Stuck`,

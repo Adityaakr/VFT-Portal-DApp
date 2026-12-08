@@ -28,6 +28,7 @@ const rawConfig = {
 	snipe_window_blocks: 20,
 	snipe_max_buy_bps: 100,
 	creator_max_bps: 1000,
+	graduation: { listing_deadline_blocks: 201_600, stuck_timeout_blocks: 201_600, pair_settle_blocks: 313 },
 }
 
 describe('M-05: every launch pays the launch fee, and the UI says so', () => {

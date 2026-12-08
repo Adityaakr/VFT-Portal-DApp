@@ -125,9 +125,13 @@ describe('P4C-15: terms_hash commits to the terms text, not a version label', ()
 
 describe('Owner decisions 17 and 18: graduation delay, stuck pools, no withdrawal, small amounts', () => {
 	it('states each fact as the contract has it', () => {
-		// Re-check RCA-01/RCA-02 with OD-3: a delay of this launch only, bounded by the 7-day listing deadline.
-		expect(GRADUATION_DELAY_RISK).toMatch(/or the RivrDEX pool it deposits into, busy, and paying gas for every block.*That delays this launch only: it does not fail the graduation, other launches go on/)
-		expect(GRADUATION_DELAY_RISK).toMatch(/7 days after it sold out, anyone can unwind it, and holders redeem pro-rata, without a fee, all the VARA it raised/)
+		// Re-check RCA-01/RCA-02 with OD-3: a delay of this launch only, bounded by the launch's own
+		// listing deadline (G3-FE-04), after which it is unwound (G3 N-5); an unwind redeems what the
+		// launch holds, net of the trade fees and any pair fee, not the whole raise (G3-FE-07).
+		expect(GRADUATION_DELAY_RISK).toMatch(/or the RivrDEX pool it deposits into, busy, and paying gas for every block.*That delays this launch only: it does not fail the graduation and other launches go on/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/listing deadline \(7 days after it sold out with the default settings; the launch screen and the token page show each launch’s own\) and the pool has not reached RivrDEX by then, the launch can no longer list: from then on anyone can unwind it/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/redeem pro-rata, without a fee, the VARA the launch still holds: what the curve raised, less the trade fees already paid and, if the launch had created its RivrDEX pair, RivrDEX’s pair creation fee\.$/)
+		expect(GRADUATION_DELAY_RISK).not.toMatch(/all the VARA it raised/)
 		// Re-check RCF-01/RCA-04 with OD-4: the keeper never unwinds a stuck launch, the stuck timeout, how much is left, Reclaim.
 		expect(STUCK_POOL_RISK).toMatch(/Tokenator’s keeper does not unwind a stuck launch/)
 		expect(STUCK_POOL_RISK).toMatch(/Once its stuck timeout has passed \(7 days with the default settings\), anyone can unwind it/)
@@ -143,9 +147,9 @@ describe('Owner decisions 17 and 18: graduation delay, stuck pools, no withdrawa
 		expect(CONTRACT_ERRORS.BelowExistentialDeposit).toMatch(/claimed once your pending amounts for this token reach the deposit/)
 	})
 
-	it('all four are in the terms, under v4, and the stuck-pool risk is in the graduation FAQ', () => {
+	it('all four are in the terms, under v5, and the stuck-pool risk is in the graduation FAQ', () => {
 		const text = termsText()
-		expect(TERMS_VERSION).toBe('tokenator-curve-terms-v4')
+		expect(TERMS_VERSION).toBe('tokenator-curve-terms-v5')
 		for (const s of [GRADUATION_DELAY_RISK, STUCK_POOL_RISK, NO_WITHDRAWAL, SMALL_AMOUNTS]) expect(text).toContain(s)
 		// Next to the unwind paragraph, and the no-withdrawal statement with the admin powers.
 		expect(text).toMatch(/Buying stays closed after an unwind\.[^\n]*\n[^\n]*marked stuck[^\n]*\n[^\n]*hold up a graduation/)
