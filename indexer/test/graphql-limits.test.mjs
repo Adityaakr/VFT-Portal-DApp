@@ -114,9 +114,12 @@ test('heavy fields are priced by @byteWeight: aliases and the event log cannot a
   assert.equal(await estimate(`{ factories(limit: 1) { ${aliases(27000)} } }`), oneMeta)
   assert.match(await check(`{ factories(limit: 1) { ${aliases(27000)} } }`), /27000 aliases/)
   assert.ok((await estimate(`{ memcoinFactoryEvents(limit: 5000) { a: raw b: raw c: raw d: raw e: raw f: raw } }`)) > MAX_NODES)
-  // a 16 KiB raw (32 KiB escaped) costs 512 nodes: the cap admits about 230 such rows, ~7.5 MB
-  assert.ok((await estimate(`{ memcoinFactoryEvents(limit: 300) { raw } }`)) > MAX_NODES)
-  assert.ok((await estimate(`{ memcoinFactoryEvents(limit: 200) { raw } }`)) <= MAX_NODES)
+  // a raw of 16 Ki code units (48 KiB encoded) costs 768 nodes: the estimate admits 156 such rows
+  // (G3 review 2026-12-08, RCE-01), and the request check's byte price admits 85 (4 MiB)
+  assert.ok((await estimate(`{ memcoinFactoryEvents(limit: 160) { raw } }`)) > MAX_NODES)
+  assert.ok((await estimate(`{ memcoinFactoryEvents(limit: 150) { raw } }`)) <= MAX_NODES)
+  assert.match(await check(`{ memcoinFactoryEvents(limit: 150) { raw } }`), /could take \d+ bytes; the limit is 4194304/)
+  assert.equal(await check(`{ memcoinFactoryEvents(limit: 85) { raw } }`), true)
   assert.ok((await estimate(`{ coins(limit: 5000) { description } }`)) > MAX_NODES)
   // and whatever the estimate admits, the aliases cap holds in the request check
   assert.match(await check(`{ factories(limit: 1) { ${aliases(LIMITS.maxAliases + 1)} } }`), /aliases; the limit is 16/)
@@ -257,4 +260,59 @@ test('variable defaults are checked like supplied variables (review 2026-12-04, 
   assert.equal(await check(search), true)
   // a supplied variable that is refused is still refused when another one has a default
   assert.match(await check(search, { w: { description_contains: 'x' } }), /description cannot be filtered on/)
+})
+
+// G3 review 2026-12-08, RCE-01 residual: the size estimate counts values, not bytes, and prices a
+// scalar once however many aliases select it. The request check now prices every selected field at
+// its stored byte cap, each alias counted, and refuses an answer that could pass 4 MiB.
+const A = (i) => `a${String(i).padStart(2, '0')}${'x'.repeat(29)}` // 32-byte aliases (the cap)
+test('G3 RCE-01 residual: heavy scalars are priced by their byte cap, every alias counted', async () => {
+  const refused = {
+    'no alias, raw x 234 rows (3.7 MiB)': `{memcoinFactoryEvents(limit:234){raw}}`,
+    'raw + 1 alias x 234 rows (7.3 MiB)': `{memcoinFactoryEvents(limit:234){raw ${A(0)}:raw}}`,
+    '16 aliases x 62 rows': `{memcoinFactoryEvents(limit:62){${Array.from({ length: 16 }, (_, i) => `${A(i)}:raw`).join(' ')}}}`,
+    'raw + 4 aliases x 234 rows (18.3 MiB)': `{memcoinFactoryEvents(limit:234){raw ${Array.from({ length: 4 }, (_, i) => `${A(i)}:raw`).join(' ')}}}`,
+    'raw + 1 alias x 50 rows': `{memcoinFactoryEvents(limit:50){raw ${A(0)}:raw}}`,
+    'raw through a fragment spread twice': `{memcoinFactoryEvents(limit:50){...F ...G}} fragment F on MemcoinFactoryEvent{raw} fragment G on MemcoinFactoryEvent{${A(1)}:raw}`,
+    'factories meta x 600': `{factories(limit:600){meta}}`,
+    'coins, every link and the description x 1000': `{coins(limit:1000){description website telegram twitter discord tokenomics image}}`,
+    'raw with no limit (assumed 1000 rows)': `{memcoinFactoryEvents{raw}}`,
+    'raw in a connection, first 100 (openreader default)': `{memcoinFactoryEventsConnection(orderBy:id_ASC){edges{node{raw}}}}`,
+  }
+  for (const [what, query] of Object.entries(refused)) {
+    assert.deepEqual(validate(schema, parse(query)).map((e) => e.message), [], what)
+    assert.match(await check(query), /could take \d+ bytes; the limit is 4194304/, what)
+  }
+  // the same field without the copy, on fewer rows, still passes
+  assert.equal(await check(`{memcoinFactoryEvents(limit:50){raw}}`), true)
+  assert.equal(await check(`{memcoinFactoryEventsConnection(orderBy:id_ASC,first:50){edges{node{raw}}}}`), true)
+})
+
+test('G3E-06: a connection\'s edges are priced at its first, not at 1000 rows', async () => {
+  // G3 probe: edges with first:5000 and one aliased id were counted as 1000 cells and passed
+  assert.match(await check(`{transfersConnection(orderBy:id_ASC,first:5000){edges{node{${A(0)}:id}}}}`), /aliased fields repeat 5000 values/)
+  assert.equal(await check(`{transfersConnection(orderBy:id_ASC,first:500){edges{node{${A(0)}:id}}}}`), true)
+})
+
+test('FIELD_BYTES prices every @byteWeight field at least at its weight (64 bytes a node)', async () => {
+  const { FIELD_BYTES, DEFAULT_FIELD_BYTES } = await import('../lib/server-extension/check.js')
+  const text = readFileSync(new URL('schema.graphql', root), 'utf8')
+  let type
+  let n = 0
+  for (const line of text.split('\n')) {
+    const t = /^type (\w+) @entity/.exec(line)
+    if (t) type = t[1]
+    const f = /^  (\w+): .*@byteWeight\(value: ([\d.]+)\)/.exec(line)
+    if (!f) continue
+    n++
+    const bytes = FIELD_BYTES[`${type}.${f[1]}`] ?? DEFAULT_FIELD_BYTES
+    assert.ok(bytes >= Number(f[2]) * 64, `${type}.${f[1]}: ${bytes} bytes < ${f[2]} x 64`)
+  }
+  assert.ok(n >= 16, `${n} weighted fields`)
+  // the caps of src/sanitize.ts, at 4 bytes a character
+  const { MAX_RAW_JSON_LENGTH, MAX_DESCRIPTION_LENGTH, MAX_URL_LENGTH, MAX_NAME_LENGTH } = await import('../lib/sanitize.js')
+  assert.ok(FIELD_BYTES['MemcoinFactoryEvent.raw'] >= 3 * MAX_RAW_JSON_LENGTH)
+  assert.ok(FIELD_BYTES['Coin.description'] >= 4 * MAX_DESCRIPTION_LENGTH)
+  assert.ok(FIELD_BYTES['Coin.website'] >= 4 * MAX_URL_LENGTH)
+  assert.ok(FIELD_BYTES['Coin.name'] >= 4 * MAX_NAME_LENGTH)
 })

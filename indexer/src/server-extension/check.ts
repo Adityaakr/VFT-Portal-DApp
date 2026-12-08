@@ -59,7 +59,54 @@ export const LIMITS = {
    * row unpriced. The frontend aliases lists only, never a scalar.
    */
   maxAliasedCells: 1000,
+  /**
+   * Bytes the answer can take at most, every field priced at its stored cap (FIELD_BYTES) and
+   * every alias counted (G3 review 2026-12-08, RCE-01 residual). The server's own estimate
+   * prices `raw` once per row however many aliases select it, and its cap of 120 000 nodes
+   * admits about 7.5 MB: `memcoinFactoryEvents(limit: 234) { raw a: raw }` was 87 bytes asking
+   * for 7.3 MiB. The frontend's largest query (the curve board) is priced at about 2.4 MB.
+   */
+  maxResponseBytes: 4 * 1024 * 1024,
 };
+
+/**
+ * Bytes a field's value takes at most in a JSON answer, from the caps of src/sanitize.ts: a
+ * character is at most 4 bytes of UTF-8 (a UTF-16 code unit at most 3), and `"` or `\` is
+ * escaped to 2. Must stay at or above `@byteWeight` x 64 in schema.graphql (a test checks it).
+ * Anything not listed costs DEFAULT_FIELD_BYTES.
+ */
+export const FIELD_BYTES: Record<string, number> = {
+  // MAX_RAW_JSON_LENGTH code units of JSON, each at most 3 bytes once encoded.
+  "MemcoinFactoryEvent.raw": 3 * 16 * 1024,
+  // Static program metadata of about 4 kB.
+  "Factory.meta": 8 * 1024,
+  "Factory.coinMeta": 8 * 1024,
+  // MAX_NAME_LENGTH, MAX_SYMBOL_LENGTH, MAX_DESCRIPTION_LENGTH characters.
+  "Coin.name": 4 * 64,
+  "Coin.symbol": 4 * 16,
+  "Coin.description": 4 * 512,
+  // MAX_URL_LENGTH characters.
+  "Coin.website": 4 * 256,
+  "Coin.telegram": 4 * 256,
+  "Coin.twitter": 4 * 256,
+  "Coin.discord": 4 * 256,
+  "Coin.tokenomics": 4 * 256,
+  "Coin.image": 4 * 256,
+  // 16 addresses (68 bytes each with quotes and comma).
+  "Coin.admins": 16 * 72,
+  "Coin.excludedHolders": 4 * 72,
+  // MAX_REASON_LENGTH characters.
+  "CurveLaunch.failReason": 4 * 512,
+  // 1 026 hex characters; 512 characters of JSON (each at most 2 bytes escaped).
+  "BridgeEvent.payload": 1024 + 64,
+  "AdminChange.change": 2 * 512,
+};
+
+/** A scalar not in FIELD_BYTES: an id, a number, a date or a short enum, with its key. */
+export const DEFAULT_FIELD_BYTES = 96;
+
+/** Rows of a connection's `edges` when `first` is not a number the check can read (openreader's default). */
+const CONNECTION_DEFAULT_ROWS = 100;
 
 /** Rows assumed for a list field whose limit is not a number the check can read. */
 const UNKNOWN_LIST_ROWS = 1000;
@@ -123,6 +170,8 @@ interface Cost {
   introspection: number;
   /** Input object fields in arguments: part of the cost, so a fragment spread N times counts N times. */
   inputFields: number;
+  /** Bytes of the answer at most: FIELD_BYTES per selected scalar, times the rows it is in. */
+  bytes: number;
 }
 
 /**
@@ -151,7 +200,8 @@ export function checkOperation(
     set: SelectionSetNode,
     parent: GraphQLNamedType | undefined,
     depth: number,
-    introspection: boolean
+    introspection: boolean,
+    connectionRows?: number
   ): Cost => {
     const total: Cost = {
       selections: 0,
@@ -162,16 +212,17 @@ export function checkOperation(
       introspectionDepth: 0,
       introspection: 0,
       inputFields: 0,
+      bytes: 0,
     };
     for (const sel of set.selections) {
       let c: Cost;
       if (sel.kind === Kind.FIELD) {
-        c = visitField(sel, parent, depth + 1, introspection);
+        c = visitField(sel, parent, depth + 1, introspection, connectionRows);
       } else if (sel.kind === Kind.INLINE_FRAGMENT) {
         const type = sel.typeCondition ? schema.getType(sel.typeCondition.name.value) : parent;
-        c = visitSet(sel.selectionSet, type ?? undefined, depth, introspection);
+        c = visitSet(sel.selectionSet, type ?? undefined, depth, introspection, connectionRows);
       } else {
-        c = visitFragment(sel.name.value, depth, introspection);
+        c = visitFragment(sel.name.value, depth, introspection, connectionRows);
       }
       add(total, c);
     }
@@ -180,16 +231,21 @@ export function checkOperation(
 
   // A fragment costs the same wherever it is spread, relative to where it is spread: memoised,
   // so a fragment used many times (or a chain of them) is priced, never expanded.
-  const visitFragment = (name: string, depth: number, introspection: boolean): Cost => {
+  const visitFragment = (
+    name: string,
+    depth: number,
+    introspection: boolean,
+    connectionRows: number | undefined
+  ): Cost => {
     const fragment = fragments.get(name);
     if (!fragment) throw new QueryRefused(`unknown fragment ${name}`);
-    const key = `${name}:${introspection}`;
+    const key = `${name}:${introspection}:${connectionRows}`;
     let rel = memo.get(key);
     if (!rel) {
       if (inFlight.has(key)) throw new QueryRefused(`fragment ${name} spreads itself`);
       inFlight.add(key);
       const type = schema.getType(fragment.typeCondition.name.value) ?? undefined;
-      rel = visitSet(fragment.selectionSet, type, 0, introspection);
+      rel = visitSet(fragment.selectionSet, type, 0, introspection, connectionRows);
       inFlight.delete(key);
       memo.set(key, rel);
     }
@@ -204,7 +260,8 @@ export function checkOperation(
     field: FieldNode,
     parent: GraphQLNamedType | undefined,
     depth: number,
-    introspection: boolean
+    introspection: boolean,
+    connectionRows: number | undefined
   ): Cost => {
     const name = field.name.value;
     checkName(name, "field name", LIMITS.maxNameBytes);
@@ -222,6 +279,13 @@ export function checkOperation(
       introspectionDepth: isIntrospection ? depth : 0,
       introspection: !introspection && isIntrospection ? 1 : 0,
       inputFields: 0,
+      // A leaf at its cap; an object or list adds its key and braces to what is inside.
+      // Introspection answers are bounded by the depth and count caps instead.
+      bytes: isIntrospection
+        ? 0
+        : field.selectionSet
+          ? DEFAULT_FIELD_BYTES
+          : (parent && FIELD_BYTES[`${parent.name}.${name}`]) ?? DEFAULT_FIELD_BYTES,
     };
     const def =
       parent && (isObjectType(parent) || isInterfaceType(parent))
@@ -242,10 +306,18 @@ export function checkOperation(
     }
     if (field.selectionSet) {
       const type = def ? getNamedType(def.type) : undefined;
-      const inner = visitSet(field.selectionSet, type, depth, isIntrospection);
+      // A connection's edges are at most `first` rows (G3 review, G3E-06).
+      const rowsOfEdges =
+        type && type.name.endsWith("Connection") ? connectionFirst(field, values) : undefined;
+      const inner = visitSet(field.selectionSet, type, depth, isIntrospection, rowsOfEdges);
       // What is inside a list appears once per row.
       if (def && isListType(isNonNullType(def.type) ? def.type.ofType : def.type)) {
-        inner.aliasedCells *= listRows(field, values);
+        const rows =
+          connectionRows !== undefined && name === "edges" && parent?.name.endsWith("Connection")
+            ? connectionRows
+            : listRows(field, values);
+        inner.aliasedCells *= rows;
+        inner.bytes *= rows;
       }
       add(own, inner);
     }
@@ -284,6 +356,12 @@ export function checkOperation(
       `query selects ${cost.selections} fields; the limit is ${LIMITS.maxSelections}`
     );
   }
+  if (cost.bytes > LIMITS.maxResponseBytes) {
+    throw new QueryRefused(
+      `the answer could take ${cost.bytes} bytes; the limit is ${LIMITS.maxResponseBytes}: ` +
+        "ask for fewer rows or fields"
+    );
+  }
   return cost;
 }
 
@@ -316,6 +394,16 @@ function listRows(field: FieldNode, values: Record<string, unknown>): number {
   return UNKNOWN_LIST_ROWS;
 }
 
+/** The edges of a connection: its `first` when it is a number, else openreader's default. */
+function connectionFirst(field: FieldNode, values: Record<string, unknown>): number {
+  for (const arg of field.arguments ?? []) {
+    if (arg.name.value !== "first") continue;
+    const value = valueFromASTUntyped(arg.value, values);
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+  }
+  return CONNECTION_DEFAULT_ROWS;
+}
+
 /** The UTF-8 length of a name, refused above `max` bytes. */
 function checkName(name: string, what: string, max: number): number {
   const bytes = Buffer.byteLength(name, "utf8");
@@ -330,6 +418,8 @@ function add(total: Cost, c: Cost) {
   total.aliasedCells += c.aliasedCells;
   if (!Number.isFinite(total.aliasedCells) || total.aliasedCells > 1e12) total.aliasedCells = Infinity;
   if (!Number.isFinite(total.aliasBytes) || total.aliasBytes > 1e9) total.aliasBytes = Infinity;
+  total.bytes += c.bytes;
+  if (!Number.isFinite(total.bytes) || total.bytes > 1e15) total.bytes = Infinity;
   total.introspection += c.introspection;
   total.inputFields += c.inputFields;
   if (!Number.isFinite(total.inputFields) || total.inputFields > 1e9) total.inputFields = Infinity;

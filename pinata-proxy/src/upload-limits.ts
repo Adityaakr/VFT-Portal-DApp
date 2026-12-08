@@ -113,6 +113,11 @@ export type DailyLimits = {
  * whole soft budget before (the R-15 share was a tenth of the ceiling, i.e. the soft budget), and
  * ten /48s reached the ceiling. IPv4 clients have no network share: each address is bound by its
  * own limits. A network past its share gets `client`, like a bucket past its soft-cap share.
+ *
+ * Returning clients have a share of their own of the same size in each network (G3 review
+ * 2026-12-08, RCE-06): they used to skip the shares, and one /48 with 100 farmed cookies reached
+ * the day's ceiling. A site whose fresh share is used up still serves the people who uploaded
+ * before, up to a second share.
  */
 export const NETWORK48_SHARE_OF_SOFT = 50;
 export const NETWORK32_SHARE_OF_SOFT = 10;
@@ -142,6 +147,7 @@ export class DailyCaps {
   private count = 0;
   private bytes = 0;
   private perClient = new Map<string, number>();
+  /** Per network: fresh uploads under the network key, returning ones under `<key>|returning`. */
   private perNetwork = new Map<string, Usage>();
   private perReturning = new Map<string, number>();
   private softAnnounced = false;
@@ -178,12 +184,14 @@ export class DailyCaps {
     );
   }
 
-  private networks(key: string): Array<[string, number]> {
+  /** The network buckets an upload counts in: fresh and returning uploads apart (RCE-06). */
+  private networks(key: string, returning: boolean): Array<[string, number]> {
     const out: Array<[string, number]> = [];
+    const suffix = returning ? '|returning' : '';
     const n48 = networkKey(key);
-    if (n48 !== undefined) out.push([n48, NETWORK48_SHARE_OF_SOFT]);
+    if (n48 !== undefined) out.push([n48 + suffix, NETWORK48_SHARE_OF_SOFT]);
     const n32 = network32Key(key);
-    if (n32 !== undefined) out.push([n32, NETWORK32_SHARE_OF_SOFT]);
+    if (n32 !== undefined) out.push([n32 + suffix, NETWORK32_SHARE_OF_SOFT]);
     return out;
   }
 
@@ -205,17 +213,15 @@ export class DailyCaps {
       this.bytes + bytes > this.part(this.limits.hardBytes, back)
     )
       return 'hard';
-    // A returning client is not held to its network's share (its uploads still count toward it):
-    // a site whose share fresh addresses used up still serves the people who uploaded before.
-    if (!back) {
-      for (const [network, share] of this.networks(key)) {
-        const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
-        if (
-          net.count + 1 > Math.ceil(this.limits.softCount / share) ||
-          net.bytes + bytes > Math.ceil(this.limits.softBytes / share)
-        )
-          return 'client';
-      }
+    // A returning client is held to its network's returning share, not to the fresh one: a site
+    // whose share fresh addresses used up still serves the people who uploaded before (RCE-06).
+    for (const [network, share] of this.networks(key, back)) {
+      const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
+      if (
+        net.count + 1 > Math.ceil(this.limits.softCount / share) ||
+        net.bytes + bytes > Math.ceil(this.limits.softBytes / share)
+      )
+        return 'client';
     }
     if (
       this.softReached(back) &&
@@ -251,7 +257,7 @@ export class DailyCaps {
     this.count += 1;
     this.bytes += bytes;
     this.perClient.set(key, (this.perClient.get(key) ?? 0) + 1);
-    for (const [network] of this.networks(key)) {
+    for (const [network] of this.networks(key, id !== undefined)) {
       const net = this.perNetwork.get(network) ?? { count: 0, bytes: 0 };
       this.perNetwork.set(network, {
         count: net.count + 1,
@@ -285,8 +291,11 @@ export class DailyCaps {
       else map.set(k, used - 1);
     };
     down(this.perClient, key);
-    if (returning !== undefined) down(this.perReturning, returning);
-    for (const [network] of this.networks(key)) {
+    // Booked as a returning upload when the cookie had room then, i.e. when it has a use now.
+    const back =
+      returning !== undefined && (this.perReturning.get(returning) ?? 0) > 0;
+    if (back) down(this.perReturning, returning);
+    for (const [network] of this.networks(key, back)) {
       const net = this.perNetwork.get(network);
       if (!net) continue;
       if (net.count <= 1) this.perNetwork.delete(network);
@@ -419,6 +428,13 @@ export class UploadLimits {
   readonly attempts = new SlidingWindowLimiter(
     intEnv(process.env, 'UPLOAD_ATTEMPTS_PER_IP_PER_HOUR', 120, 1),
   );
+  /**
+   * The same per IPv6 /48 (G3 review 2026-12-08, RCE-09): a /48 holds 65 536 /64 buckets, and 169
+   * of them kept every reading slot busy with small bodies, each well inside its own attempts.
+   */
+  readonly networkAttempts = new SlidingWindowLimiter(
+    intEnv(process.env, 'UPLOAD_ATTEMPTS_PER_NETWORK_PER_HOUR', 600, 1),
+  );
   readonly daily = new DailyCaps(dailyLimitsFromEnv(process.env), (u) =>
     this.logger.warn(
       `daily soft cap reached (${u.count} uploads, ${u.bytes} bytes today): until 00:00 UTC each ` +
@@ -444,6 +460,10 @@ export class UploadLimits {
   readonly perClientReadingGate = new KeyedConcurrencyGate(
     intEnv(process.env, 'MAX_READING_UPLOADS_PER_IP', 2, 1),
   );
+  /** Bodies being received at the same time per IPv6 /48 (G3 review, RCE-09). */
+  readonly perNetworkReadingGate = new KeyedConcurrencyGate(
+    intEnv(process.env, 'MAX_READING_UPLOADS_PER_NETWORK', 4, 1),
+  );
   /** Signs and reads the returning-client cookie (RCE-06). */
   readonly returning = new ReturningClients(
     cookieSecret(process.env).secret,
@@ -455,6 +475,29 @@ export class UploadLimits {
   /** The deadline of one body of `length` declared bytes (see `bodyDeadlineMs`). */
   bodyDeadline(length: number): number {
     return bodyDeadlineMs(length, this.bodyTimeoutMs);
+  }
+
+  /**
+   * Records one attempt for the client bucket and its IPv6 /48; false (the client or its network
+   * is out of attempts) otherwise.
+   */
+  tryAttempt(key: string, now = Date.now()): boolean {
+    if (!this.attempts.tryRecord(key, now)) return false;
+    const network = networkKey(key);
+    return (
+      network === undefined || this.networkAttempts.tryRecord(network, now)
+    );
+  }
+
+  /**
+   * Charges `n` extra attempts to the client bucket and to its IPv6 /48: for a body that missed its
+   * deadline, failed in the upload parser or the image check, or came without a valid Turnstile
+   * token (G3 review 2026-12-08, RCE-09).
+   */
+  penalize(key: string, n: number, now = Date.now()): void {
+    this.attempts.penalize(key, n, now);
+    const network = networkKey(key);
+    if (network !== undefined) this.networkAttempts.penalize(network, n, now);
   }
 }
 

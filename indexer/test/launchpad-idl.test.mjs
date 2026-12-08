@@ -452,3 +452,31 @@ test('curve token: the parser fragment declares these events exactly as the cont
   const classic = norm(readFileSync(new URL('assets/coin.idl', root), 'utf8'))
   for (const name of ['Initialized:', 'RoleGranted:', 'RoleRevoked:', 'TransfersUnlocked;']) assert.ok(!classic.includes(name), name)
 })
+
+test('G3E-04: Reclaimed and ReclaimedPaid decode from the launchpad IDL; nothing is counted unknown', async () => {
+  assert.deepEqual(parser.getEvent(lpEvent('Reclaimed', { token: TOKEN, amount: 2n ** 100n + 3n })), { type: 'Reclaimed', token: TOKEN, amount: 2n ** 100n + 3n })
+  assert.deepEqual(parser.getEvent(lpEvent('ReclaimedPaid', { token: TOKEN, to: A, amount: 9n })), { type: 'ReclaimedPaid', token: TOKEN, to: A, amount: 9n })
+  const s = await mk()
+  let unknown
+  const lines = await silent(() => s.batch(async (p) => {
+    await p.handleLaunchpadEvent(lpEvent('Launched', launchedValue()), info(1))
+    // the pool was written off (Stuck), then RivrDEX returned it in two parts: Reclaim booked both
+    await p.handleLaunchpadEvent(lpEvent('Reclaimed', { token: TOKEN, amount: 600n }), info(40))
+    await p.handleLaunchpadEvent(lpEvent('Reclaimed', { token: TOKEN, amount: 400n }), info(41))
+    unknown = p.unknown.launchpad
+  }))
+  let l = await launchOf(s)
+  assert.deepEqual([l.reclaimedVara, l.reclaimedPaidVara, l.reclaimedAt.getTime(), l.updatedAt.getTime()], [1000n, undefined, info(41).timestamp.getTime(), info(41).timestamp.getTime()])
+  await silent(() => s.batch(async (p) => {
+    await p.handleLaunchpadEvent(lpEvent('ReclaimedPaid', { token: TOKEN, to: A, amount: 250n }), info(50))
+    await p.handleLaunchpadEvent(lpEvent('ReclaimedPaid', { token: TOKEN, to: B, amount: 100n }), info(51))
+    // a token the index does not know is logged in the raw log only
+    await p.handleLaunchpadEvent(lpEvent('ReclaimedPaid', { token: '0x' + '99'.repeat(32), to: B, amount: 1n }), info(52))
+  }))
+  l = await launchOf(s)
+  assert.deepEqual([l.reclaimedVara, l.reclaimedPaidVara, l.reclaimedAt.getTime(), l.updatedAt.getTime()], [1000n, 350n, info(41).timestamp.getTime(), info(51).timestamp.getTime()])
+  assert.equal(unknown, 0)
+  assert.doesNotMatch(lines.warn.join('\n'), /unknown launchpad event/)
+  assert.deepEqual(rawLog(s, 'Reclaimed').map((e) => e.amount), ['600', '400'])
+  assert.deepEqual(rawLog(s, 'ReclaimedPaid').map((e) => [e.to, e.amount]), [[A, '250'], [B, '100'], [B, '1']])
+})

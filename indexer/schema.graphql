@@ -1,6 +1,8 @@
 # @byteWeight: what a field costs in the API's response-size estimate (--max-response-size),
 # in nodes of about 64 bytes; unmarked scalars cost 1. Set from the field's largest stored value
-# as JSON, so that a query of many heavy fields or aliases is refused before it runs (M-24).
+# as JSON, so that a query of many heavy fields or aliases is refused before it runs (M-24): a
+# character is at most 4 bytes of UTF-8 (G3 review 2026-12-08, RCE-01). The request check
+# (src/server-extension/check.ts, FIELD_BYTES) prices the same caps in bytes, every alias counted.
 type Factory @entity {
   id: ID!
   address: String!
@@ -26,14 +28,14 @@ type Coin @entity {
   maxSupply: BigInt!
   circulatingSupply: BigInt!
   "Links: https or ipfs, at most 256 characters"
-  website: String @byteWeight(value: 4.0)
-  telegram: String @byteWeight(value: 4.0)
-  twitter: String @byteWeight(value: 4.0)
-  discord: String @byteWeight(value: 4.0)
-  tokenomics: String @byteWeight(value: 4.0)
+  website: String @byteWeight(value: 16.0)
+  telegram: String @byteWeight(value: 16.0)
+  twitter: String @byteWeight(value: 16.0)
+  discord: String @byteWeight(value: 16.0)
+  tokenomics: String @byteWeight(value: 16.0)
   "At most 500 characters"
   description: String! @byteWeight(value: 32.0)
-  image: String @byteWeight(value: 4.0)
+  image: String @byteWeight(value: 16.0)
   screenshots: [String!]!
   "At most 16 current admins, the earliest granted (none once a Curve token renounced its roles); adminCount counts them all (re-check 2026-12-04, RCE-07)"
   admins: [String!]! @byteWeight(value: 18.0)
@@ -130,6 +132,12 @@ type CurveLaunch @entity {
   snipeMaxTokens: BigInt
   "Derived as the program does: curveSupply * creatorMaxBps / 10000, rounded down"
   creatorMaxTokens: BigInt
+  "RCA-04: pool VARA that RivrDEX returned after the pool was written off and that Reclaim booked for the holders (sum of Reclaimed); null before the first (G3E-04)"
+  reclaimedVara: BigInt
+  "Reclaimed VARA paid out to holders by ClaimReclaimed (sum of ReclaimedPaid); null before the first payment (G3E-04)"
+  reclaimedPaidVara: BigInt
+  "When the last Reclaimed was emitted"
+  reclaimedAt: DateTime
   createdAt: DateTime! @index
   updatedAt: DateTime! @index
   trades: [CurveTrade!]! @derivedFrom(field: "launch")
@@ -188,8 +196,8 @@ type Transfer @entity {
 type MemcoinFactoryEvent @entity {
   id: ID!
   type: String! @index
-  "The decoded event as JSON, at most 16 KiB (about 32 KiB once escaped in a response)"
-  raw: String! @byteWeight(value: 512.0)
+  "The decoded event as JSON, at most 16 Ki UTF-16 code units (at most 48 KiB once encoded in a response)"
+  raw: String! @byteWeight(value: 768.0)
   blockNumber: Int! @index
   txHash: String! @index
   factory: Factory

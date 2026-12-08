@@ -3,6 +3,7 @@ import path from "node:path";
 import { createGateway } from "./gateway";
 import {
   GatewayConfigError,
+  Lane,
   describeServeConfig,
   loadServeConfig,
   upstreamProcess,
@@ -28,30 +29,37 @@ function main() {
 
   const root = path.resolve(__dirname, "../..");
   const bin = require.resolve("@subsquid/graphql-server/bin/run.js", { paths: [root] });
-  const upstream = upstreamProcess(config, bin, process.env);
-  const child: ChildProcess = spawn(process.execPath, upstream.args, {
-    cwd: root,
-    stdio: "inherit",
-    env: upstream.env,
+  // One server per lane, each with its own database pool (G3 review 2026-12-08, RCE-02).
+  const lanes: Lane[] = config.lanes.trusted ? ["public", "trusted"] : ["public"];
+  const children: ChildProcess[] = lanes.map((lane) => {
+    const upstream = upstreamProcess(config, bin, process.env, lane);
+    return spawn(process.execPath, upstream.args, { cwd: root, stdio: "inherit", env: upstream.env });
   });
 
   const gateway = createGateway({ ...config.gateway, log: (m) => console.warn(m) });
   gateway.listen(config.publicPort);
 
   let stopping = false;
+  const killChildren = () => {
+    for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+  };
   const stop = (code: number) => {
     if (stopping) return;
     stopping = true;
     gateway.close();
-    if (child.exitCode === null) child.kill("SIGTERM");
+    killChildren();
     setTimeout(() => process.exit(code), 5000).unref();
   };
-  child.on("exit", (code, signal) => {
-    console.error(`[gateway] graphql server exited (${signal ?? code}); stopping`);
-    stopping = true;
-    gateway.close(() => process.exit(code ?? 1));
-    setTimeout(() => process.exit(code ?? 1), 5000).unref();
-  });
+  children.forEach((child, i) =>
+    child.on("exit", (code, signal) => {
+      if (stopping) return;
+      console.error(`[gateway] ${lanes[i]} graphql server exited (${signal ?? code}); stopping`);
+      stopping = true;
+      killChildren();
+      gateway.close(() => process.exit(code ?? 1));
+      setTimeout(() => process.exit(code ?? 1), 5000).unref();
+    })
+  );
   gateway.on("error", (e) => {
     console.error("[gateway] cannot listen", e);
     stop(1);

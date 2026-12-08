@@ -37,6 +37,7 @@ import {
   DailyCaps,
   KeyedConcurrencyGate,
   SlidingWindowLimiter,
+  UploadLimits,
 } from './upload-limits';
 
 /** The bytes the controller handed to Pinata on its `n`th pin (a re-encode, never the upload). */
@@ -62,6 +63,8 @@ function setup(
     requireOrigin?: boolean;
     slots?: number;
     perClientSlots?: number;
+    perNetworkSlots?: number;
+    networkAttempts?: number;
     reservePercent?: number;
   } = {},
 ) {
@@ -81,6 +84,10 @@ function setup(
     perClientGate: new KeyedConcurrencyGate(opts.perClientSlots ?? 2),
     readingGate: new ConcurrencyGate(opts.slots ?? 1),
     perClientReadingGate: new KeyedConcurrencyGate(opts.perClientSlots ?? 2),
+    perNetworkReadingGate: new KeyedConcurrencyGate(opts.perNetworkSlots ?? 4),
+    networkAttempts: new SlidingWindowLimiter(opts.networkAttempts ?? 1000),
+    tryAttempt: UploadLimits.prototype.tryAttempt,
+    penalize: UploadLimits.prototype.penalize,
     returning: new ReturningClients(Buffer.alloc(32, 7), false),
     bodyTimeoutMs: 20_000,
     bodyDeadline: (length: number) => bodyDeadlineMs(length, 20_000),
