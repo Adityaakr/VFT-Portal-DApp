@@ -390,8 +390,10 @@ impl Env {
 /// folds, strips or reserves).
 fn unique(n: u32) -> (String, String) {
     // S3: `h` in place of `u`, which spelled the brand `usdc` at n = 10 893 (`zqusdc`, refused
-    // since RCC-01). No name of this alphabet contains a brand or ticker.
-    const ALPHABET: &[u8] = b"abcdefgjkpqshtxyz";
+    // since RCC-01). G4: `w` in place of `c`, which spelled the strong ticker `btc` at n = 800
+    // (`zqbtca`, refused since the stricter rules of RCC-02). No name of this alphabet contains a
+    // brand or ticker (checked over all 83 521 names).
+    const ALPHABET: &[u8] = b"abwdefgjkpqshtxyz";
     let mut s = String::from("zq");
     let mut n = n;
     for _ in 0..4 {
@@ -413,7 +415,8 @@ fn big_init(admin: u64) -> OldInit {
         website: link("w"),
         telegram: on("t.me"),
         twitter: on("x.com"),
-        discord: link("d"),
+        // G4 (RCC-05): Discord links must use Discord's hosts too.
+        discord: on("discord.gg"),
         tokenomics: link("k"),
     };
     assert!(init.external_links.website.as_ref().unwrap().len() == 256);
@@ -727,7 +730,8 @@ fn recheck_c_largest_metadata_fits_the_constructor_gas() {
 /// create the token with exactly the deposit, then `Kill` it with yourself as inheritor, and the
 /// deposit came back while the name stayed taken. Now the token has no `Kill` (owners' decision
 /// OD-6): the call is refused, the program lives on, and its deposit stays with it. The name is
-/// taken because the token exists, which is what the factory says.
+/// taken while the token is listed. G4: `RemoveMeme` frees it, so the admin can give a squatted
+/// name back (creating one still costs only the existential deposit and gas: accepted residual).
 #[test]
 fn recheck_c_a_name_is_squatted_for_gas_only() {
     let env = Env::new();
@@ -745,12 +749,20 @@ fn recheck_c_a_name_is_squatted_for_gas_only() {
     assert_eq!(env.sys.balance_of(token), ED, "its deposit stays with it");
     assert!(env.query::<bool>("NameTaken", "Pepe".to_string()));
     assert_eq!(env.query::<Vec<(u64, ActorId)>>("IdToAddress", ()), vec![(1, token)], "a live program is listed");
-    // The admin can delist it; the name stays taken because the token exists.
-    env.factory(ADMIN, "RemoveMeme", 1u64, 0).decode::<()>();
-    assert!(env.query::<bool>("NameTaken", "Pepe".to_string()));
     for (name, symbol, key) in [("Pepe", "PEPE2", "NameTaken"), ("Pepe Coin", "PPC", "NameTaken"), ("Frog", "PEPE", "SymbolTaken"), ("Frog", "P3P3", "SymbolTaken")] {
         env.create(CREATOR, &init(name, symbol, CREATOR), ED).assert_err(key);
     }
+    // G4 (RCC-08): the admin delists it and the name and symbol are free again (was: taken for
+    // good, because the token exists). The squatter's token lives on, unlisted.
+    env.factory(ADMIN, "RemoveMeme", 1u64, 0).decode::<()>();
+    assert!(!env.query::<bool>("NameTaken", "Pepe".to_string()));
+    assert!(!env.query::<bool>("SymbolTaken", "PEPE".to_string()));
+    let honest = env.create(CREATOR, &init("Pepe", "PEPE", CREATOR), ED);
+    let second = created_address(&honest);
+    assert_ne!(second, token);
+    assert_eq!(env.query::<Option<u64>>("MemeIdOf", second), Some(2));
+    assert_eq!(env.query::<Option<u64>>("MemeIdOf", token), None, "the delisted token is not the name's holder");
+    assert!(env.sys.is_active_program(token));
 }
 
 /// RCC-09, inverted. Was: the factory checked name, links and description only at creation, and

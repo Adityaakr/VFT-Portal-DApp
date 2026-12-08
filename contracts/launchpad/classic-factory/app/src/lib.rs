@@ -39,6 +39,15 @@
 //!   used instead.)
 //! - RCC-10: `MemeCoinsPage`, `AddressOf` and `MemeIdOf` answer in bounded gas; `MemeCoins` and
 //!   `IdToAddress` stay for the live interface's consumers but grow with the table.
+//!
+//! G3 review (stream G4-names):
+//! - RCC-08: `RemoveMeme` frees the delisted token's name and symbol, so a name squatted for the
+//!   price of one existential deposit can be given back by the admin (delisting stays instant
+//!   and announced, OD-6). The token program itself is untouched; once a look-alike is created
+//!   again, the delisted one is no longer the factory's (`MemeIdOf` answers `None` for it).
+//! - RCC-09: the token code applies the creation rules in its own constructor too, so a program
+//!   of this code id carries metadata the rules allow even when nobody created it through a
+//!   factory.
 #![no_std]
 
 extern crate alloc;
@@ -555,8 +564,9 @@ impl<'a> MemeFactoryService<'a> {
     }
 
     /// Admin: delists a token at once (owners' decision OD-6) and announces it with
-    /// `MemeRemoved`. The token program is untouched, and its name and symbol stay taken because
-    /// the token still exists (it has no `Kill`).
+    /// `MemeRemoved`. The token program is untouched. Its name and symbol are free again (RCC-08):
+    /// delisting is how a name held for squatting goes back to everyone, and a token the factory
+    /// no longer lists is not shown as the name's holder.
     #[export]
     pub fn remove_meme(&mut self, meme_id: u64) {
         let source = self.ensure_admin();
@@ -565,6 +575,8 @@ impl<'a> MemeFactoryService<'a> {
             let Some(meme) = st.memes.remove(&meme_id) else { panic!("MemeNotFound") };
             st.by_creator.remove(&(meme.creator, meme_id));
             st.by_address.remove(&meme.record.meme_program_id);
+            st.names.remove(&name_key(&meme.record.name));
+            st.symbols.remove(&symbol_key(&meme.record.symbol));
         }
         self.emit(Event::MemeRemoved { removed_by: source, meme_id });
     }
