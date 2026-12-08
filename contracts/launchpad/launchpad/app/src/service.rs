@@ -880,6 +880,15 @@ impl<'a> LaunchpadService<'a> {
         let _ = self.emit_event(event);
     }
 
+    /// Emits `event` and traps if it cannot be sent (RCB-08). One function for every such call,
+    /// so the call sites stay small (Gear's code-size limit).
+    #[inline(never)]
+    fn emit_or_trap(&mut self, event: Event) {
+        if self.emit_event(event).is_err() {
+            panic!("event");
+        }
+    }
+
     // ------------------------------------------------------------------ launch
 
     /// Spawns a new VFT with the launchpad as its only admin, minter and burner and opens its
@@ -1193,7 +1202,7 @@ impl<'a> LaunchpadService<'a> {
             st.owe(fee - to_reserve);
             st.close_payout(ActorId::zero(), creator);
         });
-        self.emit_event(Event::Launched {
+        self.emit_or_trap(Event::Launched {
             token,
             creator,
             name: meta.name,
@@ -1218,8 +1227,7 @@ impl<'a> LaunchpadService<'a> {
             snipe_window_blocks: config.snipe_window_blocks,
             snipe_max_buy_bps: config.snipe_max_buy_bps,
             creator_max_bps: config.creator_max_bps,
-        })
-        .expect("event");
+        });
 
         if buy_value > 0 {
             // The first buy runs through the same path as any other buy. Nothing may panic
@@ -1372,7 +1380,7 @@ impl<'a> LaunchpadService<'a> {
             // transfer sent without its reply deposit (RCA-06): reconcile.
             Err(CallError::Timeout) | Err(CallError::Decode) | Err(CallError::Unwaited) => {
                 self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
-                self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
+                self.emit_or_trap(Event::TradeStuck { token, seq: pending.seq });
                 return Err(LaunchpadError::TradeStuck);
             }
         };
@@ -1419,8 +1427,7 @@ impl<'a> LaunchpadService<'a> {
         let outcome = pending.reconcile_outcome(last_seq);
         let result = if outcome == Some(true) {
             self.commit_trade(token, &pending);
-            self.emit_event(Event::Reconciled { token, seq: pending.seq, committed: true })
-                .expect("event");
+            self.emit_or_trap(Event::Reconciled { token, seq: pending.seq, committed: true });
             Ok(true)
         } else if outcome == Some(false) {
             self.with_state_mut(|st| revert_trade(st, token, &pending));
@@ -1428,8 +1435,7 @@ impl<'a> LaunchpadService<'a> {
                 // Parked if below the existential deposit, which the runtime would drop (P2A-04).
                 self.pay_or_park(token, pending.trader, pending.vara_gross);
             }
-            self.emit_event(Event::Reconciled { token, seq: pending.seq, committed: false })
-                .expect("event");
+            self.emit_or_trap(Event::Reconciled { token, seq: pending.seq, committed: false });
             Ok(false)
         } else {
             return Err(LaunchpadError::Unreconcilable);
@@ -1870,8 +1876,7 @@ impl<'a> LaunchpadService<'a> {
             Ok(amount) => amount,
             Err(err) => return Err(err).into(),
         };
-        self.emit_event(Event::FeesClaimed { token, to: caller, amount, creator: true })
-            .expect("event");
+        self.emit_or_trap(Event::FeesClaimed { token, to: caller, amount, creator: true });
         CommandReply::new(Ok(amount)).with_value(amount)
     }
 
@@ -1900,8 +1905,7 @@ impl<'a> LaunchpadService<'a> {
             Ok(claimed) => claimed,
             Err(err) => return Err(err).into(),
         };
-        self.emit_event(Event::FeesClaimed { token, to: treasury, amount, creator: false })
-            .expect("event");
+        self.emit_or_trap(Event::FeesClaimed { token, to: treasury, amount, creator: false });
         if caller == treasury {
             return CommandReply::new(Ok(amount)).with_value(amount);
         }
@@ -1932,7 +1936,7 @@ impl<'a> LaunchpadService<'a> {
             Ok(amount) => amount,
             Err(err) => return Err(err).into(),
         };
-        self.emit_event(Event::PayoutClaimed { token, to: caller, amount }).expect("event");
+        self.emit_or_trap(Event::PayoutClaimed { token, to: caller, amount });
         CommandReply::new(Ok(amount)).with_value(amount)
     }
 
@@ -1963,7 +1967,7 @@ impl<'a> LaunchpadService<'a> {
             Err(err) => return Err(err).into(),
         };
         for (token, amount) in parked {
-            self.emit_event(Event::PayoutClaimed { token, to: caller, amount }).expect("event");
+            self.emit_or_trap(Event::PayoutClaimed { token, to: caller, amount });
         }
         CommandReply::new(Ok(total)).with_value(total)
     }
@@ -2142,7 +2146,7 @@ impl<'a> LaunchpadService<'a> {
             st.config = config.clone();
             st.config_version = st.config_version.wrapping_add(1);
         });
-        self.emit_event(Event::ConfigUpdated { setter: String::from(setter), config }).expect("event");
+        self.emit_or_trap(Event::ConfigUpdated { setter: String::from(setter), config });
     }
 
     /// Puts an admin change in the timelock: it can be applied `ADMIN_DELAY_BLOCKS` (24 hours)
@@ -2181,8 +2185,7 @@ impl<'a> LaunchpadService<'a> {
             st.queued_changes.push(queued.clone());
             queued
         });
-        self.emit_event(Event::ChangeQueued { id: queued.id, change: queued.change, eta: queued.eta })
-            .expect("event");
+        self.emit_or_trap(Event::ChangeQueued { id: queued.id, change: queued.change, eta: queued.eta });
         queued.id
     }
 
@@ -2212,11 +2215,11 @@ impl<'a> LaunchpadService<'a> {
                     st.pending_admin = nominee;
                     nominee
                 });
-                self.emit_event(Event::AdminNominated { admin: nominee }).expect("event");
+                self.emit_or_trap(Event::AdminNominated { admin: nominee });
             }
             change => self.update_config(change_name(&change), |c| apply_to_config(c, &change)),
         }
-        self.emit_event(Event::ChangeApplied { id }).expect("event");
+        self.emit_or_trap(Event::ChangeApplied { id });
     }
 
     /// Drops a queued change before it is applied. Admin only.
@@ -2228,7 +2231,7 @@ impl<'a> LaunchpadService<'a> {
             let at = st.queued_changes.iter().position(|q| q.id == id).unwrap_or_else(|| panic!("ChangeNotFound"));
             st.queued_changes.remove(at);
         });
-        self.emit_event(Event::ChangeCancelled { id }).expect("event");
+        self.emit_or_trap(Event::ChangeCancelled { id });
     }
 
     /// Withdraws a pending admin nomination at once: it only takes power away, so it needs no
@@ -2238,7 +2241,7 @@ impl<'a> LaunchpadService<'a> {
         ensure_no_value();
         self.ensure_admin();
         self.with_state_mut(|st| st.pending_admin = None);
-        self.emit_event(Event::AdminNominated { admin: None }).expect("event");
+        self.emit_or_trap(Event::AdminNominated { admin: None });
     }
 
     /// Changes waiting out the timelock, oldest first (lapsed ones included until the next
@@ -2263,9 +2266,9 @@ impl<'a> LaunchpadService<'a> {
             core::mem::take(&mut st.queued_changes)
         });
         for q in dropped {
-            self.emit_event(Event::ChangeCancelled { id: q.id }).expect("event");
+            self.emit_or_trap(Event::ChangeCancelled { id: q.id });
         }
-        self.emit_event(Event::AdminAccepted { admin }).expect("event");
+        self.emit_or_trap(Event::AdminAccepted { admin });
     }
 
     /// Pauses or resumes buys and launches. Not timelocked: an emergency pause, and the resume
@@ -2276,7 +2279,7 @@ impl<'a> LaunchpadService<'a> {
         ensure_no_value();
         self.ensure_admin();
         self.with_state_mut(|st| st.set_paused(paused, exec::block_height()));
-        self.emit_event(Event::BuysPausedSet { paused }).expect("event");
+        self.emit_or_trap(Event::BuysPausedSet { paused });
     }
 
     #[export]
@@ -2339,7 +2342,7 @@ impl<'a> LaunchpadService<'a> {
             // transfer sent without its reply deposit (RCA-06): reconcile.
             Err(CallError::Timeout) | Err(CallError::Decode) | Err(CallError::Unwaited) => {
                 self.with_state_mut(|st| mark_stuck(st, token, pending.seq));
-                self.emit_event(Event::TradeStuck { token, seq: pending.seq }).expect("event");
+                self.emit_or_trap(Event::TradeStuck { token, seq: pending.seq });
                 return Err(LaunchpadError::TradeStuck);
             }
         };
@@ -2391,7 +2394,7 @@ impl<'a> LaunchpadService<'a> {
             // created before the await, so this never grows the table (G3 N-4).
             if pending.side == Side::Buy {
                 if let Some(bought) = st.snipe_bought.get_mut(&(token, pending.trader)) {
-                    *bought = bought.saturating_add(pending.tokens);
+                    bought.tokens = bought.tokens.saturating_add(pending.tokens);
                 }
             }
             if redeemed {
@@ -2405,7 +2408,7 @@ impl<'a> LaunchpadService<'a> {
             self.with_state(|st| (st.launch(&token).sold(), st.launch(&token).escrow));
         match pending.side {
             Side::Buy => {
-                self.emit_event(Event::Bought {
+                self.emit_or_trap(Event::Bought {
                     token,
                     seq: pending.seq,
                     trader: pending.trader,
@@ -2415,12 +2418,11 @@ impl<'a> LaunchpadService<'a> {
                     sold_after,
                     escrow_after,
                     price_after_e18: receipt.price_after_e18,
-                })
-                .expect("event");
+                });
             }
             Side::Sell => {
                 let deferred = self.pay_seller(token, pending);
-                self.emit_event(Event::Sold {
+                self.emit_or_trap(Event::Sold {
                     token,
                     seq: pending.seq,
                     trader: pending.trader,
@@ -2431,12 +2433,11 @@ impl<'a> LaunchpadService<'a> {
                     sold_after,
                     escrow_after,
                     price_after_e18: receipt.price_after_e18,
-                })
-                .expect("event");
+                });
             }
         }
         if let Some(event) = ready_event {
-            self.emit_event(event).expect("event");
+            self.emit_or_trap(event);
         }
         receipt
     }

@@ -16,9 +16,11 @@ sails-rs = { workspace = true, features = ["build"] }
 launchpad = { path = ".", features = ["wasm-binary"] }
 launchpad-client = { path = "client" }
 tokenator-vft = { path = "../vft", features = ["wasm-binary"] }
+classic-factory = { path = "../classic-factory", features = ["wasm-binary"] }
 test-proxy = { path = "../test-programs/proxy", features = ["wasm-binary"] }
 sails-rs = { workspace = true, features = ["gtest"] }
 gtest.workspace = true
+gear-core.workspace = true
 tokio.workspace = true
 parity-scale-codec.workspace = true
 

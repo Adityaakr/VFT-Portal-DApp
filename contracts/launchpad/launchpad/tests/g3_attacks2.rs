@@ -143,6 +143,15 @@ async fn stall_deposit(h: &Harness, token: ActorId, msgs: u32) -> bool {
     !info.liquidity_added && lp.is_zero() && in_pair == U256::from(info.pool_vara)
 }
 
+/// Where `stall_deposit` stops processing, in messages. Only a window of one or two counts
+/// strands the pool, and where it falls moves with the gas every message uses: the counts G3
+/// used first (so a build that strands the pool at one of them tests the same scenario as
+/// before), then every count in a wide range (the mainnet RivrDEX build strands it at 64 since the
+/// G4 size pass).
+fn stall_starts() -> impl Iterator<Item = u32> {
+    [40u32, 50, 60, 70, 80, 90, 100, 110, 120].into_iter().chain(20..=160)
+}
+
 /// A launch sold out by three holders and driven to `AddLiquidity`.
 async fn three_holder_launch(h: &Harness, name: &str, symbol: &str) -> ActorId {
     let system = h.system();
@@ -168,7 +177,7 @@ fn solvent(h: &Harness, liab: u128, what: &str) {
 #[tokio::test]
 async fn g3_reclaim_after_unwind_is_shared_pro_rata() {
     let mut found = None;
-    for start in [40u32, 50, 60, 70, 80, 90, 100, 110, 120] {
+    for start in stall_starts() {
         let h = setup_with(|c| {
             c.graduation_timeout_blocks = 600;
             c.graduation.stuck_timeout_blocks = 700;
@@ -270,7 +279,7 @@ async fn g3_reclaim_after_unwind_is_shared_pro_rata() {
 #[tokio::test]
 async fn g3_reclaim_two_stuck_launches_attribution() {
     let mut found = None;
-    'outer: for s1 in [40u32, 50, 60, 70, 80, 90, 100, 110, 120] {
+    'outer: for s1 in stall_starts() {
         let h = setup_with(|c| {
             c.graduation_timeout_blocks = 600;
             c.graduation.stuck_timeout_blocks = 700;
@@ -280,13 +289,27 @@ async fn g3_reclaim_two_stuck_launches_attribution() {
         if !stall_deposit(&h, a, s1).await {
             continue;
         }
-        for s2 in [40u32, 50, 60, 70, 80, 90, 100, 110, 120] {
-            let b = h.launch(&format!("Beta Stuck {s2}"), &format!("BS{s2}")).await;
+        for (i, s2) in stall_starts().enumerate() {
+            // G3's names for G3's counts; the range after them repeats some counts.
+            let n = if i < 9 { s2 } else { 1_000 + s2 };
+            let b = h.launch(&format!("Beta Stuck {n}"), &format!("BS{n}")).await;
+            // Each try sells out a new launch.
+            h.system().mint_to(HOLDER3, vara(1_000));
             h.buy(b, HOLDER3, vara(1_000)).await;
             drive_to(&h, b, GradStep::AddLiquidity).await;
             if stall_deposit(&h, b, s2).await {
                 found = Some((h, a, b));
                 break 'outer;
+            }
+            // A try that did not strand its pool can leave its deposit unsettled: that wVARA is
+            // in motion (`wvara_pending`), and while it is, no launch's `Reclaim` books returned
+            // wVARA (C-01). Settle it, so that only A and B are off the books.
+            let t = h.info(b).await;
+            if t.state == LaunchState::Graduating && !t.liquidity_added {
+                let system = h.system();
+                system.run_to_block((t.deposit_sent_at + PAIR_SETTLE + 1).max(system.block_height() + 1));
+                let settled = grad(&h, b).await;
+                println!("G3 TWO: try {s2} left its deposit in motion; Graduate after the settle wait -> {settled:?}");
             }
         }
     }

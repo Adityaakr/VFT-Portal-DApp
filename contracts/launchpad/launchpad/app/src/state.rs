@@ -493,15 +493,33 @@ impl Launch {
     }
 }
 
-/// One account's payout book for one launch: VARA parked for it, and how many value sends to it
-/// still await their reply. An entry with both at zero is removed.
+/// One account's entry under one launch. The value of three maps, each using its own fields:
+/// `payouts` (`parked`, `in_flight`), `redemptions` (`tokens`, `paid`) and `snipe_bought`
+/// (`tokens`). One type, so the three maps share one copy of the B-tree code: each value type
+/// adds its own, and the program must stay under Gear's code-size limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Payout {
+pub struct Book {
+    /// `payouts`: VARA parked for the account. An entry with this and `in_flight` at zero is
+    /// removed.
     pub parked: u128,
+    /// `payouts`: value sends to the account still awaiting their reply.
     pub in_flight: u32,
+    /// `redemptions`: curve tokens it redeemed after the unwind. `snipe_bought`: curve tokens it
+    /// bought inside the anti-snipe window.
+    pub tokens: U256,
+    /// `redemptions`: reclaimed VARA already paid to it for them.
+    pub paid: u128,
 }
 
-impl Payout {
+/// One account's payout book for one launch: VARA parked for it, and how many value sends to it
+/// still await their reply.
+pub type Payout = Book;
+
+/// What one account redeemed from a launch whose pool was written off (RCA-04).
+pub type Redemption = Book;
+
+impl Book {
+    /// A `payouts` entry that holds nothing and awaits nothing.
     pub fn is_empty(&self) -> bool {
         self.parked == 0 && self.in_flight == 0
     }
@@ -519,8 +537,8 @@ pub struct State {
     /// Curve tokens each wallet bought from a launch inside its anti-snipe window:
     /// `(launch, wallet) -> tokens` (G3 N-4). The entry is created before the buy's await, so its
     /// continuation only updates it; entries of a launch whose window ended are pruned a few at a
-    /// time by later trades on that launch (`prune_snipe`).
-    pub snipe_bought: BTreeMap<(ActorId, ActorId), U256>,
+    /// time by later trades on that launch (`prune_snipe`). Only `Book::tokens` is used.
+    pub snipe_bought: BTreeMap<(ActorId, ActorId), Book>,
     /// Every launch, `Spawning` ones included. Ordered maps and sets throughout: a hash table
     /// rebuilds itself when full, and an insert that has to rebuild it after an await can starve
     /// a message whose tokens or VARA already moved (re-check of 2026-12-04, RCB-02, RCB-09).
@@ -563,14 +581,16 @@ pub struct State {
     /// Sum of every launch's `pool_written_off`: wVARA that RivrDEX may return to the launchpad
     /// for a launch other than the one asking (G3 N-2).
     pub written_off_total: u128,
-    /// Value sends awaiting their reply: (launch, recipient, amount). A bounce (error reply,
-    /// value returned) re-credits the amount as a pending payout.
-    pub payouts_in_flight: BTreeMap<MessageId, (ActorId, ActorId, u128)>,
-    /// wVARA mints and burns awaiting their reply: (launch, operation, amount). They are booked
+    /// Value sends awaiting their reply: (launch, `Tracked::To(recipient)`, amount). A bounce
+    /// (error reply, value returned) re-credits the amount as a pending payout.
+    pub payouts_in_flight: BTreeMap<MessageId, (ActorId, Tracked, u128)>,
+    /// wVARA mints and burns awaiting their reply: (launch, `Tracked::Op(operation)`, amount).
+    /// Its own map, so a scan for a launch's wVARA operation never walks value sends; the same
+    /// value type as `payouts_in_flight`, so the two share their code. They are booked
     /// in `handle_reply`, which runs even when the sending continuation is starved of gas, so a
     /// mint can never sit unbooked in the shared wVARA balance. A `BTreeMap`: no insert has to
     /// rebuild a table.
-    pub wvara_in_flight: BTreeMap<MessageId, (ActorId, WvaraOp, u128)>,
+    pub wvara_in_flight: BTreeMap<MessageId, (ActorId, Tracked, u128)>,
     /// Curve tokens each account redeemed from a launch whose pool was written off, and the
     /// reclaimed VARA already paid to it: `(account, launch) -> Redemption` (RCA-04).
     pub redemptions: BTreeMap<(ActorId, ActorId), Redemption>,
@@ -587,6 +607,15 @@ pub struct State {
     pub next_change_id: u64,
 }
 
+/// What a message awaiting its reply is for: a value send to an account (`payouts_in_flight`)
+/// or a wVARA operation (`wvara_in_flight`). One type for both maps' values, so their code is
+/// shared (Gear's code-size limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tracked {
+    To(ActorId),
+    Op(WvaraOp),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WvaraOp {
     /// Pool VARA wrapped at `WrapVara`.
@@ -595,15 +624,6 @@ pub enum WvaraOp {
     Unwrap,
     /// A written-off pool that RivrDEX returned, unwrapped for the launch's holders by `Reclaim`.
     Reclaim,
-}
-
-/// What one account redeemed from a launch whose pool was written off (RCA-04).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Encode, Decode, TypeInfo)]
-pub struct Redemption {
-    /// Curve tokens it redeemed after the unwind.
-    pub tokens: U256,
-    /// Reclaimed VARA already paid to it for them.
-    pub paid: u128,
 }
 
 /// A wVARA balance read and what the books said around it: `churn_before` is
@@ -676,7 +696,7 @@ impl State {
 
     /// What `wallet` bought from `token` inside its anti-snipe window.
     pub fn snipe_bought_by(&self, token: ActorId, wallet: ActorId) -> U256 {
-        self.snipe_bought.get(&(token, wallet)).copied().unwrap_or_default()
+        self.snipe_bought.get(&(token, wallet)).map(|b| b.tokens).unwrap_or_default()
     }
 
     /// Drops up to `max` window entries of `token`; called once its window has ended, before an
@@ -765,7 +785,7 @@ impl State {
             self.written_off_total = self.written_off_total.saturating_sub(amount);
         }
         self.pend_wvara(amount);
-        self.wvara_in_flight.insert(id, (token, op, amount));
+        self.wvara_in_flight.insert(id, (token, Tracked::Op(op), amount));
     }
 
     /// Creates `to`'s payout entry for `token` if it has none. Called before a trade's or a
@@ -795,7 +815,7 @@ impl State {
     pub fn track_payout_sent(&mut self, id: MessageId, token: ActorId, to: ActorId, amount: u128) {
         let entry = self.payouts.entry((to, token)).or_default();
         entry.in_flight = entry.in_flight.saturating_add(1);
-        self.payouts_in_flight.insert(id, (token, to, amount));
+        self.payouts_in_flight.insert(id, (token, Tracked::To(to), amount));
     }
 
     /// Whether a value send to `to` for `token` still awaits its reply.
@@ -836,7 +856,8 @@ impl State {
     /// reply means the operation was reverted (and any value returned), so nothing is booked.
     /// `value` is the native value the reply carried.
     pub fn on_reply(&mut self, reply_to: MessageId, is_error: bool, value: u128) {
-        if let Some((token, to, amount)) = self.payouts_in_flight.remove(&reply_to) {
+        // Each map holds only its own kind of `Tracked`.
+        if let Some((token, Tracked::To(to), amount)) = self.payouts_in_flight.remove(&reply_to) {
             // The entry exists while its send is in flight (see `track_payout_sent`): nothing
             // here allocates.
             if let Some(entry) = self.payouts.get_mut(&(to, token)) {
@@ -849,7 +870,7 @@ impl State {
                 self.close_payout(token, to);
             }
         }
-        if let Some((token, op, amount)) = self.wvara_in_flight.remove(&reply_to) {
+        if let Some((token, Tracked::Op(op), amount)) = self.wvara_in_flight.remove(&reply_to) {
             self.unpend_wvara(amount);
             if !is_error {
                 self.book_wvara_op(token, op, amount, value);
@@ -1044,12 +1065,12 @@ mod tests {
         st.owe(1_000);
         let (mint, failed, burn) = (MessageId::from(1u64), MessageId::from(2u64), MessageId::from(3u64));
 
-        st.wvara_in_flight.insert(failed, (token, WvaraOp::Wrap, 600));
+        st.wvara_in_flight.insert(failed, (token, Tracked::Op(WvaraOp::Wrap), 600));
         assert!(st.wvara_op_pending(&token));
         st.on_reply(failed, true, 0);
         assert!(!st.wvara_op_pending(&token) && !st.launch(&token).wrapped, "a reverted mint books nothing");
 
-        st.wvara_in_flight.insert(mint, (token, WvaraOp::Wrap, 600));
+        st.wvara_in_flight.insert(mint, (token, Tracked::Op(WvaraOp::Wrap), 600));
         st.on_reply(mint, false, 0);
         let l = st.launch(&token);
         assert!(l.wrapped);
@@ -1169,13 +1190,13 @@ mod tests {
         let (a, b) = (MessageId::from(1u64), MessageId::from(2u64));
         st.track_payout_sent(a, token, to, 10);
         st.track_payout_sent(b, token, to, 20);
-        assert_eq!(st.payouts[&(to, token)], Payout { parked: 50, in_flight: 2 });
+        assert_eq!(st.payouts[&(to, token)], Payout { parked: 50, in_flight: 2, ..Payout::default() });
         assert_eq!(st.take_parked(token, to), 50);
-        assert_eq!(st.payouts[&(to, token)], Payout { parked: 0, in_flight: 2 }, "a send is still in flight");
+        assert_eq!(st.payouts[&(to, token)], Payout { parked: 0, in_flight: 2, ..Payout::default() }, "a send is still in flight");
         st.on_reply(a, false, 0);
         assert!(st.payouts.contains_key(&(to, token)));
         st.on_reply(b, true, 0);
-        assert_eq!(st.payouts[&(to, token)], Payout { parked: 20, in_flight: 0 });
+        assert_eq!(st.payouts[&(to, token)], Payout { parked: 20, in_flight: 0, ..Payout::default() });
         assert_eq!(st.take_parked(token, to), 20);
         assert!(st.payouts.is_empty(), "an empty entry is removed");
         assert_eq!(st.total_liabilities, 0);

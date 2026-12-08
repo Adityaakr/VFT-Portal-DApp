@@ -13,6 +13,8 @@ rust-version = "1.91.0"
 [workspace.dependencies]
 gstd = "=1.10.0"
 gtest = "=1.10.0"
+# The version gtest already uses; `launchpad/tests/code_size.rs` instruments the wasm with it.
+gear-core = "=1.10.0"
 gclient = "=1.10.0"
 sails-rs = "=0.10.2"
 sails-client-gen = "=0.10.2"

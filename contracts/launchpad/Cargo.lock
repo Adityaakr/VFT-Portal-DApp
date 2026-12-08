@@ -3097,6 +3097,8 @@ dependencies = [
 name = "launchpad"
 version = "0.1.0"
 dependencies = [
+ "classic-factory",
+ "gear-core",
  "gtest",
  "launchpad",
  "launchpad-app",
