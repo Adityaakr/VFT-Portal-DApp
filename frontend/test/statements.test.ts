@@ -29,7 +29,7 @@ describe('re-check RCF-01: a stuck launch says what an unwind writes off, where 
 describe('re-check RCF-09 / M-11: statements no stronger than the code', () => {
 	it('anti-snipe caps are per wallet, the pause stops the window, and the creator cap binds one wallet', () => {
 		expect(LAUNCH_FEE_AND_CAPS).not.toMatch(/one buy may take only/)
-		expect(LAUNCH_FEE_AND_CAPS).toMatch(/each wallet may buy only a capped share of the curve in total; while buys are paused the window’s clock stops, and no launch can be created/)
+		expect(LAUNCH_FEE_AND_CAPS).toMatch(/each wallet may buy only a capped share of the curve in total; while buys are paused the window’s clock stops, and no new launch is accepted/)
 		expect(LAUNCH_FEE_AND_CAPS).toMatch(/The caps bind wallets, not people/)
 	})
 

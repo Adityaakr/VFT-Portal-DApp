@@ -118,7 +118,10 @@ and issue no LP. Today only the admin can give it back (`SetLock(Paused)` then `
 For our launchpad that is most of a launch's raise: about five sixths of it is the pool. Our
 contract records the amount, waits `stuck_timeout_blocks` (7 days by default), and only then lets
 anyone unwind the launch; if the pool comes back later anyone can book it to the launch with
-`Reclaim`, and every holder gets a share. But it comes back only if someone at RivrDEX acts.
+`Reclaim`, and every holder gets a share. But it comes back only if someone at RivrDEX acts, and
+it should leave the pair itself (`SetLock(Paused)` then `RecoverPaused` to our launchpad): our
+contract books what leaves the launch's own pair. A return from another account, in VARA or by a
+swap is booked only while no other launch's pool is kept.
 
 **What we ask:**
 

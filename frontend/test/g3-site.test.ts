@@ -86,7 +86,7 @@ describe('G3-FE-04: the graduation terms are part of what a creator reviews and 
 
 	it('the launch screen and the token page show each launch’s own figures', () => {
 		expect(graduationTermsText({ graduationTimeoutBlocks: DAY_BLOCKS, listingDeadlineBlocks: 7 * DAY_BLOCKS, stuckTimeoutBlocks: 7 * DAY_BLOCKS })).toBe(
-			'if a graduation step fails before the pool reaches RivrDEX, anyone can unwind 28,800 blocks (about 24 hours) after the first failure · if the pool has not reached RivrDEX 201,600 blocks (about 7 days) after the curve sold out, later by any blocks a graduation call that could not finish held the launch, it is no longer listed and anyone can unwind · if the RivrDEX pair keeps the pool, anyone can unwind 201,600 blocks (about 7 days) after that, or at once if the pool has been booked back in full'
+			'if a graduation step fails before the pool reaches RivrDEX, anyone can unwind 28,800 blocks (about 24 hours) after the first failure · if the pool has not reached RivrDEX 201,600 blocks (about 7 days) after the curve sold out, later while graduation calls are refused because another call holds the launch (each refusal adds the time since the previous one, up to about an hour), it is no longer listed and anyone can unwind · if the RivrDEX pair keeps the pool, anyone can unwind 201,600 blocks (about 7 days) after that, or at once if the pool has been booked back in full'
 		)
 		expect(src('components/sections/tokens/create-token/confirm.tsx')).toMatch(/label="Graduation deadlines"[\s\S]{0,80}graduationTermsText\(curveConfig\)/)
 		const view = src('components/sections/tokens/curve/curve-token-view.tsx')
@@ -96,7 +96,7 @@ describe('G3-FE-04: the graduation terms are part of what a creator reviews and 
 
 	it('the hashed terms no longer state a fixed 7 days as the rule, only as the default', () => {
 		expect(GRADUATION_DELAY_RISK).not.toMatch(/7 days after it sold out, anyone can unwind/)
-		expect(GRADUATION_DELAY_RISK).toMatch(/7 days after it sold out with the default settings, later by any such blocks; the launch screen and the token page show each launch’s own/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/7 days after it sold out with the default settings, later by any such refusals; the launch screen and the token page show each launch’s own/)
 		expect(STUCK_POOL_RISK).toMatch(/7 days with the default settings/)
 		expect(termsText()).toMatch(/Each launch keeps the graduation timeout, listing deadline and stuck timeout it was created with/)
 	})

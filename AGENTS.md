@@ -92,10 +92,12 @@ is Classic only.
 6. A graduation that keeps failing before the deposit can be **unwound**
    `graduation_timeout_blocks` after its first failure, and any launch whose pool is not
    deposited (Ready included) `listing_deadline_blocks` after it became Ready, whatever delayed
-   it, plus `listing_extension`: the blocks a message that could not finish its step held the
-   launch while another `Graduate` was refused (`GraduationInProgress`, now an error reply), so
-   starving a launch never brings its unwind closer. From then on `Graduate` refuses the steps
-   before the deposit (`ListingDeadlinePassed`).
+   it, plus `listing_extension`: each time a message that could not finish its step held the
+   launch while another `Graduate` was refused (`GraduationInProgress`, an error reply), the
+   blocks since the previous such contest, at most `CONTEST_GAP_CAP_BLOCKS` (1,200; G5-A1).
+   Contesting every `Graduate` keeps the deadline away while someone pays for it (a delay, of an
+   unwind too); contesting only some lets the others list the launch. From then on `Graduate`
+   refuses the steps before the deposit (`ListingDeadlinePassed`).
    The pool VARA comes back and holders redeem the escrow pro-rata, without a fee. A launch whose
    pair kept the pool (`Stuck`) waits `stuck_timeout_blocks`, or none once `Reclaim` has booked
    all of its pool; VARA reclaimed after an unwind is claimed with `ClaimReclaimed`. A Graduate
@@ -262,7 +264,8 @@ harder:
 Known risks and their status. Findings about them are welcome, especially where the status is
 wrong; each row's status is the record's (`docs/audit-2026-12-03-fixes.md`, sections 1, 2 and
 "Re-check of 2026-12-04"), in its vocabulary. G3's own findings (N-1 to N-8 and the rest) and
-what the G4 round did about each are in the record's last section.
+what the G4 round did about each are in the record's section "G3 review of 2026-12-06"; G5's
+(G5-A1 to G5-FE-09) and what the G6 round did, in its last section.
 
 | Risk | Status | Where |
 |---|---|---|
@@ -270,8 +273,8 @@ what the G4 round did about each are in the record's last section.
 | Curve tokens cannot be sent between wallets before graduation | Accepted (design) | record §4 |
 | RivrDEX's admin key can migrate a pool, recover a paused pair or re-point the factory | Not fixed (third party): no mainnet launch with real funds until RivrDEX's admin is a timelocked multisig (OD-5 (i)) | C-02, RCA-08; `docs/rivrdex-asks.md` |
 | A third party keeps a RivrDEX pair busy with dust: the deposit is retried, never failed, but kept up until the listing deadline it ends in an unwind (not only a delay); at BurnLp the burn is deferred and the launch lists | Not fixed (G3: partly closed; the keeper no longer forces the unwind, N-1) | RCA-01, RCA-05, N-1 |
-| Someone paying gas every block delays one launch's graduation for as long as they pay (other launches go on); the blocks their message holds the launch while a `Graduate` is refused move its listing deadline, so it never brings the unwind closer | Not fixed (G3 closed the global part; the per-launch delay is OD-3's trade-off, N-5) | H-01, RCA-02, RCA-03, RCD-04, N-5 |
-| In `Stuck`, the wVARA the pair kept is written off at the first unwind; `Reclaim` books back at most what has left the launch's own pair since, and with two launches Stuck at once and RivrDEX's admin sending one pool elsewhere, whichever is booked first may take the other's | Not fixed (OD-4 (b): own timeout, no keeper unwind, `Reclaim`; N-3 case (b) disclosed) | H-02, RCA-04, RCF-01, N-2, N-3 |
+| Someone paying for a message that holds the launch each time a `Graduate` is sent delays one launch's graduation for as long as they pay (other launches go on). Each refused `Graduate` moves the listing deadline by the blocks since the previous one (at most 1,200), so contesting only some, such as the keeper's, cannot force the unwind; contesting every one also delays an unwind while it lasts | Not fixed (G3 closed the global part; the per-launch delay is OD-3's trade-off, N-5; G5-A1 fix written / tested in G6, not re-reviewed) | H-01, RCA-02, RCA-03, RCD-04, N-5, G5-A1 |
+| In `Stuck`, the wVARA the pair kept is written off at the first unwind; `Reclaim` books back what has left the launch's own pair since, or the launchpad's wVARA above its books and every other written-off pool (G5-A2), and with two launches Stuck at once and RivrDEX's admin sending one pool elsewhere, whichever is booked first may take the other's | Not fixed (OD-4 (b): own timeout, no keeper unwind, `Reclaim`; N-3 case (b) disclosed; G5-A2 fix written / tested in G6, not re-reviewed) | H-02, RCA-04, RCF-01, N-2, N-3, G5-A2 |
 | Payouts below the existential deposit are parked per (account, launch); a partial sell below it is refused, and 150,000 dust exits added about 3 Ggas to a sell in G3's run | Not fixed (Critical; G3 closed it on `1d7f4a1`, the record moves it after the next review) | P2A-12, RCB-02 |
 | The contract has no withdrawal path: the reserve and planck rounding stay in it | Accepted (owners, 2026-12-04) | P2A-06, P2C-17 |
 | Whoever drives UnlockTransfers can trade first on the DEX; sandwiching is bounded by the buyer's slippage | Accepted (owners, 2026-12-04) | record §4 |

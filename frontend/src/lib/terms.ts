@@ -12,6 +12,11 @@
  * v5 (2026-12-08, G3 review): the listing deadline and the stuck timeout are named as terms each
  * launch freezes and shows, not as a fixed 7 days; an unwind redeems what the launch still holds,
  * not "all the VARA it raised" (G3-FE-04, G3-FE-07, RCF-09).
+ * v6 (2026-12-08, G5 review): how refused graduation calls move the listing deadline and that
+ * they can also delay an unwind (G5-A1); what `Reclaim` books (G5-A2); which small payouts add
+ * up across launches (G5-FE-03);
+ * a launch sent just before a pause (G5-A3); the graduation terms among the admin's changes
+ * (G5-FE-06). The v5 label had been on two different texts (G5-FE-06).
  */
 import {
 	ADMIN_POWERS,
@@ -28,7 +33,7 @@ import {
 } from './curve/disclosures'
 import { formatBps } from './curve/terms'
 
-export const TERMS_VERSION = 'tokenator-curve-terms-v5'
+export const TERMS_VERSION = 'tokenator-curve-terms-v6'
 
 export const TERMS_SECTIONS: readonly (readonly [string, readonly string[]])[] = [
 	[

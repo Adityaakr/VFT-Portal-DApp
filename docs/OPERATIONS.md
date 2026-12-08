@@ -245,12 +245,16 @@ issued no LP. Holders cannot trade; the pool comes back only if RivrDEX's admin 
    at once when `Reclaim` has booked the whole pool back.
 2. **Same day:** write to RivrDEX with the pair id, the launch's token id, the amount kept
    (`pool_vara`) and the block of the failed deposit, and ask them to return it to the
-   launchpad. Use message 2 of `docs/rivrdex-asks.md` for the background.
+   launchpad **from the pair itself** (`Pair.SetLock(Paused)` then `RecoverPaused` to the
+   launchpad): `Reclaim` books what leaves the launch's own pair. VARA, wVARA from another
+   account or a swap is booked only while no other launch's pool is written off (G5-A2, G5-A4).
+   Use message 2 of `docs/rivrdex-asks.md` for the background.
 3. Tell holders on the token page's channel what happened and that the team has asked RivrDEX.
 4. **If RivrDEX returns the pool before the timeout**, call `Reclaim(token)` (anyone can; stream
    S2) to book it back to the launch, then `Graduate` or `Unwind` as the launch's state allows.
-   `Reclaim` books at most what the launch's own pair has dropped by since the write-off, and
-   never more than the launchpad's wVARA above its books (G3 N-3). With two `Stuck` launches,
+   `Reclaim` books what the launch's own pair has dropped by since the write-off (G3 N-3), or
+   the launchpad's wVARA above its books and above every other launch's written-off pool
+   (G5-A2), and never more than the launchpad's wVARA above its books. With two `Stuck` launches,
    ask RivrDEX which pool it returned and reclaim that launch first: if RivrDEX's admin sent one
    launch's wVARA elsewhere and returned the other's, the contract cannot tell them apart, and a
    `Reclaim` of the first would book the second's pool (G3 N-3 case (b), disclosed in the terms).
@@ -261,32 +265,39 @@ issued no LP. Holders cannot trade; the pool comes back only if RivrDEX's admin 
 
 **A launch held or obstructed by a third party (RCD-04, RCA-01, G3 N-1).** The keeper drives a
 graduation one step per message. Someone can get in its way in two ways: by holding the launch
-with their own message every block (the keeper's `Graduate` panics `GraduationInProgress`), or by
-keeping the RivrDEX pair busy with a dust operation so the pair refuses the deposit
-(`GraduationRetry` at `AddLiquidity`). Neither loses VARA; both delay the listing. Holding the
-launch never brings the unwind closer: every block in which a message that could not finish its
-step held the launch while another `Graduate` was refused moves the listing deadline one block
-later (`listing_extension`, G3 N-5), so it only costs the griefer gas for as long as they keep it
-up (about 0.64 VARA a block in the G3 review's node run). The residual: while someone pays that,
-the launch neither lists nor reaches its listing deadline, so holders wait (a launch whose own
-step failed can still be unwound after its graduation timeout). Whether the refused `Graduate`
-carried enough gas is not checked: a gas check the gas estimator can pass is not possible in the
-contract. Keeping the pair busy does not move the deadline: a
-pair obstruction that lasts until the listing deadline (`listing_deadline_blocks` after `Ready`,
-7 days by default, plus `listing_extension`) ends in an unwind.
+with an underfunded message of their own ordered before each `Graduate` (the keeper's is refused
+with the typed error `GraduationInProgress`), or by keeping the RivrDEX pair busy with a dust
+operation so the pair refuses the deposit (`GraduationRetry` at `AddLiquidity`). Neither loses
+VARA; both delay the listing. Each refused `Graduate` (a contest) moves the listing deadline by the
+blocks since the previous contest, at most 1,200 (`listing_extension`, `CONTEST_GAP_CAP_BLOCKS`;
+G3 N-5, G5-A1). Whoever contests every `Graduate` keeps the deadline away for as long as they pay
+(about 0.64 VARA a contest in the G3 review's node run): the launch neither lists nor reaches its
+deadline, so holders wait. Whoever contests only some of them cannot run the launch into its
+deadline: the others list it. Until G6 a contest moved the deadline one block, and contesting only
+the keeper's hourly probe forced the unwind for about 1,700 VARA (G5-A1). The residual: the same
+contests, once an hour, keep the deadline away while the pair is kept busy, so a third party who
+pays for both can delay an unwind too (a launch whose own step failed can still be unwound after
+its graduation timeout). Whether the refused `Graduate` carried enough gas is not checked: a gas
+check the gas estimator can pass is not possible in the contract. Keeping the pair busy does not
+move the deadline: a pair obstruction that lasts until the listing deadline
+(`listing_deadline_blocks` after `Ready`, 7 days by default, plus `listing_extension`) ends in an
+unwind.
 
 What the keeper does on its own:
 - Its tip doubles per lost race up to 5 % of the launch's daily share (`KEEPER_TIP_SHARE_BPS`),
   and starts again from the base tip each UTC day and whenever the launch moves. A pair refusal
   does not raise the tip: ordering does not help against it.
 - A launch that spent its daily share (`KEEPER_LAUNCH_BUDGET_VARA`) is held, but still gets one
-  `Graduate` at the base tip an hour, so the keeper comes back when the griefer stops.
-- A launch whose deposit the pair keeps refusing is never held: past its share it gets a
-  `Graduate` at the base tip every `KEEPER_VETO_PACE_BLOCKS` blocks from the global budget (once
-  an hour when only a quarter of the global budget is left).
+  `Graduate` at the base tip every 1,100 blocks (about an hour), so the keeper comes back when the
+  griefer stops.
+- A launch whose deposit the pair keeps refusing, or whose `Graduate` other messages keep holding
+  (contests, G5-A1), is never held: past its share it gets a `Graduate` at the base tip every
+  `KEEPER_VETO_PACE_BLOCKS` blocks from the global budget (every 1,100 blocks when only a quarter
+  of the global budget is left, under the contract's 1,200-block cap per contest).
 - At the listing deadline, if the launch was obstructed in the last 24 h, the keeper does not
   unwind it: it logs `ALERT PAGE` hourly and unwinds only 24 h after the last obstruction. The
-  memory of obstructions is in process: a keeper restart forgets it.
+  memory of obstructions is kept in the keeper's state file (`STATE_FILE` or `KEEPER_STATE_FILE`),
+  so a restart does not forget it (G5-A6).
 
 What to do:
 1. Read the launch (`LaunchInfo`): its state and step, `ready_at`, `listing_deadline_blocks`,

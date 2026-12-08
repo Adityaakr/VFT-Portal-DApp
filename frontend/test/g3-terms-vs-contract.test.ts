@@ -72,7 +72,8 @@ describe('G3 N-4: the signed launch terms match the contract', () => {
 	})
 
 	it('(3) no launch can be created while buys are paused: Launch refuses before it looks at the first buy (g3_n4_no_launch_…)', () => {
-		expect(LAUNCH_FEE_AND_CAPS).toMatch(/and no launch can be created/)
+		// G5-A3 (v6): a launch already sent before the pause may still be created, its first buy refunded.
+		expect(LAUNCH_FEE_AND_CAPS).toMatch(/and no new launch is accepted \(a launch sent just before the pause may still be created, with its first buy refunded\)/)
 		const launch = fnBody(service, 'launch')
 		const paused = launch.indexOf('if st.paused_buys {')
 		expect(paused).toBeGreaterThan(-1)
@@ -92,8 +93,11 @@ describe('G3 N-5: a starved graduation moves the listing deadline, so the delay 
 	it('the contract counts the blocks a starved holder kept the lock while a Graduate was refused (g3_n5_…)', () => {
 		expect(fnBody(state, 'listing_deadline')).toMatch(/listing_extension/)
 		expect(fnBody(state, 'extend_listing')).toMatch(/lock_contested/)
-		expect(GRADUATION_DELAY_RISK).toMatch(/move its listing deadline later by as much/)
-		expect(GRADUATION_DELAY_RISK).toMatch(/If they keep the RivrDEX pool busy until the launch’s listing deadline/)
+		// G5-A1: the blocks since the previous contest, capped, not only the blocks the lock was held.
+		expect(fnBody(state, 'extend_listing')).toMatch(/self\.last_contest_at\.max\(self\.ready_at\)[\s\S]{0,80}\.min\(CONTEST_GAP_CAP_BLOCKS\)/)
+		expect(state).toMatch(/pub const CONTEST_GAP_CAP_BLOCKS: u32 = 1_200;/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/moves the launch’s listing deadline later by the time since the previous refusal, up to about an hour each time/)
+		expect(GRADUATION_DELAY_RISK).toMatch(/If the RivrDEX pool is kept busy until the launch’s listing deadline/)
 	})
 
 	it('the site counts the extension like the contract', () => {
@@ -108,8 +112,10 @@ describe('G3 N-3: Reclaim books only what left the launch’s own pair; case (b)
 	it('reclaim_pool bounds the booking by the pinned pair’s drop since the write-off (g2_finding_reclaim_…, g3_reclaim_two_stuck_…)', () => {
 		const reclaim = fnBody(service, 'reclaim_pool')
 		expect(reclaim).toMatch(/pair_wvara_at_write_off/)
-		expect(reclaim).toMatch(/\.min\(left_pair\)/)
-		expect(STUCK_POOL_RISK).toMatch(/A launch is booked at most what left its own RivrDEX pool/)
+		// G5-A2: or the surplus above every other written-off pool.
+		expect(reclaim).toMatch(/let others = st\.written_off_total\.saturating_sub\(owed\);/)
+		expect(reclaim).toMatch(/left_pair\.max\(floor\.saturating_sub\(others\)\)/)
+		expect(STUCK_POOL_RISK).toMatch(/A launch is booked only what left its own RivrDEX pool after the pool kept it, or VARA the contract holds beyond its books and beyond what every other stuck launch’s pool kept/)
 		expect(STUCK_POOL_RISK).toMatch(/whichever is booked first may take the other’s/)
 	})
 })
