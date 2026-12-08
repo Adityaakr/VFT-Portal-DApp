@@ -119,8 +119,9 @@ test('migrations replayed in order yield the tables, columns and indexes of the 
   assert.deepEqual(await compare(0), [])
 })
 
-test('negative control: without the last three migrations the comparison reports the new tables and columns', async () => {
-  const problems = await compare(3)
+test('negative control: without the last four migrations the comparison reports the new tables and columns', async () => {
+  const problems = await compare(4)
+  assert.ok(problems.some((p) => /curve_launch\.reclaimed_vara: column missing/.test(p))) // G3E-04
   assert.ok(problems.some((p) => /coin\.factory_program: column missing/.test(p)))
   assert.ok(problems.some((p) => /coin\.admin_count: column missing/.test(p)))
   assert.ok(problems.some((p) => /table admin_change is not created/.test(p)))

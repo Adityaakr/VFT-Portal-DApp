@@ -39,6 +39,10 @@ export enum LaunchpadEventType {
   Unwound = "Unwound",
   FeesClaimed = "FeesClaimed",
   PayoutClaimed = "PayoutClaimed",
+  // RCA-04: a written-off pool that RivrDEX returned, booked for the holders, and each holder's
+  // share paid (G3E-04).
+  Reclaimed = "Reclaimed",
+  ReclaimedPaid = "ReclaimedPaid",
   // Program-wide events: they name no token.
   ConfigUpdated = "ConfigUpdated",
   AdminNominated = "AdminNominated",
@@ -118,6 +122,13 @@ export type LpBurnDeferredEvent = { type: LaunchpadEventType.LpBurnDeferred; tok
 /** `lp` is what this BurnDeferredLp added to the launch's burned LP. */
 export type LpBurnedEvent = { type: LaunchpadEventType.LpBurned; token: string; lp: bigint };
 export type UnwoundEvent = { type: LaunchpadEventType.Unwound; token: string; escrow: bigint };
+export type ReclaimedEvent = { type: LaunchpadEventType.Reclaimed; token: string; amount: bigint };
+export type ReclaimedPaidEvent = {
+  type: LaunchpadEventType.ReclaimedPaid;
+  token: string;
+  to: string;
+  amount: bigint;
+};
 export type ClaimEvent = {
   type: LaunchpadEventType.FeesClaimed | LaunchpadEventType.PayoutClaimed;
   token: string;
@@ -166,6 +177,8 @@ export type LaunchpadTokenEvent =
   | LpBurnDeferredEvent
   | LpBurnedEvent
   | UnwoundEvent
+  | ReclaimedEvent
+  | ReclaimedPaidEvent
   | ClaimEvent;
 
 /** Program-wide events (configuration, admin, pause, timelock): no token. */
@@ -555,6 +568,10 @@ export class LaunchpadEventsParser {
       case LaunchpadEventType.FeesClaimed:
       case LaunchpadEventType.PayoutClaimed:
         return { type: fnName as ClaimEvent["type"], token, to: s(e.to), amount: b(e.amount) };
+      case LaunchpadEventType.Reclaimed:
+        return { type: LaunchpadEventType.Reclaimed, token, amount: b(e.amount) };
+      case LaunchpadEventType.ReclaimedPaid:
+        return { type: LaunchpadEventType.ReclaimedPaid, token, to: s(e.to), amount: b(e.amount) };
     }
     return undefined;
   }

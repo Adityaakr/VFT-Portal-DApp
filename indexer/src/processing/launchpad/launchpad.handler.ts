@@ -25,6 +25,8 @@ import {
   LpBurnDeferredEvent,
   LpBurnedEvent,
   ReadyEvent,
+  ReclaimedEvent,
+  ReclaimedPaidEvent,
   TradeEvent,
 } from "../../types/launchpad.events";
 import {
@@ -168,6 +170,10 @@ export class LaunchpadHandler {
         return this.onLpBurned(event, info, store);
       case LaunchpadEventType.Unwound:
         return this.setStatus(event.token, CurveStatus.ABORTED, info, store);
+      case LaunchpadEventType.Reclaimed:
+        return this.onReclaimed(event, info, store);
+      case LaunchpadEventType.ReclaimedPaid:
+        return this.onReclaimedPaid(event, info, store);
       case LaunchpadEventType.ChangeQueued:
         return this.onChangeQueued(event, info, store);
       case LaunchpadEventType.ChangeApplied:
@@ -435,6 +441,28 @@ export class LaunchpadHandler {
     launch.lpBurned = (launch.lpBurned ?? 0n) + event.lp;
     launch.lpBurnDeferred = false;
     launch.lpBurnedAt = info.timestamp;
+    launch.updatedAt = info.timestamp;
+    store.setCurveLaunch(launch);
+  }
+
+  /**
+   * G3E-04: RCA-04's Reclaim booked pool VARA that RivrDEX returned after a write-off. The status
+   * does not change here: the program emits GraduationStateChanged (or Unwound) for that.
+   */
+  private async onReclaimed(event: ReclaimedEvent, info: EventInfo, store: EntitiesService) {
+    const launch = await store.getCurveLaunch(event.token);
+    if (!launch) return;
+    launch.reclaimedVara = (launch.reclaimedVara ?? 0n) + event.amount;
+    launch.reclaimedAt = info.timestamp;
+    launch.updatedAt = info.timestamp;
+    store.setCurveLaunch(launch);
+  }
+
+  /** G3E-04: a holder's share of reclaimed VARA was paid (`ClaimReclaimed`). */
+  private async onReclaimedPaid(event: ReclaimedPaidEvent, info: EventInfo, store: EntitiesService) {
+    const launch = await store.getCurveLaunch(event.token);
+    if (!launch) return;
+    launch.reclaimedPaidVara = (launch.reclaimedPaidVara ?? 0n) + event.amount;
     launch.updatedAt = info.timestamp;
     store.setCurveLaunch(launch);
   }

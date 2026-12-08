@@ -158,6 +158,24 @@ export class CurveLaunch {
     @BigIntColumn_({nullable: true})
     creatorMaxTokens!: bigint | undefined | null
 
+    /**
+     * RCA-04: pool VARA that RivrDEX returned after the pool was written off and that Reclaim booked for the holders (sum of Reclaimed); null before the first (G3E-04)
+     */
+    @BigIntColumn_({nullable: true})
+    reclaimedVara!: bigint | undefined | null
+
+    /**
+     * Reclaimed VARA paid out to holders by ClaimReclaimed (sum of ReclaimedPaid); null before the first payment (G3E-04)
+     */
+    @BigIntColumn_({nullable: true})
+    reclaimedPaidVara!: bigint | undefined | null
+
+    /**
+     * When the last Reclaimed was emitted
+     */
+    @DateTimeColumn_({nullable: true})
+    reclaimedAt!: Date | undefined | null
+
     @Index_()
     @DateTimeColumn_({nullable: false})
     createdAt!: Date
