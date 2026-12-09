@@ -332,6 +332,54 @@ pub async fn pair_get_reserves(pair: ActorId, g: &GasConfig) -> Result<(U256, U2
     call_typed(pair, "Pair", "GetReserves", (), g.gas_for_token_ops, 0, g).await
 }
 
+/// Result of querying `Pair.Lock()`, reduced to what `resolve_add_liquidity` needs (BTA-04).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairLock {
+    /// Pair holds no lock (`LockState::Free`).
+    Free,
+    /// Pair is `Busy` or `Paused` with `LockCtx::AddLiqRefund { user: me, .. }`.
+    HeldForMe,
+    /// Pair is `Busy` or `Paused` for another user or an unrelated operation.
+    HeldForOther,
+}
+
+/// Decodes a `Pair.Lock` reply (`LockState` from RivrDEX's pair) without pulling the full
+/// six-variant `LockCtx` derive into the wasm binary.
+pub fn decode_pair_lock(bytes: &[u8], me: ActorId) -> Result<PairLock, CallError> {
+    let mut input = bytes;
+    let got_service = String::decode(&mut input).map_err(|_| CallError::Decode)?;
+    let got_method = String::decode(&mut input).map_err(|_| CallError::Decode)?;
+    if got_service != "Pair" || got_method != "Lock" {
+        return Err(CallError::Decode);
+    }
+    match input {
+        [0] => Ok(PairLock::Free),
+        [1 | 2, 2, rest @ ..] if rest.len() == 96 => {
+            let mut slice = &rest[..32];
+            let user = ActorId::decode(&mut slice).map_err(|_| CallError::Decode)?;
+            Ok(if user == me { PairLock::HeldForMe } else { PairLock::HeldForOther })
+        }
+        [1 | 2, 0, rest @ ..] if rest.len() == 129 => Ok(PairLock::HeldForOther),
+        [1 | 2, 1, rest @ ..] if rest.len() == 96 => Ok(PairLock::HeldForOther),
+        [1 | 2, 3 | 4, rest @ ..] if rest.len() == 97 => Ok(PairLock::HeldForOther),
+        [1 | 2, 5] => Ok(PairLock::HeldForOther),
+        _ => Err(CallError::Decode),
+    }
+}
+
+pub async fn pair_lock(pair: ActorId, me: ActorId, g: &GasConfig) -> Result<PairLock, CallError> {
+    let bytes = call(
+        pair,
+        encode_call("Pair", "Lock", ()),
+        g.gas_for_token_ops,
+        0,
+        g.gas_for_reply_deposit,
+        g.reply_timeout,
+    )
+    .await?;
+    decode_pair_lock(&bytes, me)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn pair_add_liquidity(
     pair: ActorId,
@@ -468,5 +516,48 @@ mod tests {
         };
         let payload = vft_init_payload(&init);
         assert!(payload.starts_with(&String::from("NewLocked").encode()));
+    }
+
+    #[test]
+    fn decode_pair_lock_matches_rivrdex_lock_state_wire_format() {
+        let me = ActorId::from(42u64);
+        let other = ActorId::from(99u64);
+        let tok = ActorId::from(7u64);
+        let wrap = |body: Vec<u8>| {
+            let mut out = String::from("Pair").encode();
+            out.extend(String::from("Lock").encode());
+            out.extend(body);
+            out
+        };
+        assert_eq!(decode_pair_lock(&wrap(vec![0]), me), Ok(PairLock::Free));
+        for state_tag in [1u8, 2u8] {
+            let mut mine = vec![state_tag, 2];
+            mine.extend((me, tok, U256::from(100u64)).encode());
+            assert_eq!(decode_pair_lock(&wrap(mine), me), Ok(PairLock::HeldForMe));
+
+            let mut theirs = vec![state_tag, 2];
+            theirs.extend((other, tok, U256::from(100u64)).encode());
+            assert_eq!(decode_pair_lock(&wrap(theirs), me), Ok(PairLock::HeldForOther));
+
+            let mut swap_ref = vec![state_tag, 1];
+            swap_ref.extend((me, tok, U256::from(10u64)).encode());
+            assert_eq!(decode_pair_lock(&wrap(swap_ref), me), Ok(PairLock::HeldForOther));
+
+            let mut rem_liq = vec![state_tag, 0];
+            rem_liq.extend((other, U256::one(), U256::one(), U256::one(), 0u8).encode());
+            assert_eq!(decode_pair_lock(&wrap(rem_liq), me), Ok(PairLock::HeldForOther));
+
+            let mut migrate = vec![state_tag, 3];
+            migrate.extend((other, U256::one(), U256::one(), 1u8).encode());
+            assert_eq!(decode_pair_lock(&wrap(migrate), me), Ok(PairLock::HeldForOther));
+
+            let mut treasury = vec![state_tag, 4];
+            treasury.extend((other, U256::one(), U256::one(), 0u8).encode());
+            assert_eq!(decode_pair_lock(&wrap(treasury), me), Ok(PairLock::HeldForOther));
+
+            assert_eq!(decode_pair_lock(&wrap(vec![state_tag, 5]), me), Ok(PairLock::HeldForOther));
+        }
+        assert_eq!(decode_pair_lock(&wrap(vec![3]), me), Err(CallError::Decode));
+        assert_eq!(decode_pair_lock(&wrap(vec![1, 2, 0]), me), Err(CallError::Decode));
     }
 }

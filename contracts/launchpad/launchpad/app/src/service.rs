@@ -480,8 +480,8 @@ fn step_calls(step: GradStep, g: &GasConfig) -> Vec<u64> {
         GradStep::FindOrCreatePair => vec![t, g.gas_for_create_pair, t, t],
         GradStep::ApproveToken | GradStep::ApproveWvara => vec![t],
         // A fresh deposit makes six reads and approvals and the deposit; settling an earlier one
-        // makes six (two approvals withdrawn, LP and wVARA read, the pair's wVARA and reserves).
-        // Seven entries count the awaits of either (R-01).
+        // makes seven (two approvals withdrawn, LP and wVARA read, the pair's wVARA, reserves and
+        // lock). Seven entries count the awaits of either (R-01, BTA-04).
         GradStep::AddLiquidity => vec![t, t, t, t, t, t, g.gas_for_add_liquidity],
         // Two reads, or a read and the transfer (P3-04, RCA-05).
         GradStep::BurnLp => vec![t, t],
@@ -2703,9 +2703,13 @@ impl<'a> LaunchpadService<'a> {
         }
         // Per-pair evidence: wVARA above the pair's reserve is a deposit it pulled and did not
         // mint for. One of the pool's size means the pool may still be there, and the surplus
-        // we see may be someone else's (a donation, another launch's returned pool).
+        // we see may be someone else's (a donation, another launch's returned pool). Query
+        // `Pair.Lock()` alongside the balance read (BTA-04): another user's in-flight deposit
+        // holds `Busy(AddLiqRefund { user != me, .. })` until the pair refunds it, and must
+        // return `Retry` rather than writing off our healthy launch.
         let in_pair = wire::vft_balance_of(launch.addrs.wvara, launch.pair, gas).await?;
         let (r0, r1) = wire::pair_get_reserves(launch.pair, gas).await?;
+        let pair_lock = wire::pair_lock(launch.pair, me, gas).await?;
         self.guard(&launch.token)?;
         let reserve_w = if launch.wvara_is_token0 { r0 } else { r1 };
         let stray_in_pair = in_pair.saturating_sub(reserve_w) >= U256::from(pool);
@@ -2716,12 +2720,9 @@ impl<'a> LaunchpadService<'a> {
             self.end_deposit(launch, false);
             return Err(CallError::Retry);
         }
-        if stray_in_pair && settled {
-            // The pair holds a deposit of the pool's size and the surplus we see may be another
-            // launch's returned pool: it kept ours. If ours came back after all and the stray is
-            // a third party's, the pool sits above the books: `Reclaim` books it once no other
-            // pool is written off, or as far as the pair's wVARA drops (G3 N-2 residual, needs
-            // another written-off pool; G5-A2).
+        // Write off only if `Pair.Lock()` is `Busy`/`Paused` naming the launchpad, or `Free` with
+        // a pool-size stray after the settle wait. A lock naming another user must retry (BTA-04).
+        if stray_in_pair && settled && pair_lock != wire::PairLock::HeldForOther {
             return self.mark_pool_stuck(launch, in_pair);
         }
         Err(CallError::Retry)
