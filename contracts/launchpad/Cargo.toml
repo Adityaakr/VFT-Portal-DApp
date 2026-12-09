@@ -29,3 +29,6 @@ unused_must_use = "deny"
 
 [profile.release]
 overflow-checks = true
+
+[patch.crates-io]
+gstd = { path = "patched/gstd" }

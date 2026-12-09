@@ -115,9 +115,10 @@ pub const LOCK_MARGIN_BLOCKS: u32 = 10;
 /// so their `Err` cannot tell "not sent" from "sent, deposit failed". The message is sent with
 /// no deposit here, so `CallError::Send` always means nothing was queued.
 ///
-/// A deposit that then fails (the caller's message is short of gas) no longer traps (re-check
-/// RCA-06): the call answers `Unwaited`, a caller-side outcome, and the step settles the unknown
-/// outcome the way it settles a timeout. A message cannot check its gas before sending instead:
+/// A deposit that then fails (the caller's message is short of gas) traps so the queued message
+/// and its runtime signal registration are reverted with this execution instead of committing an
+/// unwaited call (BTB-01, BTB-02). Entry points that make multiple awaits already register a trap
+/// hook to restore their state. A message cannot check its gas before sending instead:
 /// `gr_gas_available` is forbidden while the node estimates gas, so wallets could not send.
 pub async fn call(
     dest: ActorId,
@@ -129,8 +130,9 @@ pub async fn call(
 ) -> Result<Vec<u8>, CallError> {
     let future = msg::send_bytes_with_gas_for_reply(dest, payload, gas, value, 0)
         .map_err(|_| CallError::Send)?;
-    if reply_deposit != 0 && exec::reply_deposit(future.waiting_reply_to, reply_deposit).is_err() {
-        return Err(CallError::Unwaited);
+    if reply_deposit != 0 {
+        exec::reply_deposit(future.waiting_reply_to, reply_deposit)
+            .unwrap_or_else(|_| panic!("ReplyDepositFailed"));
     }
     wait(future, timeout).await
 }
