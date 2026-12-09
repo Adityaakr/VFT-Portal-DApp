@@ -322,12 +322,13 @@ async fn g5_a1_extension_per_contest_scan() {
     );
 }
 
-/// G5-A1 (N-5 + N-1), fix written: a keeper that sends one `Graduate` an "hour" (60 blocks here,
-/// scaled) and an attacker who contests each of them. On the reviewed code each contest moved
-/// the deadline by a block, and the attacker unwound the launch at about the original deadline
-/// (Aborted). Now each contest stops the clock for the blocks since the previous one: the
-/// deadline stays a full term after the last contest, the attacker's `Unwind` is refused well
-/// past the original deadline, and once the contests stop the next `Graduate` lists the launch.
+/// G5-A1 (N-5 + N-1) with BTA-01 ceiling: a keeper that sends one `Graduate` an "hour" (60 blocks
+/// here, scaled) and an attacker who contests each of them. Each contest stops the clock for the
+/// blocks since the previous one up to the BTA-01 ceiling (`listing_extension <=
+/// listing_deadline_blocks`): the attacker's `Unwind` is refused past the original deadline while
+/// below the ceiling, and once `Ready + 2 * listing_deadline_blocks` is reached, further contests
+/// cannot extend the deadline and `Unwind` succeeds. If the contests stop before the ceiling, the
+/// keeper's next `Graduate` lists the launch.
 #[tokio::test]
 async fn g5_a1_hourly_contests_keep_the_deadline_away() {
     let mut found = None;
@@ -343,9 +344,10 @@ async fn g5_a1_hourly_contests_keep_the_deadline_away() {
     let system = h.system();
     let info = h.info(x).await;
     let start_deadline = info.ready_at + info.listing_deadline_blocks;
-    // Contests every 60 blocks until twice the original term has gone by.
+    let max_deadline = info.ready_at + 2 * info.listing_deadline_blocks;
+    // Contests every 60 blocks past the original deadline, stopping just before the ceiling.
     let (mut contests, mut moved) = (1u32, 0u32);
-    while system.block_height() < start_deadline + info.listing_deadline_blocks {
+    while system.block_height() + 100 < max_deadline {
         system.run_to_block(system.block_height() + 57);
         let before = h.info(x).await.step;
         queue_lp(&h, ATTACKER, "Graduate", (x,), g * GIGA);
@@ -359,7 +361,7 @@ async fn g5_a1_hourly_contests_keep_the_deadline_away() {
     let u = h.svc().unwind(x).with_params(|p| p.with_actor_id(actor(ATTACKER))).await;
     let after_unwind = h.info(x).await;
     println!(
-        "G5 N5H: {contests} contested keeper messages (steps moved {moved}); at block {} the deadline is {deadline} (original {start_deadline}, extension {}, last contest {}); step {:?}; attacker's Unwind -> {}; state {:?}",
+        "G5 N5H: {contests} contested keeper messages (steps moved {moved}); at block {} the deadline is {deadline} (original {start_deadline}, max {max_deadline}, extension {}, last contest {}); step {:?}; attacker's Unwind -> {}; state {:?}",
         system.block_height(),
         info.listing_extension,
         info.last_contest_at,
@@ -367,13 +369,13 @@ async fn g5_a1_hourly_contests_keep_the_deadline_away() {
         err_text(&u),
         after_unwind.state
     );
-    assert!(contests > 10 && moved == 0, "every keeper message was contested");
-    assert!(system.block_height() >= start_deadline + info.listing_deadline_blocks - 3);
-    assert!(deadline >= info.last_contest_at + info.listing_deadline_blocks, "a full term after the last contest");
-    assert!(err_text(&u).contains("NotUnwindable"), "the contests no longer force the unwind: {}", err_text(&u));
+    assert!(contests > 5 && moved == 0, "every keeper message was contested");
+    assert!(system.block_height() > start_deadline, "past original deadline");
+    assert!(info.listing_extension <= info.listing_deadline_blocks, "BTA-01 ceiling holds");
+    assert!(deadline <= max_deadline && system.block_height() < deadline);
+    assert!(err_text(&u).contains("NotUnwindable"), "contests still compensate up to the ceiling: {}", err_text(&u));
     assert_ne!(after_unwind.state, LaunchState::Aborted);
-    // The attacker stops: the keeper's next Graduate goes through and the launch lists, before
-    // the deadline as moved.
+    // The attacker stops before the ceiling: the keeper's next Graduate goes through and lists.
     let log = drive_to_done(&h, x).await;
     let done = h.info(x).await;
     println!("G5 N5H: after the contests: {:?} at block {} (errors {log:?})", done.state, system.block_height());
@@ -381,10 +383,9 @@ async fn g5_a1_hourly_contests_keep_the_deadline_away() {
     assert!(system.block_height() < deadline);
 }
 
-/// G5-A1, the cap: contests further apart than `CONTEST_GAP_CAP_BLOCKS` stop the clock for the
-/// cap only, so the launch's listing deadline still comes if nobody sends a `Graduate` in between
-/// (here the attacker contests its own message, the way a griefer could keep a launch whose
-/// graduation is blocked from ever reaching its deadline: the residual G6 records).
+/// G5-A1 + BTA-01: contests further apart than `CONTEST_GAP_CAP_BLOCKS` stop the clock for the
+/// per-contest cap only, AND total extension is capped at `listing_deadline_blocks`, so once the
+/// ceiling is reached further contests add 0 and `Unwind` opens at `Ready + 2 * listing_deadline_blocks`.
 #[tokio::test]
 async fn g5_a1_contests_further_apart_than_the_cap_let_the_clock_run() {
     let mut gas = None;
@@ -416,8 +417,20 @@ async fn g5_a1_contests_further_apart_than_the_cap_let_the_clock_run() {
         rows.push((system.block_height(), info.listing_extension - before, info.ready_at + info.listing_deadline_blocks + info.listing_extension));
     }
     println!("G5 CAP: contests every {} blocks (block, extension added, deadline): {rows:?}", CONTEST_GAP_CAP_BLOCKS + 303);
-    assert!(rows.iter().all(|(_, ext, _)| *ext == CONTEST_GAP_CAP_BLOCKS), "each contest counts the cap only");
+    assert_eq!(rows[0].1, CONTEST_GAP_CAP_BLOCKS, "first contest counts the per-contest cap");
+    assert_eq!(rows[1].1, CONTEST_GAP_CAP_BLOCKS, "second contest counts the per-contest cap");
+    assert_eq!(rows[2].1, 3_000 - 2 * CONTEST_GAP_CAP_BLOCKS, "third contest hits the BTA-01 ceiling");
+    assert_eq!(rows[3].1, 0, "fourth contest adds nothing past the ceiling");
     assert!(rows.windows(2).all(|w| w[1].2 - w[0].2 < w[1].0 - w[0].0), "the deadline approaches between contests");
+    let info = h.info(x).await;
+    assert_eq!(info.listing_extension, info.listing_deadline_blocks);
+    let max_deadline = info.ready_at + 2 * info.listing_deadline_blocks;
+    if system.block_height() < max_deadline {
+        system.run_to_block(max_deadline);
+    }
+    let u = h.svc().unwind(x).with_params(|p| p.with_actor_id(actor(BUYER))).await;
+    assert!(matches!(u, Ok(Ok(()))), "Unwind opens at Ready + 2 * listing_deadline_blocks: {}", err_text(&u));
+    assert_eq!(h.info(x).await.state, LaunchState::Aborted);
 }
 
 /// G5-A3 (N-4, Info): a `Launch` whose spawn is in flight when the admin pauses buys is still
