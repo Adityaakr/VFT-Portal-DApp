@@ -256,6 +256,7 @@ fn apply_buy(st: &mut State, token: ActorId, buyer: ActorId, plan: &BuyPlan) -> 
     launch.escrow += plan.split.net;
     launch.busy = Some(pending.clone());
     st.owe(plan.split.net);
+    st.add_in_flight(plan.split.creator + plan.split.protocol);
     pending
 }
 
@@ -297,13 +298,15 @@ fn note_window_buy(st: &mut State, token: ActorId, buyer: ActorId) {
     }
 }
 
-fn drop_spawning(st: &mut State, token: ActorId) {
+fn drop_spawning(st: &mut State, token: ActorId) -> bool {
     if st.launches.get(&token).is_some_and(|l| l.state == LaunchState::Spawning) {
         let creator = st.launch(&token).creator;
         st.launches.remove(&token);
         st.snipe_bought.remove(&(token, creator));
         st.spawning = st.spawning.saturating_sub(1);
+        return true;
     }
+    false
 }
 
 /// Fewest tokens whose sale nets at least `net` on `launch` as it stands, or `None` when no
@@ -344,8 +347,14 @@ fn revert_trade(st: &mut State, token: ActorId, pending: &PendingTrade) {
     launch.escrow = pending.prev_escrow;
     launch.busy = None;
     match pending.side {
-        Side::Buy => st.settle(escrow_delta),
-        Side::Sell => st.owe(escrow_delta),
+        Side::Buy => {
+            st.settle(escrow_delta);
+            st.sub_in_flight(pending.fee_creator + pending.fee_protocol);
+        }
+        Side::Sell => {
+            st.owe(escrow_delta);
+            st.sub_in_flight(pending.vara_gross);
+        }
     }
 }
 
@@ -976,9 +985,7 @@ impl<'a> LaunchpadService<'a> {
             if buy_value != 0 && buy_value < st.config.min_trade_vara {
                 panic!("BelowMinTrade")
             }
-            let free = exec::value_available()
-                .saturating_sub(value)
-                .saturating_sub(st.total_liabilities);
+            let free = st.free_reserve(exec::value_available().saturating_sub(value));
             if free < st.config.min_free_balance {
                 panic!("LowReserve")
             }
@@ -1131,6 +1138,7 @@ impl<'a> LaunchpadService<'a> {
             };
             st.launches.insert(token, launch);
             st.spawning += 1;
+            st.add_in_flight(value);
             // Room for every launch in flight, so none of their pushes after the await
             // reallocates.
             st.launch_order.reserve(st.spawning as usize);
@@ -1150,7 +1158,9 @@ impl<'a> LaunchpadService<'a> {
         // the reserve its existential deposit, so starving it must not be repeatable.
         let (hook_name, hook_symbol) = (name_key.clone(), symbol_key.clone());
         self.on_trap(move |st| {
-            drop_spawning(st, token);
+            if drop_spawning(st, token) {
+                st.sub_in_flight(value);
+            }
             st.names.remove(&hook_name);
             st.symbols.remove(&hook_symbol);
             if value > 0 {
@@ -1170,7 +1180,9 @@ impl<'a> LaunchpadService<'a> {
             .map_err(|e| format!("{e:?}"));
         if let Err(reason) = spawned {
             self.with_state_mut(|st| {
-                drop_spawning(st, token);
+                if drop_spawning(st, token) {
+                    st.sub_in_flight(value);
+                }
                 st.names.remove(&name_key);
                 st.symbols.remove(&symbol_key);
                 st.last_launch_by_creator.remove(&creator);
@@ -1197,6 +1209,7 @@ impl<'a> LaunchpadService<'a> {
             // on (M-05; G3 N-4: what the signed terms say).
             launch.protocol_fees = fee - to_reserve;
             st.spawning -= 1;
+            st.sub_in_flight(value);
             // Room was reserved before the await: no reallocation here.
             st.launch_order.push(token);
             st.recent_launches.push_back(created_at);
@@ -1303,7 +1316,7 @@ impl<'a> LaunchpadService<'a> {
             if split.net < min_vara_out {
                 panic!("Slippage")
             }
-            if split.net == 0 {
+            if split.net == 0 && !launch.reclaim_open() {
                 panic!("ZeroOutput")
             }
             let launch = st.launch_mut(&token);
@@ -1331,6 +1344,7 @@ impl<'a> LaunchpadService<'a> {
             launch.busy = Some(pending.clone());
             let record = launch.reclaim_open();
             st.settle(gross);
+            st.add_in_flight(gross);
             // The seller's payout entry exists before the await, so the continuation, a
             // `Reconcile` or a bounce in `handle_reply` only updates it (RCB-02).
             st.open_payout(token, seller);
@@ -2117,7 +2131,7 @@ impl<'a> LaunchpadService<'a> {
 
     #[export]
     pub fn free_balance(&self) -> u128 {
-        self.with_state(|st| exec::value_available().saturating_sub(st.total_liabilities))
+        self.with_state(|st| st.free_reserve(exec::value_available()))
     }
 
     #[export]
@@ -2293,7 +2307,7 @@ impl<'a> LaunchpadService<'a> {
     /// Accepts value to top up the operating reserve that pays child-program deposits.
     #[export]
     pub fn top_up_reserve(&mut self) -> u128 {
-        self.with_state(|st| exec::value_available().saturating_sub(st.total_liabilities))
+        self.with_state(|st| st.free_reserve(exec::value_available()))
     }
 
     // ---------------------------------------------------------------- internal (not exported)
@@ -2393,6 +2407,10 @@ impl<'a> LaunchpadService<'a> {
                 completed_curve: completed,
             };
             st.owe(pending.fee_creator + pending.fee_protocol);
+            match pending.side {
+                Side::Buy => st.sub_in_flight(pending.fee_creator + pending.fee_protocol),
+                Side::Sell => st.sub_in_flight(pending.vara_gross),
+            }
             // A buy inside the anti-snipe window counts toward the wallet's total; its entry was
             // created before the await, so this never grows the table (G3 N-4).
             if pending.side == Side::Buy {
@@ -2507,7 +2525,7 @@ impl<'a> LaunchpadService<'a> {
             // factory refuses refunds its value there, so the books never count it twice.
             let fee = launch.pair_creation_fee;
             let charged_now = self.with_state_mut(|st| {
-                let free = exec::value_available().saturating_sub(st.total_liabilities);
+                let free = st.free_reserve(exec::value_available());
                 let floor = st.config.min_free_balance.saturating_add(fee);
                 let l = st.launch_mut(&launch.token);
                 if l.pair_created_by_us {

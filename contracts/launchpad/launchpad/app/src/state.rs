@@ -582,6 +582,11 @@ pub struct State {
     pub payouts: BTreeMap<(ActorId, ActorId), Payout>,
     /// Everything the program owes: escrows + accrued fees + pending payouts.
     pub total_liabilities: u128,
+    /// Native VARA held by the program for in-flight operations not yet on `total_liabilities`:
+    /// a `Launch`'s attached value while its token spawns, a `Sell`'s gross while its token
+    /// transfer awaits, and a `Buy`'s fees while its transfer awaits (BTC-01, BTB-04). Subtracted
+    /// from the free reserve so concurrent launches cannot spend in-flight user value.
+    pub value_in_flight: u128,
     /// wVARA the program holds for launches that wrapped but have not added liquidity yet.
     ///
     /// Pessimistic books (re-check of 2026-12-04, RCA-02, RCA-03; OD-2 (A)): wVARA leaving the
@@ -673,6 +678,7 @@ impl State {
             last_launch_by_creator: BTreeMap::new(),
             payouts: BTreeMap::new(),
             total_liabilities: 0,
+            value_in_flight: 0,
             wvara_expected: 0,
             wvara_pending: 0,
             wvara_churn: 0,
@@ -984,6 +990,22 @@ impl State {
             .total_liabilities
             .checked_sub(amount)
             .unwrap_or_else(|| panic!("LiabilityUnderflow"));
+    }
+
+    pub fn add_in_flight(&mut self, amount: u128) {
+        self.value_in_flight = self.value_in_flight.saturating_add(amount);
+    }
+
+    pub fn sub_in_flight(&mut self, amount: u128) {
+        self.value_in_flight = self.value_in_flight.saturating_sub(amount);
+    }
+
+    /// Native VARA in `available` that belongs neither to booked liabilities nor to in-flight
+    /// launches and trades (BTC-01).
+    pub fn free_reserve(&self, available: u128) -> u128 {
+        available
+            .saturating_sub(self.total_liabilities)
+            .saturating_sub(self.value_in_flight)
     }
 }
 
