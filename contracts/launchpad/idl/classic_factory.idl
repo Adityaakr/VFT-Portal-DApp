@@ -99,6 +99,10 @@ service MemeFactory {
   ApplyChange : (id: u64) -> null;
   /// Admin: drops a queued change before it is applied.
   CancelChange : (id: u64) -> null;
+  /// Claims value parked for the caller from a bounced or sub-ED `ResolveSpawn` payout (BTC-21).
+  /// Because value travels on the reply, program creators (multisigs, DAOs, contracts) receive it
+  /// directly without bouncing.
+  ClaimPayout : () -> u128;
   /// Admin: withdraws a pending nomination at once (it only takes power away).
   ClearAdminNomination : () -> null;
   /// Spawns a token from the factory's code with `init` and records it. Attach at least the
@@ -120,15 +124,17 @@ service MemeFactory {
   /// delisting is how a name held for squatting goes back to everyone, and a token the factory
   /// no longer lists is not shown as the name's holder.
   RemoveMeme : (meme_id: u64) -> null;
-  /// Settles a creation whose token did not answer in time (`SpawnPending`), from the
-  /// creation's own reply, which `handle_reply` records whenever it comes (Gear answers every
-  /// message, also one to a program that was never created). Anyone may call it; attach no
-  /// value. It does not wait for anything.
+  /// Settles a creation whose token did not answer in time (`SpawnPending`), or whose creation
+  /// message died after the spawn (BTC-20), from the creation's own reply recorded by
+  /// `handle_reply`. Anyone may call it; attach no value. It does not wait for anything.
   /// - Created: the token is listed (`MemeCreated`) and the creator gets its value minus the
   ///   existential deposit, as a normal creation would have.
   /// - Failed: the name and symbol are free again and the creator gets its whole value back
   ///   (`SpawnFailed`).
   /// - No reply yet: nothing changes (`Unresolved`); call it again later.
+  /// 
+  /// If the payout transfer bounces (e.g. a program creator) or is below ED, the value is parked
+  /// and the creator claims it via `ClaimPayout` (BTC-21).
   /// 
   /// Refused: `NotPending` (no such pending creation), `SpawnInFlight` (the creation is still
   /// waiting and will settle itself).
@@ -156,6 +162,8 @@ service MemeFactory {
   query NameTaken : (name: str) -> bool;
   /// The nominee and the block its nomination lapses at.
   query PendingAdmin : () -> opt struct { actor_id, u32 };
+  /// VARA parked for `who` from bounced or sub-ED `ResolveSpawn` payouts (BTC-21).
+  query PendingPayout : (who: actor_id) -> u128;
   /// A creation waiting for its token's answer (`SpawnPending`), by the token's address.
   query PendingSpawn : (program: actor_id) -> opt PendingSpawn;
   /// Changes waiting out the timelock, oldest first (lapsed ones included until the next

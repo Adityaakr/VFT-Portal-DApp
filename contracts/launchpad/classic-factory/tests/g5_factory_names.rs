@@ -20,7 +20,7 @@ const FACTORY_ID: u64 = 2_000;
 const UNITS: u128 = 1_000_000_000_000;
 const GIGA: u64 = 1_000_000_000;
 const ED: u128 = EXISTENTIAL_DEPOSIT;
-const GAS_FOR_PROGRAM: u64 = 15_000_000_000;
+const GAS_FOR_PROGRAM: u64 = 30_000_000_000;
 const TOKEN: u128 = 1_000_000_000_000_000_000;
 const IMAGE: &str = "ipfs://bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 

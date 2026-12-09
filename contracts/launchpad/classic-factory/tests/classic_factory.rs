@@ -18,8 +18,8 @@ const HOLDER: u64 = 13;
 const FACTORY_ID: u64 = 2_000;
 const UNITS: u128 = 1_000_000_000_000;
 const ED: u128 = EXISTENTIAL_DEPOSIT;
-/// What the live factory is configured with (`GasForProgram` on mainnet, audit log P3).
-const GAS_FOR_PROGRAM: u64 = 15_000_000_000;
+/// Floor constructor gas (`MIN_GAS_FOR_PROGRAM`, raised to 30 Ggas for BTC-41).
+const GAS_FOR_PROGRAM: u64 = 30_000_000_000;
 const TOKEN: u128 = 1_000_000_000_000_000_000;
 const IMAGE: &str = "ipfs://bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
@@ -520,7 +520,7 @@ fn admin_functions_keep_their_events_and_refuse_everyone_else() {
 
     // Nobody else may call the admin functions, and they take no value.
     for (method, args) in [
-        ("QueueChange", FactoryChange::GasForProgram(20_000_000_000).encode()),
+        ("QueueChange", FactoryChange::GasForProgram(40_000_000_000).encode()),
         ("ApplyChange", 0u64.encode()),
         ("CancelChange", 0u64.encode()),
         ("ClearAdminNomination", vec![]),
@@ -529,7 +529,7 @@ fn admin_functions_keep_their_events_and_refuse_everyone_else() {
         env.call(env.factory, OTHER, "MemeFactory", method, RawArgs(args), 0).assert_err("Unauthorized");
     }
     let before = env.balance(ADMIN);
-    let out = env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(20_000_000_000), 7 * UNITS);
+    let out = env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(40_000_000_000), 7 * UNITS);
     out.assert_err("ValueNotAccepted");
     assert_eq!(env.balance(ADMIN), before - out.spent);
 
@@ -545,19 +545,19 @@ fn admin_functions_keep_their_events_and_refuse_everyone_else() {
     env.factory(ADMIN, "QueueChange", FactoryChange::Admin(ActorId::zero()), 0).assert_err("ZeroAddress");
 
     // A gas change waits 24 hours, then applies with the live event.
-    let out = env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(20_000_000_000), 0);
+    let out = env.factory(ADMIN, "QueueChange", FactoryChange::GasForProgram(40_000_000_000), 0);
     let id: u64 = out.decode();
     let queued_at = env.sys.block_height();
     let eta = queued_at + ADMIN_DELAY_BLOCKS;
-    assert_eq!(out.events, vec![Ev::ChangeQueued { id, change: FactoryChange::GasForProgram(20_000_000_000), eta }]);
+    assert_eq!(out.events, vec![Ev::ChangeQueued { id, change: FactoryChange::GasForProgram(40_000_000_000), eta }]);
     env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeNotReady");
     // The next message runs in the block after the current one: one block early, then at eta.
     env.advance_to(eta - 2);
     env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeNotReady");
     let out = env.factory(ADMIN, "ApplyChange", id, 0);
     assert!(out.ok, "{}", out.error());
-    assert_eq!(out.events, vec![Ev::GasUpdatedSuccessfully { updated_by: admin, new_gas_amount: 20_000_000_000 }, Ev::ChangeApplied { id }]);
-    assert_eq!(env.query::<u64>("GasForProgram", ()), 20_000_000_000);
+    assert_eq!(out.events, vec![Ev::GasUpdatedSuccessfully { updated_by: admin, new_gas_amount: 40_000_000_000 }, Ev::ChangeApplied { id }]);
+    assert_eq!(env.query::<u64>("GasForProgram", ()), 40_000_000_000);
     env.factory(ADMIN, "ApplyChange", id, 0).assert_err("ChangeNotFound");
 
     // A change can be cancelled, and lapses 14 days after its eta.

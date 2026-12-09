@@ -27,16 +27,20 @@
 //!   could stop every spawn are timelocked too and have floors and ceilings. `AddAdminToFactory`,
 //!   `RemoveAdminFromFactory`, `UpdateCodeId`, `UpdateGasForProgram` and
 //!   `UpdateGasForReplyDeposit` are gone. Delisting (`RemoveMeme`) stays instant and announced.
-//! - RCC-06: the spawn's program id is known before the await, so the creation is recorded as
-//!   pending before it, and every table is a B-tree: nothing after the await can grow a hash
-//!   table or run out of the continuation's gas.
-//! - RCC-07: a spawn whose reply does not come within `SPAWN_REPLY_TIMEOUT_BLOCKS` stays pending
-//!   with its name, symbol and the creator's value held. The creation's own reply, when it comes
-//!   later, is recorded by `handle_reply`. Anyone may then call `ResolveSpawn`: a token that was
-//!   created is listed (`MemeCreated`, the creator gets the excess); a program that was never
-//!   created or failed its constructor frees the name and refunds. (The plan had `ResolveSpawn`
-//!   ask the program; a program that was never created cannot answer, so the recorded reply is
-//!   used instead.)
+//! - RCC-06 / BTC-20 / BTC-22 / BTC-41: the spawn's program id is known before the await, so the
+//!   creation is recorded as pending before it, and every table is a B-tree. `MIN_GAS_FOR_PROGRAM`
+//!   is 30 Ggas so even worst-case accepted metadata leaves ample unused constructor gas for the
+//!   continuation, and a `gstd::critical` trap hook plus a block-height expiry ensure that any
+//!   creation whose message dies after the spawn (waitlist removal or trap) is resolvable via
+//!   `ResolveSpawn`.
+//! - RCC-07 / BTC-21: a spawn whose reply does not come within `SPAWN_REPLY_TIMEOUT_BLOCKS` stays
+//!   pending with its name, symbol and the creator's value held. The creation's own reply, when it
+//!   comes later, is recorded by `handle_reply`. Anyone may then call `ResolveSpawn`: a token that
+//!   was created is listed (`MemeCreated`, the creator gets the excess); a program that was never
+//!   created or failed its constructor frees the name and refunds. Payouts from `ResolveSpawn`
+//!   carry a reply deposit; if a transfer bounces (e.g. a program creator that cannot execute a
+//!   gasless message) or is below the existential deposit, it is parked in `payouts` and the
+//!   creator claims it via `ClaimPayout` (value travels on the reply).
 //! - RCC-10: `MemeCoinsPage`, `AddressOf` and `MemeIdOf` answer in bounded gas; `MemeCoins` and
 //!   `IdToAddress` stay for the live interface's consumers but grow with the table.
 //!
@@ -52,6 +56,7 @@
 
 extern crate alloc;
 
+use alloc::rc::Rc;
 use gstd::prog::ProgramGenerator;
 use sails_rs::{
     cell::RefCell,
@@ -67,14 +72,17 @@ pub type MemeId = u64;
 /// `CreateFungibleProgram` cannot be handled, the message only wakes at its timeout and refunds a
 /// creator whose token may exist. Same floor as the launchpad's `MIN_REPLY_DEPOSIT`.
 pub const MIN_GAS_FOR_REPLY_DEPOSIT: u64 = 10_000_000_000;
-/// Lowest gas for the token's constructor: what the largest metadata the rules allow needs, with
-/// a margin (`tests/classic_factory.rs`), and the live factory's setting. Below it every spawn
-/// would fail (RCC-14).
-pub const MIN_GAS_FOR_PROGRAM: u64 = 15_000_000_000;
+/// Lowest gas for the token's constructor: covers the worst-shaped accepted metadata (~16.9 Ggas
+/// in gtest, ~14.7 Ggas on node) plus continuation headroom at scale so the creation continuation
+/// is not starved of unused constructor gas (RCC-14, BTC-22, BTC-41).
+pub const MIN_GAS_FOR_PROGRAM: u64 = 30_000_000_000;
 /// Highest value of either gas setting: a creation must still fit a block with room to spare.
 pub const MAX_GAS_SETTING: u64 = 100_000_000_000;
 /// Blocks `CreateFungibleProgram` waits for the token to answer.
 pub const SPAWN_REPLY_TIMEOUT_BLOCKS: u32 = 100;
+/// Blocks past `SPAWN_REPLY_TIMEOUT_BLOCKS` after which `ResolveSpawn` accepts a pending entry
+/// even if the creation message died without marking `timed_out` (BTC-20).
+pub const SPAWN_RESOLVE_MARGIN_BLOCKS: u32 = 10;
 /// Constructor of the token code: `New(init: Init)`, transfers open from the start.
 pub const TOKEN_CONSTRUCTOR: &str = "New";
 /// One day at 3-second blocks.
@@ -227,6 +235,9 @@ struct Spawn {
     info: PendingSpawn,
     /// The creation message, whose reply `handle_reply` records.
     message: MessageId,
+    /// Block the creation started waiting; used as a time-based fallback for `ResolveSpawn`
+    /// if the creation message dies without marking `timed_out` (BTC-20).
+    created_at: u32,
     init: Init,
     name_key: String,
     symbol_key: String,
@@ -251,6 +262,13 @@ pub struct State {
     /// Look-alike keys of every name and symbol created or being created (`tokenator-names`).
     names: BTreeSet<String>,
     symbols: BTreeSet<String>,
+    /// Parked payouts for creators whose `ResolveSpawn` transfer bounced (e.g. program creators)
+    /// or was below the existential deposit (BTC-21). Claimed via `ClaimPayout`.
+    payouts: BTreeMap<ActorId, u128>,
+    /// `ResolveSpawn` value sends awaiting their reply; an error reply re-credits `payouts`.
+    payouts_in_flight: BTreeMap<MessageId, (ActorId, u128)>,
+    /// Sum of values currently parked in `payouts`.
+    total_payouts: u128,
 }
 
 impl State {
@@ -286,6 +304,9 @@ impl State {
             pending_by_message: BTreeMap::new(),
             names: BTreeSet::new(),
             symbols: BTreeSet::new(),
+            payouts: BTreeMap::new(),
+            payouts_in_flight: BTreeMap::new(),
+            total_payouts: 0,
         }
     }
 
@@ -304,14 +325,29 @@ impl State {
         Some(spawn)
     }
 
-    /// From `handle_reply`: records the reply to a creation message. Lookups only, no insert, so
-    /// it cannot run out of memory or trap; a reply to anything else is ignored.
+    /// From `handle_reply`: records the reply to a creation message, or re-credits a bounced
+    /// `ResolveSpawn` payout (BTC-21).
     fn on_reply(&mut self, reply_to: MessageId, is_error: bool) {
+        if let Some((to, amount)) = self.payouts_in_flight.remove(&reply_to) {
+            if is_error {
+                self.credit_payout(to, amount);
+            }
+            return;
+        }
         if let Some(program) = self.pending_by_message.get(&reply_to) {
             if let Some(spawn) = self.pending.get_mut(program) {
                 spawn.info.created = Some(!is_error);
             }
         }
+    }
+
+    fn credit_payout(&mut self, to: ActorId, amount: u128) {
+        if amount == 0 {
+            return;
+        }
+        let entry = self.payouts.entry(to).or_default();
+        *entry = entry.saturating_add(amount);
+        self.total_payouts = self.total_payouts.saturating_add(amount);
     }
 
     /// Lists a created token. B-tree inserts only: safe after an await.
@@ -388,20 +424,34 @@ fn token_init_payload(init: &Init) -> Vec<u8> {
     payload
 }
 
-/// Sends `value` to `to` as a plain transfer. An amount the runtime refuses (below the
-/// existential deposit) stays in the factory; it is never more than one deposit.
-fn pay(to: ActorId, value: u128) {
-    if value != 0 {
-        let _ = msg::send_bytes_with_gas(to, [], 0, value);
+/// Sends `value` to `to` with a reply deposit so a bounced transfer (e.g. to a program creator)
+/// is caught in `handle_reply` and parked for `ClaimPayout` (BTC-21). Sub-ED amounts or refused
+/// sends are parked directly. Panics `ReplyDepositFailed` if the send was queued but the reply
+/// deposit could not be paid (caller has no awaits, so panic reverts cleanly).
+fn pay_or_park(st: &mut State, to: ActorId, value: u128, ed: u128, reply_deposit: u64) {
+    if value == 0 {
+        return;
     }
+    if value < ed {
+        st.credit_payout(to, value);
+        return;
+    }
+    let Ok(id) = msg::send_bytes_with_gas(to, [], 0, value) else {
+        st.credit_payout(to, value);
+        return;
+    };
+    if reply_deposit != 0 {
+        exec::reply_deposit(id, reply_deposit).unwrap_or_else(|_| panic!("ReplyDepositFailed"));
+    }
+    st.payouts_in_flight.insert(id, (to, value));
 }
 
 pub struct MemeFactoryService<'a> {
-    state: &'a RefCell<State>,
+    state: &'a Rc<RefCell<State>>,
 }
 
 impl<'a> MemeFactoryService<'a> {
-    pub fn new(state: &'a RefCell<State>) -> Self {
+    pub fn new(state: &'a Rc<RefCell<State>>) -> Self {
         Self { state }
     }
 
@@ -469,14 +519,24 @@ impl<'a> MemeFactoryService<'a> {
         // with a look-alike is refused while this one waits, and the creation is known even if
         // the reply never wakes this message (RCC-07). Until the await, a panic undoes all of it
         // and returns the value.
+        let created_at = exec::block_height();
         {
             let mut st = self.state.borrow_mut();
             st.names.insert(name_key.clone());
             st.symbols.insert(symbol_key.clone());
             let info = PendingSpawn { creator, value, timed_out: false, created: None };
-            st.pending.insert(program, Spawn { info, message, init, name_key, symbol_key });
+            st.pending.insert(program, Spawn { info, message, created_at, init, name_key, symbol_key });
             st.pending_by_message.insert(message, program);
         }
+
+        // If this message traps or is removed from the waitlist after the await, mark the pending
+        // entry timed out so `ResolveSpawn` can settle it immediately (BTC-20, BTC-22).
+        let hook_state = Rc::clone(self.state);
+        gstd::critical::set_hook(move || {
+            if let Some(spawn) = hook_state.borrow_mut().pending.get_mut(&program) {
+                spawn.info.timed_out = true;
+            }
+        });
 
         let spawned = spawn.await;
 
@@ -487,8 +547,7 @@ impl<'a> MemeFactoryService<'a> {
                 let (meme_id, init) = {
                     let mut st = self.state.borrow_mut();
                     let Some(spawn) = st.take_pending(&program) else {
-                        // Not reachable: only a resolved spawn leaves `pending`, and a spawn is
-                        // resolved only after this message timed out.
+                        // Already settled by `ResolveSpawn`.
                         return CommandReply::new(address);
                     };
                     (st.list(creator, address, &spawn.init), spawn.init)
@@ -505,12 +564,17 @@ impl<'a> MemeFactoryService<'a> {
                 CommandReply::new(ActorId::zero())
             }
             Err(e) => {
-                {
-                    self.state.borrow_mut().take_failed(&program);
-                }
-                // The failed program's deposit returns to the factory with its termination; the
-                // bound only keeps the reply itself from failing.
-                let refunded = value.min(exec::value_available());
+                let Some(refunded) = ({
+                    let mut st = self.state.borrow_mut();
+                    // Only refund if this creation is still pending: `ResolveSpawn` may have
+                    // already settled it after expiry (BTC-20).
+                    st.take_failed(&program).map(|_| {
+                        let available = exec::value_available().saturating_sub(st.total_payouts);
+                        value.min(available)
+                    })
+                }) else {
+                    return CommandReply::new(ActorId::zero());
+                };
                 let reason = format!("{e:?}");
                 let _ = self.emit_event(Event::SpawnFailed { creator, refunded, reason });
                 CommandReply::new(ActorId::zero()).with_value(refunded)
@@ -518,15 +582,17 @@ impl<'a> MemeFactoryService<'a> {
         }
     }
 
-    /// Settles a creation whose token did not answer in time (`SpawnPending`), from the
-    /// creation's own reply, which `handle_reply` records whenever it comes (Gear answers every
-    /// message, also one to a program that was never created). Anyone may call it; attach no
-    /// value. It does not wait for anything.
+    /// Settles a creation whose token did not answer in time (`SpawnPending`), or whose creation
+    /// message died after the spawn (BTC-20), from the creation's own reply recorded by
+    /// `handle_reply`. Anyone may call it; attach no value. It does not wait for anything.
     /// - Created: the token is listed (`MemeCreated`) and the creator gets its value minus the
     ///   existential deposit, as a normal creation would have.
     /// - Failed: the name and symbol are free again and the creator gets its whole value back
     ///   (`SpawnFailed`).
     /// - No reply yet: nothing changes (`Unresolved`); call it again later.
+    ///
+    /// If the payout transfer bounces (e.g. a program creator) or is below ED, the value is parked
+    /// and the creator claims it via `ClaimPayout` (BTC-21).
     ///
     /// Refused: `NotPending` (no such pending creation), `SpawnInFlight` (the creation is still
     /// waiting and will settle itself).
@@ -534,33 +600,70 @@ impl<'a> MemeFactoryService<'a> {
     pub fn resolve_spawn(&mut self, program: ActorId) -> SpawnResolution {
         ensure_no_value();
         let ed = exec::env_vars().existential_deposit;
+        let now = exec::block_height();
         let mut st = self.state.borrow_mut();
         let Some(spawn) = st.pending.get(&program) else { panic!("NotPending") };
-        if !spawn.info.timed_out {
+        let expired = now
+            > spawn
+                .created_at
+                .saturating_add(SPAWN_REPLY_TIMEOUT_BLOCKS)
+                .saturating_add(SPAWN_RESOLVE_MARGIN_BLOCKS);
+        if !spawn.info.timed_out && !expired {
             panic!("SpawnInFlight")
         }
+        let reply_deposit = st.gas_for_reply_deposit;
         match spawn.info.created {
             None => SpawnResolution::Unresolved,
             Some(true) => {
                 let Some(spawn) = st.take_pending(&program) else { return SpawnResolution::Unresolved };
                 let creator = spawn.info.creator;
                 let meme_id = st.list(creator, program, &spawn.init);
+                pay_or_park(&mut st, creator, spawn.info.value.saturating_sub(ed), ed, reply_deposit);
                 drop(st);
-                pay(creator, spawn.info.value.saturating_sub(ed));
                 let _ = self.emit_event(Event::MemeCreated { meme_id, meme_address: program, init: spawn.init });
                 SpawnResolution::Listed(meme_id)
             }
             Some(false) => {
                 let Some(spawn) = st.take_failed(&program) else { return SpawnResolution::Unresolved };
-                drop(st);
                 let creator = spawn.info.creator;
-                let refunded = spawn.info.value.min(exec::value_available());
-                pay(creator, refunded);
+                let available = exec::value_available().saturating_sub(st.total_payouts);
+                let refunded = spawn.info.value.min(available);
+                pay_or_park(&mut st, creator, refunded, ed, reply_deposit);
+                drop(st);
                 let reason = String::from("creation failed after the wait");
                 let _ = self.emit_event(Event::SpawnFailed { creator, refunded, reason });
                 SpawnResolution::Refunded(refunded)
             }
         }
+    }
+
+    /// Claims value parked for the caller from a bounced or sub-ED `ResolveSpawn` payout (BTC-21).
+    /// Because value travels on the reply, program creators (multisigs, DAOs, contracts) receive it
+    /// directly without bouncing.
+    #[export]
+    pub fn claim_payout(&mut self) -> CommandReply<u128> {
+        ensure_no_value();
+        let caller = msg::source();
+        let ed = exec::env_vars().existential_deposit;
+        let amount = {
+            let mut st = self.state.borrow_mut();
+            let amount = st.payouts.remove(&caller).unwrap_or(0);
+            if amount == 0 {
+                panic!("NothingToClaim")
+            }
+            if amount < ed {
+                panic!("BelowExistentialDeposit")
+            }
+            st.total_payouts = st.total_payouts.saturating_sub(amount);
+            amount
+        };
+        CommandReply::new(amount).with_value(amount)
+    }
+
+    /// VARA parked for `who` from bounced or sub-ED `ResolveSpawn` payouts (BTC-21).
+    #[export]
+    pub fn pending_payout(&self, who: ActorId) -> u128 {
+        self.state.borrow().payouts.get(&who).copied().unwrap_or(0)
     }
 
     /// Admin: delists a token at once (owners' decision OD-6) and announces it with
@@ -802,7 +905,7 @@ impl<'a> MemeFactoryService<'a> {
 }
 
 pub struct ClassicFactoryProgram {
-    state: RefCell<State>,
+    state: Rc<RefCell<State>>,
 }
 
 #[sails_rs::program]
@@ -810,7 +913,7 @@ impl ClassicFactoryProgram {
     /// `config.factory_admin_account` is the admin, optionally followed by a nominee; the gas
     /// settings must be within their bounds. The code id is fixed from here on.
     pub fn new(config: InitConfigFactory) -> Self {
-        Self { state: RefCell::new(State::new(config)) }
+        Self { state: Rc::new(RefCell::new(State::new(config))) }
     }
 
     pub fn meme_factory(&self) -> MemeFactoryService<'_> {

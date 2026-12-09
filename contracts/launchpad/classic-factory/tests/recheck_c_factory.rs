@@ -20,8 +20,8 @@ const HOLDER: u64 = 13;
 const FACTORY_ID: u64 = 2_000;
 const UNITS: u128 = 1_000_000_000_000;
 const ED: u128 = EXISTENTIAL_DEPOSIT;
-/// What the live factory is configured with (`GasForProgram` on mainnet, audit log P3).
-const GAS_FOR_PROGRAM: u64 = 15_000_000_000;
+/// Floor constructor gas (`MIN_GAS_FOR_PROGRAM`, raised to 30 Ggas for BTC-41).
+const GAS_FOR_PROGRAM: u64 = 30_000_000_000;
 const TOKEN: u128 = 1_000_000_000_000_000_000;
 const IMAGE: &str = "ipfs://bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 

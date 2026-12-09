@@ -24,7 +24,7 @@ const FACTORY_ID: u64 = 2_000;
 const UNITS: u128 = 1_000_000_000_000;
 const ED: u128 = EXISTENTIAL_DEPOSIT;
 /// What the live factory is configured with (`GasForProgram` on mainnet, audit log P3).
-const GAS_FOR_PROGRAM: u64 = 15_000_000_000;
+const GAS_FOR_PROGRAM: u64 = 30_000_000_000;
 const TOKEN: u128 = 1_000_000_000_000_000_000;
 const IMAGE: &str = "ipfs://bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku";
 
@@ -515,14 +515,14 @@ fn g3_timelock_and_handover() {
     println!("G3 RCC-14 ApplyChange the same id twice: {}", show(&env.factory(ADMIN, "ApplyChange", id, 0)));
     println!("G3 RCC-14 stranger AcceptAdmin: {}", show(&env.factory(HOLDER, "AcceptAdmin", (), 0)));
     // Old admin queues a gas change meanwhile; it must be dropped at the handover.
-    let gid: u64 = q(ADMIN, FactoryChange::GasForProgram(20_000_000_000)).decode();
+    let gid: u64 = q(ADMIN, FactoryChange::GasForProgram(40_000_000_000)).decode();
     env.advance_to(expires - 2);
     let out = env.factory(OTHER, "AcceptAdmin", (), 0);
     println!("G3 RCC-14 nominee AcceptAdmin one block before expiry (height {}): {}", env.sys.block_height(), show(&out));
     println!("G3 RCC-14 admins now {:?}; queued {:?}", env.query::<Vec<ActorId>>("Admins", ()), env.query::<Vec<(u64, FactoryChange, u32, u32)>>("QueuedChanges", ()));
     println!("G3 RCC-14 old admin RemoveMeme / QueueChange / ApplyChange(gas id {gid}): {} / {} / {}", show(&env.factory(ADMIN, "RemoveMeme", 1u64, 0)), show(&q(ADMIN, FactoryChange::Admin(actor(ADMIN)))), show(&env.factory(ADMIN, "ApplyChange", gid, 0)));
     // A change applied after its grace period lapses.
-    let id2: u64 = q(OTHER, FactoryChange::GasForProgram(20_000_000_000)).decode();
+    let id2: u64 = q(OTHER, FactoryChange::GasForProgram(40_000_000_000)).decode();
     let q2 = env.query::<Vec<(u64, FactoryChange, u32, u32)>>("QueuedChanges", ());
     let (_, _, eta2, exp2) = q2.iter().find(|c| c.0 == id2).cloned().unwrap();
     println!("G3 RCC-14 gas change eta {eta2} expires_at {exp2} (grace {ADMIN_GRACE_BLOCKS})");
@@ -601,8 +601,8 @@ fn g3_fine_gas_scan_for_a_stuck_pending_spawn() {
     let value = 50 * UNITS;
     let mut lowest = None;
     let mut classes: Vec<(u64, String)> = Vec::new();
-    let mut gas = 37_000_000_000u64;
-    while gas <= 39_000_000_000 {
+    let mut gas = GAS_FOR_PROGRAM + MIN_GAS_FOR_REPLY_DEPOSIT + 12 * GIGA;
+    while gas <= GAS_FOR_PROGRAM + MIN_GAS_FOR_REPLY_DEPOSIT + 15 * GIGA {
         let env = Env::new();
         let mid = env.send_gas(CREATOR, "CreateFungibleProgram", init("Pepe", "PEPE", CREATOR), gas, value);
         let s = env.settle(mid, 120);
