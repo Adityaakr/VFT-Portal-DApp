@@ -12,7 +12,7 @@
 //! `g5_ticker_symbols_with_long_or_plural_affixes`), G5-C-03 (`g5_numeric_lookalike_copies`).
 //! The others are G5's Info records, asserted as G5 found them.
 use tokenator_names::{
-    check_link_as, description_ok, name_key, name_ok, name_reserved, symbol_key, symbol_ok, symbol_reserved, LinkKind,
+    check_link_as, description_ok, name_key, name_keys, name_ok, name_reserved, symbol_key, symbol_ok, symbol_reserved, LinkKind,
     RESERVED_BRANDS,
 };
 
@@ -225,8 +225,9 @@ fn g5_ticker_symbols_with_long_or_plural_affixes() {
     assert!(got.contains(&"DOTS") && got.contains(&"SOLS") && got.contains(&"DAIS"));
     let strong = ["PUMPBTC", "SOLVBTC", "ENZOBTC", "BTCPUMP", "XRPLEDGER", "BNBCHAIN", "KSMDOGS", "BTCMOON", "MOONBTC"];
     let got = passing("strong ticker + 4 or more letters (symbols)", &strong, symbol_passes);
-    // G6 (G5-C-02): up to five letters beside the ticker. Was (G5): all 9 passed.
-    assert_eq!(got, ["XRPLEDGER"]);
+    // G6 (G5-C-02) + BTC-42: non-word tickers at either end of a symbol are refused regardless of
+    // length, closing `XRPLEDGER` alongside `PUMPBTC`, `SOLVBTC`, `BNBCHAIN`, etc.
+    assert!(got.is_empty(), "{got:?}");
 }
 
 /// Four- and five-letter brands get no one-edit check: transpositions and changed letters pass
@@ -299,24 +300,31 @@ fn g5_numeric_lookalike_copies() {
         ("Pepe 2", "Pepe2"),
         ("Club 420", "Club 42O"),
     ];
+    let keys_collide = |a: &str, b: &str| {
+        let (a0, a1) = name_keys(a);
+        let (b0, b1) = name_keys(b);
+        a0 == b0 || a1.as_ref().is_some_and(|k| *k == b0 || b1.as_ref() == Some(k)) || b1.as_ref() == Some(&a0)
+    };
     let mut own = 0;
     for (a, b) in pairs {
         let (ka, kb) = (name_key(a), name_key(b));
         let both_ok = name_passes(a) && name_passes(b);
-        println!("G5 name copy {a:?} -> {ka:?} vs {b:?} -> {kb:?}: {} (both pass the rules: {both_ok})", if ka == kb { "NameTaken" } else { "OWN KEY" });
-        own += (ka != kb) as usize;
+        let collides = keys_collide(a, b);
+        println!("G5 name copy {a:?} -> {ka:?} vs {b:?} -> {kb:?}: {} (both pass the rules: {both_ok})", if collides { "NameTaken" } else { "OWN KEY" });
+        own += (!collides) as usize;
     }
-    // G6 (G5-C-03): a number written with O, I or l, and two or more digits glued to a word,
-    // keep the number's key. Was (G5): 13 of 13 had their own key. Residual: `6g` (g is not a
-    // digit look-alike), `Apollo Il` (no digit), and one digit glued on (`Pepe2`), which stays a
-    // possible look-alike letter so that `P3P3` remains `Pepe`.
+    // G6 (G5-C-03) + BTC-40: `name_keys` checks both the folded primary key (so `Bu11`/`Bull`
+    // collide) and the numeric-tail secondary key (so `Route66`/`Route 66` and `Agent47`/`Agent 47`
+    // also collide). Residual: `6g`, `Apollo Il`, `Pepe2`.
     assert_eq!(own, 3);
     for (a, b) in [("69", "6g"), ("Apollo 11", "Apollo Il"), ("Pepe 2", "Pepe2")] {
-        assert_ne!(name_key(a), name_key(b), "{a} / {b}");
+        assert!(!keys_collide(a, b), "{a} / {b}");
     }
     assert_eq!(name_key("P3P3"), name_key("Pepe"));
     assert_eq!(name_key("L0L"), name_key("Lol"));
     assert_eq!(name_key("l0l"), name_key("Lol"));
+    assert_eq!(name_key("Bu11"), name_key("Bull"));
+    assert_eq!(name_key("0il"), name_key("Oil"));
     assert_ne!(name_key("Route 66"), name_key("Route 88"));
     for (a, b) in [("1984", "I984"), ("420", "42O"), ("2008", "2OO8"), ("100", "1OO"), ("1000", "1OOO")] {
         let (ka, kb) = (symbol_key(a), symbol_key(b));

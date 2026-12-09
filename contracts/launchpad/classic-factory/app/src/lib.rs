@@ -64,7 +64,9 @@ use sails_rs::{
     gstd::{exec, msg},
     prelude::*,
 };
-use tokenator_names::{check_external_links, description_ok, name_key, name_ok, name_reserved, symbol_key, symbol_ok, symbol_reserved};
+use tokenator_names::{
+    check_external_links, description_ok, name_keys, name_ok, name_reserved, symbol_keys, symbol_ok, symbol_reserved,
+};
 
 pub type MemeId = u64;
 
@@ -239,8 +241,8 @@ struct Spawn {
     /// if the creation message dies without marking `timed_out` (BTC-20).
     created_at: u32,
     init: Init,
-    name_key: String,
-    symbol_key: String,
+    name_keys: (String, Option<String>),
+    symbol_keys: (String, Option<String>),
 }
 
 pub struct State {
@@ -320,8 +322,14 @@ impl State {
     /// Takes a pending spawn whose creation failed and frees its name and symbol.
     fn take_failed(&mut self, program: &ActorId) -> Option<Spawn> {
         let spawn = self.take_pending(program)?;
-        self.names.remove(&spawn.name_key);
-        self.symbols.remove(&spawn.symbol_key);
+        self.names.remove(&spawn.name_keys.0);
+        if let Some(k) = &spawn.name_keys.1 {
+            self.names.remove(k);
+        }
+        self.symbols.remove(&spawn.symbol_keys.0);
+        if let Some(k) = &spawn.symbol_keys.1 {
+            self.symbols.remove(k);
+        }
         Some(spawn)
     }
 
@@ -491,13 +499,13 @@ impl<'a> MemeFactoryService<'a> {
             panic!("InsufficientValue")
         }
         check_init(&init);
-        let (name_key, symbol_key) = (name_key(&init.name), symbol_key(&init.symbol));
+        let (name_k, symbol_k) = (name_keys(&init.name), symbol_keys(&init.symbol));
         let (code_id, gas_for_program, gas_for_reply_deposit) = {
             let st = self.state.borrow();
-            if st.names.contains(&name_key) {
+            if st.names.contains(&name_k.0) || name_k.1.as_ref().is_some_and(|k| st.names.contains(k)) {
                 panic!("NameTaken")
             }
-            if st.symbols.contains(&symbol_key) {
+            if st.symbols.contains(&symbol_k.0) || symbol_k.1.as_ref().is_some_and(|k| st.symbols.contains(k)) {
                 panic!("SymbolTaken")
             }
             (st.meme_code_id, st.gas_for_program, st.gas_for_reply_deposit)
@@ -522,10 +530,19 @@ impl<'a> MemeFactoryService<'a> {
         let created_at = exec::block_height();
         {
             let mut st = self.state.borrow_mut();
-            st.names.insert(name_key.clone());
-            st.symbols.insert(symbol_key.clone());
+            st.names.insert(name_k.0.clone());
+            if let Some(k) = &name_k.1 {
+                st.names.insert(k.clone());
+            }
+            st.symbols.insert(symbol_k.0.clone());
+            if let Some(k) = &symbol_k.1 {
+                st.symbols.insert(k.clone());
+            }
             let info = PendingSpawn { creator, value, timed_out: false, created: None };
-            st.pending.insert(program, Spawn { info, message, created_at, init, name_key, symbol_key });
+            st.pending.insert(
+                program,
+                Spawn { info, message, created_at, init, name_keys: name_k, symbol_keys: symbol_k },
+            );
             st.pending_by_message.insert(message, program);
         }
 
@@ -678,8 +695,16 @@ impl<'a> MemeFactoryService<'a> {
             let Some(meme) = st.memes.remove(&meme_id) else { panic!("MemeNotFound") };
             st.by_creator.remove(&(meme.creator, meme_id));
             st.by_address.remove(&meme.record.meme_program_id);
-            st.names.remove(&name_key(&meme.record.name));
-            st.symbols.remove(&symbol_key(&meme.record.symbol));
+            let (nk0, nk1) = name_keys(&meme.record.name);
+            st.names.remove(&nk0);
+            if let Some(k) = nk1 {
+                st.names.remove(&k);
+            }
+            let (sk0, sk1) = symbol_keys(&meme.record.symbol);
+            st.symbols.remove(&sk0);
+            if let Some(k) = sk1 {
+                st.symbols.remove(&k);
+            }
         }
         self.emit(Event::MemeRemoved { removed_by: source, meme_id });
     }
@@ -894,13 +919,17 @@ impl<'a> MemeFactoryService<'a> {
     /// Whether `name` is taken up to look-alikes (as the launchpad's `NameTaken`).
     #[export]
     pub fn name_taken(&self, name: String) -> bool {
-        self.state.borrow().names.contains(&name_key(&name))
+        let (k0, k1) = name_keys(&name);
+        let st = self.state.borrow();
+        st.names.contains(&k0) || k1.as_ref().is_some_and(|k| st.names.contains(k))
     }
 
     /// Whether `symbol` (up to look-alikes) is taken or reserved (as the launchpad's `SymbolTaken`).
     #[export]
     pub fn symbol_taken(&self, symbol: String) -> bool {
-        self.state.borrow().symbols.contains(&symbol_key(&symbol)) || symbol_reserved(&symbol)
+        let (k0, k1) = symbol_keys(&symbol);
+        let st = self.state.borrow();
+        st.symbols.contains(&k0) || k1.as_ref().is_some_and(|k| st.symbols.contains(k)) || symbol_reserved(&symbol)
     }
 }
 

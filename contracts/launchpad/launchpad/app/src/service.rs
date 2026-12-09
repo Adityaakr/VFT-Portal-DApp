@@ -473,7 +473,7 @@ fn curve_params_for(config: &Config) -> (curve::CurveParams, u128, U256) {
 // Launch metadata rules (look-alike keys, reserved names, link and description checks) live in
 // `tokenator-names`, shared with the Classic factory (audit 2026-12-03, M-07).
 use tokenator_names::{
-    check_external_links, description_ok, name_key, name_ok, name_reserved, symbol_key, symbol_ok, symbol_reserved,
+    check_external_links, description_ok, name_keys, name_ok, name_reserved, symbol_keys, symbol_ok, symbol_reserved,
 };
 
 fn fail_reason(err: &CallError) -> String {
@@ -919,7 +919,7 @@ impl<'a> LaunchpadService<'a> {
     ) -> Result<ActorId, LaunchpadError> {
         let creator = msg::source();
         let value = msg::value();
-        let (payload, gas, config, name_key, symbol_key, fee, buy_value) = self.with_state_mut(|st| {
+        let (payload, gas, config, name_k, symbol_k, fee, buy_value) = self.with_state_mut(|st| {
             if st.config.launch_fee_vara > max_launch_fee || terms_version != st.config_version {
                 panic!("LaunchTermsChanged")
             }
@@ -938,8 +938,8 @@ impl<'a> LaunchpadService<'a> {
             if !symbol_ok(&meta.symbol) {
                 panic!("BadSymbol")
             }
-            let name_key = name_key(&meta.name);
-            let symbol_key = symbol_key(&meta.symbol);
+            let name_k = name_keys(&meta.name);
+            let symbol_k = symbol_keys(&meta.symbol);
             if name_reserved(&meta.name) || symbol_reserved(&meta.symbol) {
                 panic!("ReservedName")
             }
@@ -956,10 +956,10 @@ impl<'a> LaunchpadService<'a> {
             if !description_ok(&meta.description) {
                 panic!("BadDescription")
             }
-            if st.names.contains(&name_key) {
+            if st.names.contains(&name_k.0) || name_k.1.as_ref().is_some_and(|k| st.names.contains(k)) {
                 panic!("NameTaken")
             }
-            if st.symbols.contains(&symbol_key) {
+            if st.symbols.contains(&symbol_k.0) || symbol_k.1.as_ref().is_some_and(|k| st.symbols.contains(k)) {
                 panic!("SymbolTaken")
             }
             // Spawning launches hold their slot in `launches` (RCB-09, RCC-11).
@@ -1009,8 +1009,14 @@ impl<'a> LaunchpadService<'a> {
                     panic!("CreatorCap")
                 }
             }
-            st.names.insert(name_key.clone());
-            st.symbols.insert(symbol_key.clone());
+            st.names.insert(name_k.0.clone());
+            if let Some(k) = &name_k.1 {
+                st.names.insert(k.clone());
+            }
+            st.symbols.insert(symbol_k.0.clone());
+            if let Some(k) = &symbol_k.1 {
+                st.symbols.insert(k.clone());
+            }
             // The creator's refund entry exists before the await, so a refund after it, or the
             // trap hook, only updates it (RCB-02).
             st.open_payout(ActorId::zero(), creator);
@@ -1035,8 +1041,8 @@ impl<'a> LaunchpadService<'a> {
                 wire::vft_init_payload(&init),
                 st.config.gas.clone(),
                 st.config.clone(),
-                name_key,
-                symbol_key,
+                name_k,
+                symbol_k,
                 fee,
                 buy_value,
             )
@@ -1055,8 +1061,14 @@ impl<'a> LaunchpadService<'a> {
                 // Nothing was sent (typically too little gas): the name and the cooldown are
                 // given back, and the slot was never taken.
                 self.with_state_mut(|st| {
-                    st.names.remove(&name_key);
-                    st.symbols.remove(&symbol_key);
+                    st.names.remove(&name_k.0);
+                    if let Some(k) = &name_k.1 {
+                        st.names.remove(k);
+                    }
+                    st.symbols.remove(&symbol_k.0);
+                    if let Some(k) = &symbol_k.1 {
+                        st.symbols.remove(k);
+                    }
                     st.last_launch_by_creator.remove(&creator);
                 });
                 self.pay_or_park(ActorId::zero(), creator, value);
@@ -1156,13 +1168,19 @@ impl<'a> LaunchpadService<'a> {
         // the hook then drops the `Spawning` record, frees the name and the slot, and makes the
         // creator's VARA claimable again. The cooldown stays: the spawn may have happened and cost
         // the reserve its existential deposit, so starving it must not be repeatable.
-        let (hook_name, hook_symbol) = (name_key.clone(), symbol_key.clone());
+        let (hook_name, hook_symbol) = (name_k.clone(), symbol_k.clone());
         self.on_trap(move |st| {
             if drop_spawning(st, token) {
                 st.sub_in_flight(value);
             }
-            st.names.remove(&hook_name);
-            st.symbols.remove(&hook_symbol);
+            st.names.remove(&hook_name.0);
+            if let Some(k) = &hook_name.1 {
+                st.names.remove(k);
+            }
+            st.symbols.remove(&hook_symbol.0);
+            if let Some(k) = &hook_symbol.1 {
+                st.symbols.remove(k);
+            }
             if value > 0 {
                 st.credit_payout(ActorId::zero(), creator, value);
             }
@@ -1183,8 +1201,14 @@ impl<'a> LaunchpadService<'a> {
                 if drop_spawning(st, token) {
                     st.sub_in_flight(value);
                 }
-                st.names.remove(&name_key);
-                st.symbols.remove(&symbol_key);
+                st.names.remove(&name_k.0);
+                if let Some(k) = &name_k.1 {
+                    st.names.remove(k);
+                }
+                st.symbols.remove(&symbol_k.0);
+                if let Some(k) = &symbol_k.1 {
+                    st.symbols.remove(k);
+                }
                 st.last_launch_by_creator.remove(&creator);
                 st.close_payout(token, creator);
             });
@@ -2136,14 +2160,16 @@ impl<'a> LaunchpadService<'a> {
 
     #[export]
     pub fn name_taken(&self, name: String) -> bool {
-        self.with_state(|st| st.names.contains(&name_key(&name)))
+        let (k0, k1) = name_keys(&name);
+        self.with_state(|st| st.names.contains(&k0) || k1.as_ref().is_some_and(|k| st.names.contains(k)))
     }
 
     /// Whether `symbol` (up to look-alikes) is taken or reserved.
     #[export]
     pub fn symbol_taken(&self, symbol: String) -> bool {
-        let key = symbol_key(&symbol);
-        self.with_state(|st| st.symbols.contains(&key)) || symbol_reserved(&symbol)
+        let (k0, k1) = symbol_keys(&symbol);
+        self.with_state(|st| st.symbols.contains(&k0) || k1.as_ref().is_some_and(|k| st.symbols.contains(k)))
+            || symbol_reserved(&symbol)
     }
 
     // ------------------------------------------------------------------ admin

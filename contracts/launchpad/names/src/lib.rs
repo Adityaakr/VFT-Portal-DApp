@@ -269,33 +269,39 @@ fn joined_words(s: &str) -> Vec<String> {
 }
 
 /// Key of one word. A number keeps its digits (`66` is not `bb`; G3-C-01), and so does a number
-/// written with look-alike letters (`I984` is `1984`, `42O` is `420`, `5l` is `51`; G5-C-03): digits
-/// and `O`, `o`, `I`, `i`, `l` only, starting with a digit or with more digits than letters, so
-/// `L0L` and `l0l` stay `lol`. Two digits or more glued to the end of a word are a number too
-/// (`Route66` is `Route 66`); one digit there may be a look-alike letter (`Pep3`). Anything else
-/// is `unique_skeleton`.
-fn key_word(word: &str) -> String {
+/// written with look-alike letters (`I984` is `1984`, `42O` is `420`, `5l` is `51`, `1OO` is
+/// `100`; G5-C-03), while words starting with a digit before lowercase look-alike letters (`0il`
+/// beside `Oil`; BTC-40) fold as letters. When `keep_digit_tail` is true, two or more digits
+/// glued to the end of a word stay digits (`Route66` matches `Route 66`); when false (the primary
+/// key), they fold as look-alikes so `Bu11` collides with `Bull` and `M00` with `Moo` (BTC-40).
+fn key_word_mode(word: &str, keep_digit_tail: bool) -> String {
     let b = word.as_bytes();
     let digits = b.iter().filter(|c| c.is_ascii_digit()).count();
     let number = digits > 0
         && b.iter().all(|c| c.is_ascii_digit() || b"OoIil".contains(c))
-        && (b[0].is_ascii_digit() || 2 * digits > b.len());
+        && (2 * digits >= b.len()
+            || (b[0].is_ascii_digit() && b[1..].iter().all(|c| c.is_ascii_digit() || *c == b'O')));
     if number {
-        return b.iter().map(|&c| if c.is_ascii_digit() { c as char } else if c == b'O' || c == b'o' { '0' } else { '1' }).collect();
+        return b
+            .iter()
+            .map(|&c| if c.is_ascii_digit() { c as char } else if c == b'O' || c == b'o' { '0' } else { '1' })
+            .collect();
     }
-    let tail = b.iter().rev().take_while(|c| c.is_ascii_digit()).count();
-    let mut key = unique_skeleton(&word[..word.len() - if tail >= 2 { tail } else { 0 }]);
-    if tail >= 2 {
-        key.push_str(&word[word.len() - tail..]);
+    if keep_digit_tail {
+        let tail = b.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+        if tail >= 2 {
+            let mut key = unique_skeleton(&word[..word.len() - tail]);
+            key.push_str(&word[word.len() - tail..]);
+            return key;
+        }
     }
-    key
+    unique_skeleton(word)
 }
 
-/// Uniqueness key of a launch name.
-pub fn name_key(name: &str) -> String {
+fn build_name_key(name: &str, keep_digit_tail: bool) -> String {
     let mut key = String::new();
     for word in words(name) {
-        let folded = key_word(word);
+        let folded = key_word_mode(word, keep_digit_tail);
         if !FILLER_FOLDED.contains(&folded.as_str()) {
             key.push_str(&folded);
         }
@@ -314,9 +320,31 @@ pub fn name_key(name: &str) -> String {
     if key.is_empty() { unique_skeleton(name) } else { key }
 }
 
-/// Uniqueness key of a symbol.
+/// Primary uniqueness key of a launch name (folds glued look-alike digit tails, BTC-40).
+pub fn name_key(name: &str) -> String {
+    build_name_key(name, false)
+}
+
+/// Primary and optional numeric-tail uniqueness keys of a launch name (BTC-40 + G5-C-03):
+/// catches both `Bu11`/`Bull` (primary) and `Route66`/`Route 66` (secondary).
+pub fn name_keys(name: &str) -> (String, Option<String>) {
+    let primary = build_name_key(name, false);
+    let alt = build_name_key(name, true);
+    let alt = (alt != primary).then_some(alt);
+    (primary, alt)
+}
+
+/// Primary uniqueness key of a symbol (folds glued look-alike digit tails, BTC-40).
 pub fn symbol_key(symbol: &str) -> String {
-    key_word(symbol)
+    key_word_mode(symbol, false)
+}
+
+/// Primary and optional numeric-tail uniqueness keys of a symbol (BTC-40 + G5-C-03).
+pub fn symbol_keys(symbol: &str) -> (String, Option<String>) {
+    let primary = key_word_mode(symbol, false);
+    let alt = key_word_mode(symbol, true);
+    let alt = (alt != primary).then_some(alt);
+    (primary, alt)
 }
 
 /// Whether `rest` may stand in front of a ticker: nothing, one of `TICKER_AFFIXES` or
@@ -345,7 +373,10 @@ fn ticker_with_affix(raw: &str, folded: &str, ticker: &str, title: bool) -> bool
             || AFFIXES_FOLDED.contains(&after)
             || (!word_ticker && GLUED_FOLDED.contains(&after));
         let real_prefix = WORD_TICKER_PREFIXES_FOLDED.iter().any(|(t, p)| *t == ticker && p.contains(&before));
-        if (!before.is_empty() || !after.is_empty()) && after_ok && (prefix_affixes(before) || real_prefix) && !(exempt && at > 0) {
+        // Title-case exemption (`Wada`, `Stada`, `Seth`, `Regear`) applies only to short or glued
+        // affixes, never to full affix words such as `Wrappedbtc` or `Stakedeth` (BTC-42).
+        let title_exempt = exempt && at > 0 && (before.len() <= 2 || GLUED_FOLDED.contains(&before) || real_prefix);
+        if (!before.is_empty() || !after.is_empty()) && after_ok && (prefix_affixes(before) || real_prefix) && !title_exempt {
             found = true;
             break;
         }
@@ -365,14 +396,35 @@ fn is_title_case(raw: &str) -> bool {
 }
 
 /// Whether a word that mixes small and capital letters has a run of two or more capitals that is
-/// a ticker (`sDOT`, `cbBTC`, `jitoSOL`, `ETHs`, `DAIx2`): the case sets the ticker apart.
+/// a ticker (`sDOT`, `cbBTC`, `jitoSOL`, `ETHs`, `DAIx2`), including when the run's last capital
+/// starts the next Title-case word (`BTCBridge`, `ETHVault`, `WBTCVault`; BTC-42).
 fn capital_run_is_ticker(raw: &str) -> bool {
     if !raw.bytes().any(|c| c.is_ascii_lowercase()) {
         return false;
     }
-    raw.split(|c: char| !c.is_ascii_uppercase())
-        .filter(|run| run.len() >= 2)
-        .any(|run| TICKERS_FOLDED.contains(&skeleton(run).as_str()))
+    let b = raw.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_uppercase() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_uppercase() {
+            i += 1;
+        }
+        let run = &raw[start..i];
+        if run.len() >= 2 && TICKERS_FOLDED.contains(&skeleton(run).as_str()) {
+            return true;
+        }
+        if run.len() >= 3
+            && b.get(i).is_some_and(u8::is_ascii_lowercase)
+            && TICKERS_FOLDED.contains(&skeleton(&run[..run.len() - 1]).as_str())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a word holds a strong ticker with at most `STRONG_TICKER_SLACK` more letters.
@@ -454,15 +506,17 @@ pub fn name_reserved(name: &str) -> bool {
 
 /// Whether a symbol is reserved: it is or contains a brand (also with doubled letters or one
 /// edit), is a ticker, is a ticker with affixes or a version number, holds a strong ticker
-/// (RCC-02), or ends with a ticker after a few letters (`OSETH`, `SOLVBTC`; G5-C-02).
+/// (RCC-02), or ends/starts with a non-word ticker regardless of length (`OSETH`, `SOLVBTC`,
+/// `BRIDGEBTC`, `RESTAKEDETH`, `XRPLEDGER`, `VAULTETHX`; G5-C-02, BTC-42).
 pub fn symbol_reserved(symbol: &str) -> bool {
     let s = skeleton(symbol);
-    let beside = |t: &str| s.len() > t.len() && s.len() <= t.len() + SYMBOL_TICKER_SLACK;
     word_is_brand(&s, &fold_letters(symbol, true))
         || part_is_edited_brand(symbol)
         || holds_strong_ticker(&s)
-        || SYMBOL_SUFFIX_FOLDED.iter().any(|t| beside(t) && s.ends_with(t))
-        || STRONG_TICKERS_FOLDED.iter().any(|t| beside(t) && s.starts_with(t))
+        || SYMBOL_SUFFIX_FOLDED
+            .iter()
+            .any(|t| s.len() > t.len() && (s.ends_with(t) || s.strip_suffix('x').is_some_and(|r| r.len() > t.len() && r.ends_with(t))))
+        || STRONG_TICKERS_FOLDED.iter().any(|t| s.len() > t.len() && s.starts_with(t))
         || TICKERS_FOLDED.iter().any(|t| s == *t || ticker_with_affix(symbol, &s, t, false))
 }
 
