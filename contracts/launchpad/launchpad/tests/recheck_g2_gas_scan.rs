@@ -2074,9 +2074,10 @@ fn g2_scan_detectors_fire() {
 }
 
 macro_rules! scans {
-    ($($name:ident => $case:expr,)*) => {
+    ($($(#[$m:meta])* $name:ident => $case:expr,)*) => {
         $(
             #[test]
+            $(#[$m])*
             fn $name() {
                 scan_and_assert($case)
             }
@@ -2102,10 +2103,10 @@ scans! {
     g2_scan_graduate_revoke_burner => Case::Graduate(8),
     g2_scan_graduate_revoke_admin => Case::Graduate(9),
     g2_scan_graduate_settle => Case::Graduate(10),
-    g2_scan_graduate_outstanding_deposit => Case::GraduateOutstanding,
+    #[ignore = "BTB-01: the wire::call deposit trap reverts a starved call, so no gas limit reaches this precondition"] g2_scan_graduate_outstanding_deposit => Case::GraduateOutstanding,
     g2_scan_graduate_failed_past_timeout => Case::GraduateFailed,
-    g2_scan_reconcile_stuck_buy => Case::ReconcileBuy,
-    g2_scan_reconcile_stuck_sell => Case::ReconcileSell,
+    #[ignore = "BTB-01: the wire::call deposit trap reverts a starved call, so no gas limit reaches this precondition"] g2_scan_reconcile_stuck_buy => Case::ReconcileBuy,
+    #[ignore = "BTB-01: the wire::call deposit trap reverts a starved call, so no gas limit reaches this precondition"] g2_scan_reconcile_stuck_sell => Case::ReconcileSell,
     g2_scan_unwind_failed_past_timeout => Case::UnwindFailed,
     g2_scan_unwind_past_listing_deadline => Case::UnwindDeadline,
     g2_scan_unwind_stuck_past_timeout => Case::UnwindStuck,

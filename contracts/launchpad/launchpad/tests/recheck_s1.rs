@@ -1616,3 +1616,35 @@ async fn rcf03_a_launch_is_refused_when_its_terms_changed() {
     assert!(ok, "a launch shown the current terms");
     assert_eq!(h.svc().launch_count().await.unwrap(), 1);
 }
+
+/// BTB-01 / BTB-02: under-funded buys swept across the gas window where the first execution
+/// sends its token call but cannot pay the reply deposit, about 500 times. With the vendored
+/// gstd signal cleanups and the `wire::call` deposit trap, none of them may leave a trade stuck,
+/// and a bystander's buy must not get dearer (no signal-table growth).
+#[tokio::test]
+async fn btb01_underfunded_buys_leave_no_stuck_trade_or_signal_growth() {
+    let h = setup().await;
+    let system = h.system();
+    let token = h.launch("Starved Buys", "STB").await;
+    h.buy(token, BUYER, vara(50)).await;
+    let bystander = |who: u64| {
+        system.mint_to(who, vara(100));
+        let mid = send(&h, who, "Buy", (token, U256::zero(), u32::MAX), 100 * GIGA, vara(1));
+        let res = system.run_next_block();
+        assert!(matches!(reply_of::<TradeReceipt>(&res, mid, "Buy"), Some(Ok(_))), "bystander buy failed");
+        res.gas_burned.get(&mid).copied().unwrap_or(0)
+    };
+    let before = bystander(32_000_001);
+    let attacker = 32_000_002u64;
+    system.mint_to(attacker, vara(10_000));
+    let mut gas = 5 * GIGA;
+    for _ in 0..500 {
+        send(&h, attacker, "Buy", (token, U256::zero(), u32::MAX), gas, vara(1));
+        system.run_next_block();
+        assert_ne!(slot(&h, token).await, Some(true), "an under-funded buy at {gas} gas left the trade stuck");
+        gas += GIGA / 10;
+    }
+    system.run_to_block(system.block_height() + 2);
+    let after = bystander(32_000_003);
+    assert!(after <= before + GIGA / 2, "bystander buy gas climbed from {before} to {after}");
+}

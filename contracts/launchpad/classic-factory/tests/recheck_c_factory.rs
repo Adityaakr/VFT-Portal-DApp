@@ -436,7 +436,7 @@ fn lowest_creating_gas_limit() -> u64 {
     let value = 50 * UNITS;
     let mut classes: Vec<(u64, &'static str)> = Vec::new();
     let mut lowest = None;
-    for tenth in 250..=420u64 {
+    for tenth in 250..=600u64 {
         let gas = tenth * GIGA / 10;
         let env = Env::new();
         let (creator_before, factory_before) = (env.balance(CREATOR), env.factory_balance());

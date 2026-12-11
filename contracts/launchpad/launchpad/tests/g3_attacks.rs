@@ -656,7 +656,8 @@ async fn g3_n5_a_starved_graduate_never_brings_the_unwind_closer() {
         err_text(&unwind)
     );
     assert!(refused * 10 >= rounds * 9, "the attack starved the keeper in most blocks: {refused}/{rounds}");
-    assert!(info.listing_extension >= refused, "every refused block moved the deadline");
+    assert!(info.listing_extension >= refused.min(info.listing_deadline_blocks), "every refused block moved the deadline, up to the BTA-01 cap");
+    assert!(info.listing_extension <= info.listing_deadline_blocks, "BTA-01: the extension is capped");
     assert!(err_text(&unwind).contains("NotUnwindable"), "the starvation brought the unwind: {}", err_text(&unwind));
     assert!(info.failed_since.is_none());
     // The attacker stops: the keeper lists the launch.
